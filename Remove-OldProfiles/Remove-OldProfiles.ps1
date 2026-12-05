@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Remove-OldProfiles.ps1 1.0.1 - deletes local Windows user profiles that
+    Remove-OldProfiles.ps1 1.1.0 - deletes local Windows user profiles that
     have not been used for a given number of days (default 90).
 
 .DESCRIPTION
@@ -56,9 +56,30 @@
     The same lines go to the console, so they appear in the PDQ output.
     The log is renamed to .old when it is bigger than 5 MB.
 
+.PARAMETER ComputerName
+    Run on these remote computers instead of the local one, through
+    PowerShell remoting (WinRM), all in parallel. Array or comma separated
+    text. The output is printed computer by computer, then a summary.
+    Each computer writes its own log (LogPath on that computer); the
+    combined output also goes to LogPath on this computer.
+    Needs: WinRM enabled on the targets (domain default on servers; on
+    clients "winrm quickconfig" or Group Policy) and admin rights there.
+
+.PARAMETER Credential
+    Account for the remote computers (Get-Credential). Default: the
+    current user.
+
 .EXAMPLE
     .\Remove-OldProfiles.ps1
     Report only: lists every profile and what would happen to it.
+
+.EXAMPLE
+    .\Remove-OldProfiles.ps1 -ComputerName PC01,PC02,PC03
+    Report only, on three remote computers.
+
+.EXAMPLE
+    .\Remove-OldProfiles.ps1 -ComputerName (Get-Content .\pcs.txt) -Days 120 -Delete
+    Deletes on every computer listed in pcs.txt (one name per line).
 
 .EXAMPLE
     .\Remove-OldProfiles.ps1 -Days 90 -Delete -ExcludeUser 'svc_*,kiosk'
@@ -73,11 +94,14 @@
       0 = done (nothing to delete, report only, or all deleted)
       1 = at least one profile could not be deleted (see the log)
       2 = script error, or -Delete without admin rights
+      3 = -ComputerName: at least one computer could not be reached
+    With -ComputerName the exit code is the highest of all computers.
     PDQ treats every exit code other than 0 as failed, so a computer with
     a profile that could not be deleted shows up as failed.
     All console text is written with Write-Output, so PDQ shows it.
 
     Changes:
+      1.1.0  -ComputerName and -Credential: run on remote computers.
       1.0.1  Console output through Write-Output instead of Write-Host.
       1.0.0  First version.
 #>
@@ -87,15 +111,17 @@ param(
     [int]$Days = 90,
     [switch]$Delete,
     [string[]]$ExcludeUser = @(),
-    [string]$LogPath = (Join-Path $env:ProgramData 'ProfileCleanup\ProfileCleanup.log')
+    [string]$LogPath = (Join-Path $env:ProgramData 'ProfileCleanup\ProfileCleanup.log'),
+    [string[]]$ComputerName = @(),
+    [pscredential]$Credential
 )
 
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '1.0.1'
+$ScriptVersion = '1.1.0'
 
 # ---------------------------------------------------------------------------
-# Logging: console (PDQ output) and log file. No computer name in the text,
-# PDQ already shows which computer the output belongs to.
+# Logging: console (PDQ output) and log file. A local run has no computer
+# name in the text (PDQ shows which computer it is); remote mode adds it.
 # ---------------------------------------------------------------------------
 $LogReady = $false
 try {
@@ -195,6 +221,80 @@ $Exclude = @($ExcludeUser | ForEach-Object { "$_" -split ',' } | ForEach-Object 
 
 $Cutoff = (Get-Date).AddDays(-$Days)
 $Mode = if ($Delete) { 'DELETE' } else { 'REPORT ONLY (add -Delete to delete)' }
+
+# ---------------------------------------------------------------------------
+# Remote mode: run this same script on each computer through PowerShell
+# remoting (WinRM), all computers in parallel, then print the output
+# computer by computer. Nothing is done to the local computer.
+# ---------------------------------------------------------------------------
+$Computers = @($ComputerName | ForEach-Object { "$_" -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -Unique)
+if ($Computers.Count) {
+    Write-Log "=== Remove-OldProfiles $ScriptVersion - remote, $($Computers.Count) computer(s), mode: $Mode"
+    if (-not $PSCommandPath) {
+        Write-Log 'Remote mode needs the script saved as a file (run it as .\Remove-OldProfiles.ps1).' 'ERROR'
+        exit 2
+    }
+    $Code = [IO.File]::ReadAllText($PSCommandPath)
+
+    # Same parameters as this run, without the remote ones (no loop). LogPath
+    # only when given, so the default is resolved on the remote computer.
+    $Params = @{}
+    foreach ($Key in $PSBoundParameters.Keys) {
+        if ($Key -notin 'ComputerName', 'Credential') { $Params[$Key] = $PSBoundParameters[$Key] }
+    }
+    if ($Params.ContainsKey('Delete')) { $Params['Delete'] = [bool]$Delete }
+    if ($Params.ContainsKey('ExcludeUser')) { $Params['ExcludeUser'] = $Exclude -join ',' }
+
+    # On the remote computer: save the script to a temp file and run it as a
+    # script, so its "exit N" comes back as an exit code. Execution policy is
+    # bypassed for this one process only (Windows clients default to Restricted).
+    $Remote = {
+        param($Code, $Params)
+        Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
+        $Tmp = Join-Path $env:TEMP ('Remove-OldProfiles_{0}.ps1' -f [guid]::NewGuid().ToString('N'))
+        [IO.File]::WriteAllText($Tmp, $Code, (New-Object Text.ASCIIEncoding))
+        try {
+            $global:LASTEXITCODE = 0
+            & $Tmp @Params
+            [pscustomobject]@{ RemoveOldProfilesExitCode = $LASTEXITCODE }
+        }
+        finally { Remove-Item -LiteralPath $Tmp -Force -ErrorAction SilentlyContinue }
+    }
+    $Invoke = @{ ComputerName = $Computers; ScriptBlock = $Remote; ArgumentList = $Code, $Params; ErrorAction = 'SilentlyContinue'; ErrorVariable = 'RemoteErrors' }
+    if ($Credential) { $Invoke['Credential'] = $Credential }
+    $RemoteErrors = @()
+    $Output = @(Invoke-Command @Invoke)
+
+    # Errors per computer (connection refused, access denied, ...)
+    $ConnFailed = @{}
+    foreach ($E in $RemoteErrors) {
+        $Name = if ($E.TargetObject -is [string]) { $E.TargetObject } elseif ($E.OriginInfo) { $E.OriginInfo.PSComputerName } else { '' }
+        # WinRM messages are long: keep the first sentence only
+        $Msg = "$($E.Exception.Message)" -replace '^Connecting to remote server \S+ failed with the following error message : ', ''
+        $Msg = (($Msg -split '(?<=\.)\s+')[0]).Trim()
+        if ($Name) { $ConnFailed[$Name] = $Msg } else { Write-Log "Remote error: $Msg" 'ERROR' }
+    }
+
+    $Summary = @()
+    foreach ($C in $Computers) {
+        Write-Log ''
+        Write-Log "##### $C"
+        $Exit = $null
+        foreach ($L in @($Output | Where-Object { $_.PSComputerName -eq $C })) {
+            if ($L.PSObject.Properties['RemoveOldProfilesExitCode']) { $Exit = [int]$L.RemoveOldProfilesExitCode }
+            else { Write-Log "$L" }
+        }
+        if ($ConnFailed.ContainsKey($C)) { Write-Log "Could not run on ${C}: $($ConnFailed[$C])" 'ERROR'; $Exit = 3 }
+        elseif ($null -eq $Exit) { Write-Log "No result from $C" 'ERROR'; $Exit = 3 }
+        $Text = switch ($Exit) { 0 { 'OK' } 1 { 'some profiles not deleted' } 2 { 'script error / not admin' } default { 'could not run (connection)' } }
+        $Summary += [pscustomobject]@{ Computer = $C; ExitCode = $Exit; Result = $Text }
+    }
+
+    Write-Log ''
+    Write-Log '=== Summary'
+    foreach ($S in $Summary) { Write-Log ('{0,-30}{1}  {2}' -f $S.Computer, $S.ExitCode, $S.Result) }
+    exit ([int]($Summary | Measure-Object -Property ExitCode -Maximum).Maximum)
+}
 
 Write-Log "=== Remove-OldProfiles $ScriptVersion"
 Write-Log "Mode: $Mode"

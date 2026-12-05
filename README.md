@@ -5,7 +5,7 @@ README. Windows PowerShell 5.1 unless the script says otherwise.
 
 | Script | What it does |
 |--------|--------------|
-| [Remove-OldProfiles](Remove-OldProfiles/) | Deletes local user profiles not used for N days (default 90). Report only unless `-Delete`. Made for PDQ Deploy. |
+| [Remove-OldProfiles](Remove-OldProfiles/) | Deletes local user profiles not used for N days (default 90). Report only unless `-Delete`. Runs locally (PDQ Deploy) or on remote computers with `-ComputerName`. |
 
 Related repository:
 [windows-update-reboot](https://github.com/glasergabriel/windows-update-reboot) -

@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Remove-OldProfiles.ps1 1.0.0 - deletes local Windows user profiles that
+    Remove-OldProfiles.ps1 1.0.1 - deletes local Windows user profiles that
     have not been used for a given number of days (default 90).
 
 .DESCRIPTION
@@ -75,6 +75,11 @@
       2 = script error, or -Delete without admin rights
     PDQ treats every exit code other than 0 as failed, so a computer with
     a profile that could not be deleted shows up as failed.
+    All console text is written with Write-Output, so PDQ shows it.
+
+    Changes:
+      1.0.1  Console output through Write-Output instead of Write-Host.
+      1.0.0  First version.
 #>
 [CmdletBinding()]
 param(
@@ -86,7 +91,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '1.0.0'
+$ScriptVersion = '1.0.1'
 
 # ---------------------------------------------------------------------------
 # Logging: console (PDQ output) and log file. No computer name in the text,
@@ -101,12 +106,16 @@ try {
     }
     $LogReady = $true
 }
-catch { Write-Host "WARN   Log file not available ($LogPath): $($_.Exception.Message)" }
+catch { Write-Output "WARN  Log file not available ($LogPath): $($_.Exception.Message)" }
 
+# Console text goes through Write-Output (stdout), which PDQ Deploy captures
+# in its output log. Because of that, call Write-Log only at script level,
+# never inside a function whose result is assigned to a variable - the text
+# would end up in that variable instead of on the console.
 function Write-Log {
     param([string]$Message, [ValidateSet('INFO', 'WARN', 'ERROR')][string]$Level = 'INFO')
     $Tag = if ($Level -eq 'INFO') { '' } else { "$Level  " }
-    Write-Host "$Tag$Message"
+    Write-Output "$Tag$Message"
     if ($script:LogReady) {
         $Line = '{0}  {1,-5}  {2}' -f (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'), $Level, $Message
         # UTF8: user names can contain accented letters

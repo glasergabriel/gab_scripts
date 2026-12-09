@@ -37,53 +37,200 @@ import subprocess
 import sys
 import time
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 GROUP = "nfsaudit"          # trace event group and trace instance name
 LOG_PREFIX = "nfs-delete-audit-"
 PID_NAME = "nfs-delete-audit.pid"
 BUFFER_KB = 8192            # per-CPU ring buffer of our trace instance
+RET_SUFFIX = "_ret"
 
 TRACEFS_CANDIDATES = ("/sys/kernel/tracing", "/sys/kernel/debug/tracing")
+BTF_DIR = "/sys/kernel/btf"
 
-# Probe definitions. "required" args must work; "optional" ones are dropped one by
-# one if the kernel refuses them, so a missing BTF detail costs a column, not the audit.
-PROBES = [
-    {
-        "event": "unlink",
-        "func": "nfsd_unlink",
-        "required": [
-            "client=rqstp->rq_xprt->xpt_remotebuf:string",
-            "name=fname:string",
-            "flen=flen:s32",
-        ],
-        "optional": [
-            "uid=rqstp->rq_cred.cr_uid.val:u32",
-            "gid=rqstp->rq_cred.cr_gid.val:u32",
-            "type=type:x32",
-            "dir=fhp->fh_dentry:%pd",
-            "pdir=fhp->fh_dentry->d_parent:%pd",
-        ],
-    },
-    {
-        "event": "rename",
-        "func": "nfsd_rename",
-        "required": [
-            "client=rqstp->rq_xprt->xpt_remotebuf:string",
-            "name=fname:string",
-            "flen=flen:s32",
-            "to=tname:string",
-            "tlen=tlen:s32",
-        ],
-        "optional": [
-            "uid=rqstp->rq_cred.cr_uid.val:u32",
-            "gid=rqstp->rq_cred.cr_gid.val:u32",
-            "dir=ffhp->fh_dentry:%pd",
-            "pdir=ffhp->fh_dentry->d_parent:%pd",
-            "todir=tfhp->fh_dentry:%pd",
-        ],
-    },
-]
-RET_SUFFIX = "_ret"
+# Struct fields the probes read. Some kernels refuse BTF field access in probe
+# definitions ("Failed to get BTF type info"), so the script reads the offsets
+# from /sys/kernel/btf itself and the probes use plain memory reads.
+FIELDS = {
+    "rq_xprt":       ("svc_rqst", ["rq_xprt"]),
+    "rq_cred":       ("svc_rqst", ["rq_cred"]),
+    "cr_uid":        ("svc_cred", ["cr_uid"]),
+    "cr_gid":        ("svc_cred", ["cr_gid"]),
+    "xpt_remotebuf": ("svc_xprt", ["xpt_remotebuf"]),
+    "fh_dentry":     ("svc_fh",   ["fh_dentry"]),
+    "d_parent":      ("dentry",   ["d_parent"]),
+}
+
+
+def build_probes(off):
+    """Probe definitions from field offsets. "required" args must work; "optional"
+    ones are dropped one by one if missing or refused, so a missing detail costs a
+    column, not the audit. Arguments by position:
+      nfsd_unlink(rqstp, fhp, type, fname, flen)
+      nfsd_rename(rqstp, ffhp, fname, flen, tfhp, tname, tlen)"""
+    def client():
+        if "rq_xprt" in off and "xpt_remotebuf" in off:
+            return f"client=+{off['xpt_remotebuf']}(+{off['rq_xprt']}($arg1)):string"
+        return None
+
+    def cred(name, field):
+        if "rq_cred" in off and field in off:
+            return f"{name}=+{off['rq_cred'] + off[field]}($arg1):u32"
+        return None
+
+    def dentry(name, arg, parent=False):
+        if "fh_dentry" not in off:
+            return None
+        d = f"+{off['fh_dentry']}({arg})"
+        if parent:
+            if "d_parent" not in off:
+                return None
+            d = f"+{off['d_parent']}({d})"
+        return f"{name}={d}:%pd"
+
+    def keep(items):
+        return [i for i in items if i]
+
+    return [
+        {
+            "event": "unlink",
+            "func": "nfsd_unlink",
+            "required": keep([client(), "name=+0($arg4):string", "flen=$arg5:s32"]),
+            "optional": keep([cred("uid", "cr_uid"), cred("gid", "cr_gid"), "type=$arg3:x32",
+                              dentry("dir", "$arg2"), dentry("pdir", "$arg2", parent=True)]),
+        },
+        {
+            "event": "rename",
+            "func": "nfsd_rename",
+            "required": keep([client(), "name=+0($arg3):string", "flen=$arg4:s32",
+                              "to=+0($arg6):string"]),
+            # tlen is the 7th argument (on the stack on x86_64): optional.
+            "optional": keep([cred("uid", "cr_uid"), cred("gid", "cr_gid"),
+                              dentry("dir", "$arg2"), dentry("pdir", "$arg2", parent=True),
+                              dentry("todir", "$arg5"), "tlen=$arg7:s32"]),
+        },
+    ]
+
+
+# --------------------------------------------------------------------------- BTF
+
+class Btf:
+    """Minimal reader for /sys/kernel/btf files: enough to find struct member offsets.
+    A module's BTF is "split" BTF on top of vmlinux: its type ids and string offsets
+    continue where vmlinux's end."""
+
+    # extra bytes after the 12-byte btf_type, per kind: fixed, per-vlen
+    EXTRA = {1: (4, 0), 3: (12, 0), 4: (0, 12), 5: (0, 12), 6: (0, 8), 13: (0, 8),
+             14: (4, 0), 15: (0, 12), 17: (4, 0), 19: (0, 12)}
+    SKIP = {8, 9, 10, 11, 18}       # typedef, volatile, const, restrict, type_tag
+
+    def __init__(self, data, base=None):
+        import struct
+        self._u = struct.unpack_from
+        magic, _ver, _flags, hdr_len, type_off, type_len, str_off, str_len = \
+            self._u("<HBBIIIII", data, 0)
+        if magic != 0xEB9F:
+            raise ValueError("not a little-endian BTF file")
+        self.base = base
+        self.first_id = base.next_id if base else 1
+        self.str_base = base.str_end if base else 0
+        s0 = hdr_len + str_off
+        self.strings = data[s0:s0 + str_len]
+        self.str_end = self.str_base + str_len
+        self.types = []             # (name_off, kind, kflag, size_or_type, members)
+        pos, end = hdr_len + type_off, hdr_len + type_off + type_len
+        while pos < end:
+            name_off, info, st = self._u("<III", data, pos)
+            pos += 12
+            kind, vlen, kflag = (info >> 24) & 0x1F, info & 0xFFFF, info >> 31
+            members = None
+            if kind in (4, 5):
+                members = [self._u("<III", data, pos + 12 * i) for i in range(vlen)]
+            fixed, per = self.EXTRA.get(kind, (0, 0))
+            pos += fixed + per * vlen
+            self.types.append((name_off, kind, kflag, st, members))
+        self.next_id = self.first_id + len(self.types)
+
+    def name(self, off):
+        if off < self.str_base:
+            return self.base.name(off)
+        o = off - self.str_base
+        return self.strings[o:self.strings.index(b"\0", o)].decode("utf-8", "replace")
+
+    def type(self, tid):
+        if tid < self.first_id:
+            return self.base.type(tid) if self.base else None
+        i = tid - self.first_id
+        return self.types[i] if i < len(self.types) else None
+
+    def _resolve(self, tid):
+        t = self.type(tid)
+        while t and t[1] in self.SKIP:
+            t = self.type(t[3])
+        return t
+
+    def _find(self, struct_type, member, base_bits=0):
+        _n, _k, kflag, _s, members = struct_type
+        for name_off, mtype, moff in members or ():
+            bits = base_bits + ((moff & 0xFFFFFF) if kflag else moff)
+            if name_off and self.name(name_off) == member:
+                return bits
+            if not name_off:            # anonymous struct/union: look inside
+                inner = self._resolve(mtype)
+                if inner and inner[1] in (4, 5):
+                    found = self._find(inner, member, bits)
+                    if found is not None:
+                        return found
+        return None
+
+    def member_offset(self, struct_name, member):
+        """Byte offset of struct_name.member in this file's own types, or None."""
+        # Split BTF may name its types with strings of the base file, so names are
+        # always read through self.name().
+        for t in self.types:
+            name_off, kind, _kf, _s, members = t
+            if kind != 4 or not members or not name_off or self.name(name_off) != struct_name:
+                continue
+            bits = self._find(t, member)
+            if bits is not None:
+                return bits // 8
+        return None
+
+
+def find_offsets(btf_dir=None):
+    """Offsets of FIELDS, searching nfsd, then sunrpc, then vmlinux BTF."""
+    btf_dir = btf_dir or BTF_DIR
+    def load(path, base=None):
+        with open(path, "rb") as f:
+            return Btf(f.read(), base)
+
+    vmlinux = load(os.path.join(btf_dir, "vmlinux"))
+    files = []
+    for mod in ("nfsd", "sunrpc"):
+        path = os.path.join(btf_dir, mod)
+        if os.path.exists(path):
+            files.append(load(path, vmlinux))
+    files.append(vmlinux)
+    off = {}
+    for key, (struct_name, path) in FIELDS.items():
+        for btf in files:
+            o = btf.member_offset(struct_name, path[0])
+            if o is not None:
+                off[key] = o
+                break
+    return off
+
+
+def get_probes():
+    """(probes, offsets). Raises RuntimeError when the client address cannot be read."""
+    try:
+        off = find_offsets()
+    except (OSError, ValueError) as e:
+        raise RuntimeError(f"cannot read kernel BTF in {BTF_DIR}: {e}")
+    missing = [k for k in ("rq_xprt", "xpt_remotebuf") if k not in off]
+    if missing:
+        raise RuntimeError("struct fields for the client address not found in BTF: "
+                           + ", ".join(f"{FIELDS[k][0]}.{FIELDS[k][1][0]}" for k in missing))
+    return build_probes(off), off
 
 
 # --------------------------------------------------------------------------- helpers
@@ -201,9 +348,9 @@ class Tracer:
         except OSError:
             pass
 
-    def setup(self):
+    def setup(self, probes):
         self.cleanup()
-        for probe in PROBES:
+        for probe in probes:
             self.define_probe(probe)
         os.makedirs(self.instance, exist_ok=True)
         try:
@@ -459,19 +606,24 @@ def cmd_check(args):
     tracer = Tracer(tracefs) if tracefs else None
     if tracer:
         try:
+            probes, off = get_probes()
+            item(True, "field offsets from BTF: "
+                 + ", ".join(f"{k}={v}" for k, v in sorted(off.items())))
+            absent = [f"{FIELDS[k][0]}.{FIELDS[k][1][0]}" for k in FIELDS if k not in off]
+            if absent:
+                print(f"  [WARN] not found, those columns stay empty: {', '.join(absent)}")
             tracer.cleanup()
-            for probe in PROBES:
+            for probe in probes:
                 tracer.define_probe(probe)
             item(True, "probes registered: " + ", ".join(tracer.registered))
             for event, dropped in tracer.dropped.items():
                 print(f"  [WARN] {event}: kernel refused these columns, logging without them:")
                 for d in dropped:
                     print(f"           {d}")
-            for event in tracer.registered:
-                fmt = read_file(os.path.join(tracefs, "events", GROUP, event, "format"))
-                m = re.search(r"^print fmt: (.*)$", fmt, re.M)
-                if m and args.verbose:
-                    print(f"         {event}: {m.group(1)}")
+            if args.verbose:
+                for line in read_file(tracer.dynamic_events).splitlines():
+                    if f":{GROUP}/" in line:
+                        print(f"         {line}")
         except RuntimeError as e:
             item(False, f"probe registration: {e}")
         finally:
@@ -516,13 +668,14 @@ def cmd_run(args):
     tracer = Tracer(tracefs)
     out = DailyLog(args.log_dir)
     try:
-        clock_mono = tracer.setup()
+        probes, off = get_probes()
+        clock_mono = tracer.setup(probes)
         for event, dropped in tracer.dropped.items():
             log(f"WARNING: {event} logs without: {', '.join(d.split('=')[0] for d in dropped)}")
         log(f"logging to {args.log_dir} (events: {', '.join(tracer.registered)}, "
             f"clock: {'mono' if clock_mono else 'read time'})")
         out.write({"time": utc_iso(time.time()), "op": "AUDIT_START", "version": VERSION,
-                   "kernel": os.uname().release, "dropped": tracer.dropped})
+                   "kernel": os.uname().release, "offsets": off, "dropped": tracer.dropped})
         with open(tracer.pipe_path(), "rb") as pipe:
             process_stream(pipe, out.write, clock_mono)
     except KeyboardInterrupt:

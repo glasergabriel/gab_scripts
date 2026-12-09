@@ -20,9 +20,10 @@ system calls, so auditd rules on the exported paths never see an NFS delete.
 ## Requirements
 
 - root on the NFS server
-- a kernel with fprobe events and BTF: `CONFIG_FPROBE_EVENTS`,
-  `CONFIG_DEBUG_INFO_BTF` and BTF for the nfsd module (`/sys/kernel/btf/nfsd`).
-  Run `check` to find out.
+- a kernel with fprobe events (`CONFIG_FPROBE_EVENTS`) and BTF files in
+  `/sys/kernel/btf` (`vmlinux` and `nfsd`). The script reads the struct field
+  offsets it needs from those files itself, because some kernels (TrueNAS 25.10,
+  6.12) refuse BTF field access inside probe definitions. Run `check` to find out.
 - Python 3.9 or later (TrueNAS SCALE ships it)
 
 ## Use

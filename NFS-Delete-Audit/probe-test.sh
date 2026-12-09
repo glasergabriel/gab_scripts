@@ -38,6 +38,10 @@ t 'p:t1/g nfsd_unlink $arg4:string'
 t 'p:t1/h nfsd_unlink fname:string'
 t 'p:t1/i nfsd_unlink rqstp->rq_xprt->xpt_remotebuf:string'
 t 'p:t1/j nfsd_unlink +0($arg1):x64'
+# forms used by nfs_delete_audit.py 1.1.0 (offsets read from BTF by the script)
+t 'f:t1/k nfsd_unlink +8($arg2):%pd'
+t 'f:t1/l nfsd_rename $arg7:s32'
+t 'f:t1/m nfsd_unlink%return $retval:x32'
 
 echo
 grep 't1/' dynamic_events || echo "clean: no test probes left"

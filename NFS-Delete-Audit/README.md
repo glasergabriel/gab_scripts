@@ -28,7 +28,8 @@ system calls, so auditd rules on the exported paths never see an NFS delete.
 
 ## Step by step on TrueNAS SCALE
 
-In the commands, `<pool>` is your pool (for example `Data`) and `<dataset>` is a
+In the commands, `<pool>` is your pool (for example `Data`; names are case
+sensitive, check them with `zfs list`) and `<dataset>` is a
 dataset you want to protect (for example `Data/Camera`). Run everything as root
 on the NAS unless the step says otherwise.
 
@@ -86,12 +87,29 @@ python3 nfs_delete_audit.py status --log-dir /mnt/<pool>/nfs-audit/logs
 
 `status` should say `running` and `probes: enabled`.
 
+If `start` says `logger exited at once`, the reason is in the service log:
+
+```sh
+tail -20 /mnt/<pool>/nfs-audit/logs/nfs-delete-audit.service.log
+```
+
 ### 4. Prove it with one test delete
 
-On an NFS client, inside the mounted share, in a folder that is not production data:
+The delete must come **through NFS**. A `touch` and `rm` in a shell on the NAS
+itself is a local delete and never shows in this log. On an NFS client, inside the
+mounted share, in a folder that is not production data:
 
 ```sh
 touch nfs-audit-test.txt && rm nfs-audit-test.txt
+```
+
+No client at hand: mount the share over NFS on the NAS itself, test, and unmount
+(`<export>` is the share's path, `<nas-ip>` an address the export allows):
+
+```sh
+mkdir -p /tmp/nfstest && mount -t nfs4 <nas-ip>:<export> /tmp/nfstest
+touch /tmp/nfstest/nfs-audit-test.txt && rm /tmp/nfstest/nfs-audit-test.txt
+umount /tmp/nfstest
 ```
 
 On the NAS:

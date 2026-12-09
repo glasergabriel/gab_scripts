@@ -7,6 +7,7 @@ reaches the server is then logged with:
 
 - the client IP and port (for a Kubernetes client this is the node, not the pod)
 - the uid and gid the client sent in the RPC call
+- the share: the name of the mount point (dataset) the export lives on
 - the directory, its parent directory and the file name
 - the new name, for a rename
 - whether the server answered OK or with an error
@@ -119,7 +120,7 @@ tail -3 /mnt/<pool>/nfs-audit/logs/nfs-delete-audit-*.jsonl
 ```
 
 You should see `"op": "unlink"` with that client's IP, a uid, the directory and
-`"name": "nfs-audit-test.txt"`, `"ok": true`. If the IP or the name looks garbled,
+`"name": "nfs-audit-test.txt"`, `"ok": true`, and in `share` the name of the dataset you deleted in. If the IP or the name looks garbled,
 the offsets are wrong for this kernel: stop and do not rely on the log.
 
 ### 5. Keep it running across reboots
@@ -184,7 +185,7 @@ There is one JSON object per line, in one file per UTC day:
 
 ```json
 {"time": "2026-12-10T03:00:01.512331Z", "op": "unlink", "client": "10.0.0.65", "port": 711,
- "uid": 1000, "gid": 1000, "pdir": "Camera", "dir": "plates", "name": "car_001.jpg",
+ "uid": 1000, "gid": 1000, "share": "Camera", "pdir": "cam1", "dir": "plates", "name": "car_001.jpg",
  "type": "any", "status": 0, "ok": true}
 ```
 
@@ -194,7 +195,8 @@ There is one JSON object per line, in one file per UTC day:
 | `op` | `unlink` or `rename`. The markers `AUDIT_START`, `AUDIT_STOP` and `LOST_EVENTS` show when logging ran and whether the kernel dropped events. |
 | `client`, `port` | the NFS client's address |
 | `uid`, `gid` | the user the client sent with the request (AUTH_SYS). With root squash this is the uid before squashing. |
-| `pdir`, `dir` | the parent directory and the directory that held the file. Only names, not a full path. |
+| `share` | the mount point the export lives on, for example the dataset `Xray` for `/mnt/pool/Xray`. Needed because the top directory of a dataset is named `/` in the kernel. |
+| `pdir`, `dir` | the parent directory and the directory that held the file. Only names, not a full path. In a dataset's top directory both are `/`. |
 | `name` | the file that was deleted, or renamed from |
 | `todir`, `to` | rename only: where it went |
 | `type` | unlink only: `file` / `dir` for NFSv3 REMOVE / RMDIR, `any` for NFSv4 |
@@ -210,12 +212,12 @@ The report needs no root and runs anywhere that has Python, including on a copy 
 ```sh
 python3 nfs_delete_audit.py report 'logs/*.jsonl'
 python3 nfs_delete_audit.py report 'logs/*.jsonl' --since 2026-12-10T02:50 --until 2026-12-10T03:30
-python3 nfs_delete_audit.py report 'logs/*.jsonl' --dir plates --show 50
+python3 nfs_delete_audit.py report 'logs/*.jsonl' --dir Camera:/cam1 --show 50
 python3 nfs_delete_audit.py report 'logs/*.jsonl' --client 10.0.0.65 --csv > deletes.csv
 ```
 
 It counts the records by operation and result, by client, by client and uid, by
-directory, and by UTC hour, and shows the first and last record of each client.
+`share:/pdir/dir`, and by UTC hour, and shows the first and last record of each client.
 
 ## Limits
 

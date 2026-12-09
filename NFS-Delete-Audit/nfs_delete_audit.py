@@ -37,7 +37,7 @@ import subprocess
 import sys
 import time
 
-VERSION = "1.1.2"
+VERSION = "1.2.0"
 GROUP = "nfsaudit"          # trace event group and trace instance name
 LOG_PREFIX = "nfs-delete-audit-"
 PID_NAME = "nfs-delete-audit.pid"
@@ -58,6 +58,12 @@ FIELDS = {
     "xpt_remotebuf": ("svc_xprt", ["xpt_remotebuf"]),
     "fh_dentry":     ("svc_fh",   ["fh_dentry"]),
     "d_parent":      ("dentry",   ["d_parent"]),
+    # share: the name of the mount point the export lives on (the dataset)
+    "fh_export":     ("svc_fh",     ["fh_export"]),
+    "ex_path":       ("svc_export", ["ex_path"]),
+    "path_mnt":      ("path",       ["mnt"]),
+    "mnt_mnt":       ("mount",      ["mnt"]),
+    "mnt_mountpoint": ("mount",     ["mnt_mountpoint"]),
 }
 
 
@@ -87,6 +93,18 @@ def build_probes(off):
             d = f"+{off['d_parent']}({d})"
         return f"{name}={d}:%pd"
 
+    def share(arg):
+        """Mount point name of the export: fhp->fh_export->ex_path.mnt is a vfsmount
+        embedded in struct mount, whose mnt_mountpoint dentry names the dataset
+        (/mnt/pool/Xray -> "Xray"). The step back from vfsmount to its mount
+        field is usually a negative offset."""
+        need = ("fh_export", "ex_path", "path_mnt", "mnt_mnt", "mnt_mountpoint")
+        if any(k not in off for k in need):
+            return None
+        vfsmount = f"+{off['ex_path'] + off['path_mnt']}(+{off['fh_export']}({arg}))"
+        back = off["mnt_mountpoint"] - off["mnt_mnt"]
+        return f"share={back:+d}({vfsmount}):%pd"
+
     def keep(items):
         return [i for i in items if i]
 
@@ -96,7 +114,8 @@ def build_probes(off):
             "func": "nfsd_unlink",
             "required": keep([client(), "name=+0($arg4):string", "flen=$arg5:s32"]),
             "optional": keep([cred("uid", "cr_uid"), cred("gid", "cr_gid"), "type=$arg3:x32",
-                              dentry("dir", "$arg2"), dentry("pdir", "$arg2", parent=True)]),
+                              dentry("dir", "$arg2"), dentry("pdir", "$arg2", parent=True),
+                              share("$arg2")]),
         },
         {
             "event": "rename",
@@ -106,7 +125,7 @@ def build_probes(off):
             # tlen is the 7th argument (on the stack on x86_64): optional.
             "optional": keep([cred("uid", "cr_uid"), cred("gid", "cr_gid"),
                               dentry("dir", "$arg2"), dentry("pdir", "$arg2", parent=True),
-                              dentry("todir", "$arg5"), "tlen=$arg7:s32"]),
+                              dentry("todir", "$arg5"), share("$arg2"), "tlen=$arg7:s32"]),
         },
     ]
 
@@ -500,6 +519,7 @@ class Pairer:
             "port": port,
             "uid": entry.get("uid"),
             "gid": entry.get("gid"),
+            "share": entry.get("share"),
             "pdir": entry.get("pdir"),
             "dir": entry.get("dir"),
             "name": cut_name(entry.get("name"), entry.get("flen")),
@@ -798,6 +818,14 @@ def load_records(patterns):
                     log(f"WARNING: {path}:{n} is not JSON, skipped")
 
 
+def where_of(r):
+    """'share:/pdir/dir'. A dataset's root directory is named "/" in the kernel,
+    so it adds nothing to the path."""
+    pdir, d = r.get("pdir"), r.get("dir")
+    path = "?" if d is None else "/" + "/".join(x for x in (pdir, d) if x and x != "/")
+    return f"{r['share']}:{path}" if r.get("share") else path
+
+
 def cmd_report(args):
     since = args.since.replace(" ", "T") if args.since else None
     until = args.until.replace(" ", "T") if args.until else None
@@ -819,14 +847,14 @@ def cmd_report(args):
             continue
         if args.client and r.get("client") != args.client:
             continue
-        if args.dir and args.dir not in (f"{r.get('pdir', '')}/{r.get('dir', '')}"):
+        if args.dir and args.dir not in where_of(r):
             continue
         rows.append(r)
 
     if args.csv:
         import csv
         cols = ["time", "op", "ok", "status", "client", "port", "uid", "gid",
-                "pdir", "dir", "name", "todir", "to", "type"]
+                "share", "pdir", "dir", "name", "todir", "to", "type"]
         w = csv.DictWriter(sys.stdout, fieldnames=cols, extrasaction="ignore")
         w.writeheader()
         for r in rows:
@@ -852,15 +880,12 @@ def cmd_report(args):
             return "result unknown (return event not seen)"
         return "OK" if r["ok"] else f"error, NFS status {r.get('status')}"
 
-    def where(r):
-        return f"{r.get('pdir') or '?'}/{r.get('dir') or '?'}"
-
     table("by operation / result",
           collections.Counter(f"{r['op']:<7} {result(r)}" for r in rows))
     table("by client", collections.Counter(r.get("client") for r in rows))
     table("by client + uid/gid", collections.Counter(
         f"{r.get('client')}  uid={r.get('uid')} gid={r.get('gid')}" for r in rows))
-    table("by directory (parent/dir)", collections.Counter(where(r) for r in rows))
+    table("by share:directory", collections.Counter(where_of(r) for r in rows))
     table("by UTC hour + client", collections.Counter(
         f"{r.get('time', '')[:13]}:00Z  {r.get('client')}" for r in rows), limit=48)
 
@@ -878,8 +903,9 @@ def cmd_report(args):
         for r in rows[:args.show]:
             target = f" -> {r.get('todir')}/{r.get('to')}" if r.get("op") == "rename" else ""
             flag = {True: "OK ", False: "ERR"}.get(r.get("ok"), "?  ")
+            w = where_of(r)
             print(f"  {r['time']}  {r['op']:<6} {flag} {r.get('client')} uid={r.get('uid')}  "
-                  f"{where(r)}/{r.get('name')}{target}")
+                  f"{w}{'' if w.endswith('/') else '/'}{r.get('name')}{target}")
     return 0
 
 
@@ -908,7 +934,7 @@ def main(argv=None):
     r.add_argument("--since", help="UTC, e.g. 2026-12-10T02:50")
     r.add_argument("--until", help="UTC, e.g. 2026-12-10T03:30")
     r.add_argument("--client", help="only this client IP")
-    r.add_argument("--dir", help="only paths whose parent/dir contains this text")
+    r.add_argument("--dir", help="only records whose share:/pdir/dir contains this text")
     r.add_argument("--show", type=int, default=20, help="print the first N records (default 20)")
     r.add_argument("--csv", action="store_true", help="print the records as CSV instead")
     r.set_defaults(func=cmd_report)

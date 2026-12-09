@@ -37,7 +37,7 @@ import subprocess
 import sys
 import time
 
-VERSION = "1.1.1"
+VERSION = "1.1.2"
 GROUP = "nfsaudit"          # trace event group and trace instance name
 LOG_PREFIX = "nfs-delete-audit-"
 PID_NAME = "nfs-delete-audit.pid"
@@ -264,12 +264,13 @@ def find_tracefs():
 
 
 def write_file(path, text, append=False):
-    """One write() to a tracefs file, like the shell's > and >>.
-    Not open(path, "a"): Python seeks to the end of an append file, and tracefs
-    files refuse that seek with EINVAL before anything is written. Not O_TRUNC
-    with append: on dynamic_events, O_TRUNC removes every dynamic event."""
-    flags = os.O_WRONLY | (os.O_APPEND if append else os.O_TRUNC)
-    fd = os.open(path, flags)
+    """One write(), exactly like the shell's > and >> (used for tracefs files and
+    the pid file). Not open(path, "a"): Python seeks to the end of an append file,
+    and tracefs files refuse that seek with EINVAL before anything is written.
+    Not O_TRUNC with append: on dynamic_events, O_TRUNC removes every dynamic event.
+    O_CREAT creates the pid file; on tracefs the files already exist."""
+    flags = os.O_WRONLY | os.O_CREAT | (os.O_APPEND if append else os.O_TRUNC)
+    fd = os.open(path, flags, 0o644)
     try:
         os.write(fd, text.encode())
     finally:

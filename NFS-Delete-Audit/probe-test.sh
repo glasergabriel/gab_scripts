@@ -1,0 +1,43 @@
+#!/bin/sh
+# probe-test.sh - find out which kind of trace probe the kernel accepts on nfsd_unlink.
+# Run as root when "nfs_delete_audit.py check" fails. Each line tries to register one
+# test probe (group "t1"), prints OK or FAIL with the kernel's error_log, and removes
+# the probe again at once. No other probe is touched.
+
+if [ "$(id -u)" != 0 ]; then echo "run as root"; exit 1; fi
+cd /sys/kernel/tracing 2>/dev/null || cd /sys/kernel/debug/tracing || { echo "tracefs not found"; exit 1; }
+
+echo "kernel $(uname -r)"
+echo "ftrace_enabled=$(cat /proc/sys/kernel/ftrace_enabled 2>/dev/null) lockdown=$(cat /sys/kernel/security/lockdown 2>/dev/null)"
+echo "nfsd_unlink in available_filter_functions: $(grep -cw nfsd_unlink available_filter_functions)"
+grep -w nfsd_unlink /proc/kallsyms
+echo "tools: $(command -v bpftool pahole | tr '\n' ' ')"
+echo
+
+t() {
+  n=${1%% *}; n=${n#*:}
+  : > error_log
+  if echo "$1" >> dynamic_events 2>/dev/null; then
+    echo "OK   $1"
+    echo "-:$n" >> dynamic_events
+  else
+    echo "FAIL $1"
+    sed 's/^/     /' error_log
+  fi
+}
+
+# fprobe (ftrace based): module function, then a vmlinux function as control
+t 'f:t1/a nfsd_unlink'
+t 'f:t1/b vfs_unlink'
+t 'f:t1/c nfsd_unlink $arg4:string'
+t 'f:t1/d nfsd_unlink fname:string'
+t 'f:t1/e nfsd_unlink rqstp->rq_xprt->xpt_remotebuf:string'
+# kprobe: no ftrace needed
+t 'p:t1/f nfsd_unlink'
+t 'p:t1/g nfsd_unlink $arg4:string'
+t 'p:t1/h nfsd_unlink fname:string'
+t 'p:t1/i nfsd_unlink rqstp->rq_xprt->xpt_remotebuf:string'
+t 'p:t1/j nfsd_unlink +0($arg1):x64'
+
+echo
+grep 't1/' dynamic_events || echo "clean: no test probes left"

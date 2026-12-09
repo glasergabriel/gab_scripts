@@ -38,7 +38,9 @@ python3 /mnt/<pool>/nfs-audit/nfs_delete_audit.py stop   --log-dir /mnt/<pool>/n
 ```
 
 `check` registers the probes once, removes them again, and prints
-`RESULT: ready` or the reason it cannot work. When the kernel refuses an
+`RESULT: ready` or the reason it cannot work. If the probes are refused, run `sh probe-test.sh` as root: it
+tries simpler fprobe and kprobe forms one by one and prints the kernel's answer
+to each. When the kernel refuses an
 optional column (uid, directory names), `check` says so and the logger runs
 without that column. The client address and file name are required.
 

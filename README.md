@@ -1,11 +1,12 @@
 # gab_scripts
 
-My own admin scripts for Windows. One folder per script, each with its own
-README. Windows PowerShell 5.1 unless the script says otherwise.
+My own admin scripts, mostly for Windows. One folder per script, each with its
+own README. Windows PowerShell 5.1 unless the script says otherwise.
 
 | Script | What it does |
 |--------|--------------|
 | [Remove-OldProfiles](Remove-OldProfiles/) | Deletes local user profiles not used for N days (default 90). Report only unless `-Delete`. Runs locally (PDQ Deploy) or on remote computers with `-ComputerName`. |
+| [NFS-Delete-Audit](NFS-Delete-Audit/) | Linux / TrueNAS SCALE, Python. Logs who deletes or renames files over NFS (client IP, uid, directory, name), using kernel trace probes on nfsd. Includes a report. |
 
 Related repository:
 [windows-update-reboot](https://github.com/glasergabriel/windows-update-reboot) -

@@ -20,6 +20,56 @@ Names used below are examples. Replace them with yours:
 All PowerShell here is for Windows PowerShell 5.1 (`powershell.exe`, the version built into Windows Server). It was
 run under 5.1 against a sample config file. Run it elevated on the SSRS nodes.
 
+## Step 0: read the current configuration first (changes nothing)
+
+Two read-only collectors gather everything the phases below look at. Run them before any change, review the
+reports, and keep them as the "before" record.
+
+**SSRS nodes and catalog:** [`Get-SsrsNlbConfig.ps1`](Get-SsrsNlbConfig.ps1) (Windows PowerShell 5.1)
+
+```powershell
+powershell.exe -ExecutionPolicy Bypass -File .\Get-SsrsNlbConfig.ps1 -ComputerName <node1>,<node2> -VipFqdn <vip-fqdn>
+```
+
+- Run it as an account that is local admin on the nodes and can read the catalog databases.
+- Remote nodes are read over WinRM. Alternatively, run it on each node without `-ComputerName`.
+- The catalog server, database and service account are taken from the first node's WMI. Override them with
+  `-SqlInstance`, `-ReportServerDb` and `-ServiceAccount`.
+- It writes `SsrsNlbConfig-<timestamp>.txt` (to read) and `.json` (complete data) to the current folder, or to
+  `-OutputFolder`.
+
+What it reads:
+
+| Area | Details |
+|---|---|
+| Per node (WMI, service, registry) | SSRS version, catalog server and database, service account and state, `BackConnectionHostNames`, `DisableLoopbackCheck` |
+| Per node (`RSReportServer.config`) | `InstallationID`, MachineKey (a short hash and key lengths, never the keys), `Hostname`, `UrlRoot`, `ReportServerUrl`, authentication types, Extended Protection, URL reservations, read-only flag, existing backups |
+| Across nodes | Side-by-side comparison; flags duplicate InstallationIDs |
+| Catalog | Server properties (`SessionTimeout`, `SessionAccessTimeout`, `CleanupCycleMinutes`, ...), scale-out members from `dbo.Keys` (without key material) |
+| Execution log | Executions per node and status counts for the last 7 days (`-Days`), renders over 300 and 900 seconds, top 10 longest |
+| ReportServerTempDB | File sizes and growth settings, space per table, recovery model |
+| Kerberos | DNS for the VIP; `setspn -Q` for `HTTP/<vip-fqdn>` and the short name; `setspn -L` for the service account |
+
+The reports contain server, database and account names, but no keys or passwords.
+
+**F5 virtual server:** [`Get-F5SsrsConfig.sh`](Get-F5SsrsConfig.sh), run in the BIG-IP bash shell
+
+```
+bash Get-F5SsrsConfig.sh vs_ssrs
+```
+
+It uses only `tmsh list` and `tmsh show`, so it changes nothing. It captures:
+- the virtual server with all properties
+- every attached profile with all properties, including the TCP idle timeout, OneConnect and NTLM settings
+- the persistence profiles
+- the pool, its members' status and its monitors
+- SNAT and iRules
+- connection statistics
+- the BIG-IP version and sync status
+
+Passphrases are replaced with `<redacted>`. The output is written to `/var/tmp/f5-ssrs-<vs>-<timestamp>.txt`.
+Run it with no argument to list the virtual servers.
+
 ## Paths (SSRS 2022 standalone install)
 
 | Item | Path or name |

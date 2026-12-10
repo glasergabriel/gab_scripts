@@ -1,0 +1,423 @@
+# SSRS-ScaleOut-F5
+
+Runbook: fix `rsExecutionNotFound` ("The report execution ... has expired or cannot be found") for an
+SSRS 2022 native-mode scale-out behind an F5 BIG-IP LTM virtual server.
+
+Goal: a user opens or configures a report, sits idle for up to 2 hours, and carries on without the error.
+
+Teams: SSRS/DBA, AD/Windows, Network/F5. Window: 60-90 minutes, rolling restarts, no VIP downtime
+(drain each node in the F5 pool before touching it).
+
+Names used below are examples. Replace them with yours:
+
+| Example | Meaning |
+|---|---|
+| `vs_ssrs` | F5 virtual server for SSRS |
+| `http_ssrs`, `clientssl_ssrs`, `oneconnect_ssrs`, `serverssl`, `tcp_ssrs` | Profiles already on that virtual server (HTTP, client SSL, OneConnect, server SSL, TCP) |
+| `<vip-fqdn>`, `<vip-shortname>` | DNS names of the VIP |
+| `<DOMAIN>\<ssrs-svc>` | Shared SSRS service account |
+
+Items marked **VERIFY** could not be confirmed from vendor documentation. Test them in a lab first.
+
+## Paths (SSRS 2022 standalone install)
+
+| Item | Path or name |
+|---|---|
+| Install root | `C:\Program Files\Microsoft SQL Server Reporting Services\SSRS\` |
+| Config file | `...\SSRS\ReportServer\RSReportServer.config` (MachineKey goes here, not in web.config) |
+| Service | `SQLServerReportingServices` |
+| Tools | `...\SSRS\Tools\Binn\` (`rskeymgmt.exe`, `rs.exe`) |
+| Endpoints | `/Reports` (portal), `/ReportServer` (web service) |
+| Logs | `...\SSRS\LogFiles\ReportServerService_*.log` |
+
+## 0. Find out what is actually failing
+
+| | A: session expired or view state rejected | B: F5 closed the TCP flow |
+|---|---|---|
+| Symptom | Idle, then click, page or export gives `rsExecutionNotFound` | Report hangs mid-render, connection reset |
+| Cause | Session expired (`SessionTimeout` default 600 s), or a node cannot validate view state created by another node | F5 idle timeout closes the flow while a long query or render sends no bytes |
+| Fix | Raise `SessionTimeout`; shared MachineKey; Hostname and UrlRoot | Longer TCP idle timeout |
+| Tell | Failure follows idle time. View-state or MAC errors in the log point at MachineKey | Failure follows render time, not idle time |
+
+The target scenario (idle 1-2 hours, then resume) is **A**, and the 10-minute default points first at
+`SessionTimeout`. Read `ReportServerService_*.log` for a failing request before you start. A shared MachineKey
+is required for any NLB scale-out anyway (Microsoft: needed "so that users can view interactive HTML reports"),
+so Phase 1 is worth doing even if the log shows only expiry.
+
+### 0.1 Baseline queries (read-only)
+
+```sql
+USE ReportServer;
+SELECT Name, Value FROM dbo.ConfigurationInfo WITH (NOLOCK)
+WHERE Name IN ('SessionTimeout','SessionAccessTimeout','UseSessionCookies','CleanupCycleMinutes');
+
+SELECT TOP 100 InstanceName, ItemPath, UserName, TimeStart, [Status], ByteCount, [RowCount],
+       TimeDataRetrieval + TimeProcessing + TimeRendering AS TotalTimeMS
+FROM dbo.ExecutionLog3 WITH (NOLOCK) ORDER BY TimeStart DESC;
+
+-- Space used per table in ReportServerTempDB (no column names assumed)
+USE ReportServerTempDB;
+SELECT t.name AS TableName, SUM(ps.row_count) AS Rows_,
+       SUM(ps.reserved_page_count) * 8 / 1024 AS ReservedMB
+FROM sys.dm_db_partition_stats ps JOIN sys.tables t ON t.object_id = ps.object_id
+WHERE ps.index_id IN (0,1)
+GROUP BY t.name ORDER BY ReservedMB DESC;
+```
+
+`SessionData` is a legacy table: Microsoft's SQLCAT notes say SSRS 2008 and later "in general does not write"
+to `ChunkData`, `SnapshotData` and `SessionData`, and session snapshots go to the `Segment` table instead. Do not
+build checks on those legacy tables. Use the space query above to watch growth.
+
+### 0.2 Check the scale-out and InstallationIDs
+
+- Report Server Configuration Manager > Scale-out Deployment: every node shows `Joined`. Or run `rskeymgmt.exe -l`.
+- Every node points at the same catalog database (`<Dsn>` is encrypted, so check in Configuration Manager >
+  Database).
+- Look for duplicate `InstallationID` values (cloned VMs):
+
+```powershell
+Select-String -Path 'C:\Program Files\Microsoft SQL Server Reporting Services\SSRS\ReportServer\RSReportServer.config' -Pattern '<InstallationID>'
+```
+
+**Do not edit a duplicate InstallationID in the file.** It ties the node to its row in the keys table. Remove the
+node from the scale-out (`rskeymgmt -r <InstallationID>` from a healthy node), fix or rebuild it, then join it again
+(`rskeymgmt -j`).
+
+### 0.3 Save the current F5 state (needed for rollback)
+
+From the BIG-IP bash shell:
+
+```
+tmsh list ltm virtual vs_ssrs > /var/tmp/vs_ssrs_before.txt
+tmsh list ltm profile tcp tcp_ssrs all-properties >> /var/tmp/vs_ssrs_before.txt
+tmsh save sys ucs pre_ssrs_change
+```
+
+## Order of work
+
+0 diagnostics -> 1 MachineKey, Hostname, UrlRoot -> gate (tests 1 and 2) -> 2 TempDB and SessionTimeout ->
+3 SPNs (BackConnectionHostNames only if you see loopback 401s) -> 4 F5 -> 5 acceptance tests.
+
+Before every restart or reboot: disable the node in the F5 pool, wait for its connections to drain, do the work,
+enable it, confirm the monitor is green, then move to the next node.
+
+## Phase 1: shared MachineKey and VIP URLs (SSRS/DBA)
+
+### 1.1 Generate the keys once
+
+Keep them in your secrets vault, not in tickets or chat. Every node gets the identical pair.
+
+```powershell
+function New-CryptoHex([int]$byteCount) {
+    $bytes = New-Object byte[] $byteCount
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
+    ($bytes | ForEach-Object { $_.ToString('X2') }) -join ''
+}
+$validationKey = New-CryptoHex 64   # 128 hex characters
+$decryptionKey = New-CryptoHex 32   # 64 hex characters (AES-256)
+```
+
+### 1.2 Apply on each node (elevated, node drained)
+
+This matches Microsoft's documented element for SSRS 2017 and later:
+`<MachineKey ValidationKey="..." DecryptionKey="..." Validation="SHA1" Decryption="AES"/>` inside `<Configuration>`.
+Casing matters.
+
+```powershell
+param(
+    [Parameter(Mandatory)][string]$VipFqdn,
+    [Parameter(Mandatory)][string]$ValidationKey,
+    [Parameter(Mandatory)][string]$DecryptionKey
+)
+$dir    = 'C:\Program Files\Microsoft SQL Server Reporting Services\SSRS\ReportServer'
+$config = Join-Path $dir 'RSReportServer.config'
+$backup = Join-Path $dir ('RSReportServer.config.{0:yyyyMMdd-HHmmss}.bak' -f (Get-Date))
+Copy-Item $config $backup -Force
+Write-Host "[+] Backup: $backup"
+
+$xml = New-Object System.Xml.XmlDocument
+$xml.PreserveWhitespace = $true
+$xml.Load($config)
+$root = $xml.Configuration
+
+$old = $root.MachineKey
+if ($old) { [void]$root.RemoveChild($old) }
+$mk = $xml.CreateElement('MachineKey')
+$mk.SetAttribute('ValidationKey', $ValidationKey)
+$mk.SetAttribute('DecryptionKey', $DecryptionKey)
+$mk.SetAttribute('Validation', 'SHA1')
+$mk.SetAttribute('Decryption', 'AES')
+[void]$root.AppendChild($mk)
+
+$svc = $root.Service
+foreach ($name in 'Hostname','UrlRoot') {
+    if (-not $svc.SelectSingleNode($name)) { [void]$svc.AppendChild($xml.CreateElement($name)) }
+}
+$svc.SelectSingleNode('Hostname').InnerText = $VipFqdn
+$svc.SelectSingleNode('UrlRoot').InnerText  = "https://$VipFqdn/ReportServer"
+# Do not change <ReportServerUrl>: Microsoft says it adds a round trip through the VIP for every internal request.
+
+$xml.Save($config)
+Write-Host "[+] MachineKey, Hostname, UrlRoot applied on $env:COMPUTERNAME"
+```
+
+Microsoft warns that opening the Reporting Services configuration tool afterwards can reset `<ReportServerUrl>` to
+its default. Keep the backup, and run the drift check (below) after anyone uses the tool.
+
+### 1.3 Restart and gate
+
+`Restart-Service SQLServerReportingServices -Force` on one drained node at a time. Then, through the VIP with
+cleared cookies, open 5 different reports and run:
+
+```sql
+SELECT TOP 5 InstanceName, ItemPath, TimeStart, [Status]
+FROM ReportServer.dbo.ExecutionLog3 WITH (NOLOCK) ORDER BY TimeStart DESC;
+```
+
+If more than one `InstanceName` appears and all succeeded, carry on.
+
+## Phase 2: session lifetime and TempDB (SSRS/DBA)
+
+### 2.1 Pre-grow ReportServerTempDB from measurements
+
+```sql
+USE ReportServerTempDB;
+SELECT name, physical_name, size*8/1024 AS SizeMB,
+       CASE WHEN is_percent_growth = 1 THEN CAST(growth AS varchar(10)) + '%'
+            ELSE CAST(growth*8/1024 AS varchar(10)) + ' MB' END AS Growth
+FROM sys.database_files;
+```
+
+Session data lives roughly as long as `SessionTimeout`, so going from 600 s to 7200 s keeps it about 12 times
+longer. Take the peak reserved MB from the space query in 0.1 (run it at a busy time), multiply by 12, add
+headroom, and pre-grow to that size with fixed-MB growth. Microsoft's SQLCAT guidance also says to pre-grow
+rather than rely on autogrow, which causes fragmentation and blocking.
+
+```sql
+ALTER DATABASE ReportServerTempDB MODIFY FILE (NAME = N'ReportServerTempDB',     SIZE = <MB>MB, FILEGROWTH = 1024MB);
+ALTER DATABASE ReportServerTempDB MODIFY FILE (NAME = N'ReportServerTempDB_log', SIZE = <MB>MB, FILEGROWTH = 512MB);
+```
+
+Check the logical file names in the first query before running these.
+
+### 2.2 Set SessionTimeout the supported way
+
+In SSMS, connect to the Reporting Services instance (not the database engine) > right-click the server >
+Properties > Advanced > `SessionTimeout` = `7200`. (Or `rs.exe` with a script that calls `SetSystemProperties`.)
+
+Leave `SessionAccessTimeout` at its default. Do not UPDATE `dbo.ConfigurationInfo` directly; it is unsupported.
+Restart each node afterwards (drained), then re-run the `ConfigurationInfo` query from 0.1 to confirm `7200`.
+
+## Phase 3: authentication (AD/Windows)
+
+### 3.1 SPNs on the shared service account
+
+All nodes must run as the same domain account.
+
+```
+setspn -Q HTTP/<vip-fqdn>
+setspn -Q HTTP/<vip-shortname>
+setspn -S HTTP/<vip-fqdn>      <DOMAIN>\<ssrs-svc>
+setspn -S HTTP/<vip-shortname> <DOMAIN>\<ssrs-svc>
+setspn -L <DOMAIN>\<ssrs-svc>
+```
+
+`-S` refuses to add a duplicate. SNAT on the F5 does not break Kerberos, as long as clients ask for a ticket to
+`HTTP/<vip-fqdn>` and the service account holds that SPN. If reports query SQL Server with Windows integrated
+security, set up constrained delegation on the service account; protocol transition is needed only if clients can
+arrive over NTLM.
+
+### 3.2 BackConnectionHostNames (only if you see loopback 401s)
+
+Microsoft: this "is required if your server environment involves NTLM authentication on the local computer",
+where requests between the portal and the report server otherwise fail with 401. The loopback check does not
+affect Kerberos.
+
+```powershell
+$path = 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa\MSV1_0'
+$new  = @('<vip-shortname>','<vip-fqdn>')
+$cur  = (Get-ItemProperty $path -Name BackConnectionHostNames -ErrorAction SilentlyContinue).BackConnectionHostNames
+if ($cur) { $new = @($cur) + $new | Select-Object -Unique }
+New-ItemProperty $path -Name BackConnectionHostNames -PropertyType MultiString -Value $new -Force
+```
+
+If the value exists as a `REG_DWORD`, delete it first. Microsoft's KB says to restart the server for this to take
+effect, so plan one reboot per node, drained, one at a time.
+
+### 3.3 Authentication settings
+
+In `RSReportServer.config`, `<AuthenticationTypes>` should list `<RSWindowsNegotiate/>` before
+`<RSWindowsNTLM/>`. Keep `<RSWindowsExtendedProtectionLevel>Off</...>` and
+`<RSWindowsExtendedProtectionScenario>Proxy</...>`: turning Extended Protection on while the F5 terminates and
+re-encrypts TLS breaks authentication.
+
+## Phase 4: F5 BIG-IP (Network/F5)
+
+Never use `profiles replace-all-with` on this virtual server. It would remove the OneConnect, server SSL, client
+SSL (your certificate) and HTTP profiles, and the backend would get plain HTTP.
+
+### 4.1 TCP idle timeout (failure B)
+
+If `tcp_ssrs` is used only by this virtual server, change it in place (old value saved in step 0.3):
+
+```
+tmsh modify ltm profile tcp tcp_ssrs idle-timeout 900
+```
+
+If it is shared with other virtual servers, create a child profile and swap it in one transaction. Run this
+inside an interactive `tmsh` session (a transaction does not survive separate `tmsh ...` calls from bash):
+
+```
+create cli transaction
+create ltm profile tcp tcp_ssrs_900 defaults-from tcp_ssrs idle-timeout 900
+modify ltm virtual vs_ssrs profiles delete { tcp_ssrs }
+modify ltm virtual vs_ssrs profiles add { tcp_ssrs_900 }
+submit cli transaction
+save sys config
+```
+
+Do not use 7200: idle browser sockets close within minutes, and a 2-hour timeout only fills the connection table.
+Check whether the TCP profile applies to both sides (`context all`); the server-side leg can time out too.
+
+### 4.2 Cookie persistence (fallback only)
+
+With a shared MachineKey and sessions held in the catalog, persistence is a fallback, not a requirement. Check what
+is already set: `tmsh list ltm virtual vs_ssrs persist`.
+
+```
+tmsh create ltm persistence cookie cookie_ssrs defaults-from cookie
+tmsh modify ltm virtual vs_ssrs persist replace-all-with { cookie_ssrs { default yes } }
+```
+
+`persist replace-all-with` replaces only the persistence list, not profiles; use it only if the saved state shows no
+persistence you need to keep. Defaults from the tmsh reference: method `insert`, and `expiration` accepts
+`d:h:m:s`, `h:m:s`, `m:s`, seconds or `session-cookie`. A session cookie (expires when the browser closes) is enough;
+set `expiration 2:0:0` only if it must survive a browser restart.
+
+### 4.3 NTLM profile (only if clients fall back to NTLM)
+
+Find out from the `Authorization:` request header (`Negotiate YII...` is Kerberos, `NTLM TlRM...` or
+`Negotiate TlRM...` is NTLM), not from `klist`.
+
+```
+tmsh create ltm profile ntlm ntlm_ssrs defaults-from ntlm insert-cookie-passphrase <new-passphrase>
+tmsh modify ltm virtual vs_ssrs profiles add { ntlm_ssrs }
+tmsh list ltm virtual vs_ssrs profiles
+tmsh save sys config
+```
+
+The NTLM profile inserts a cookie (default name `NTLMconnpool`) on the server's 401. Later requests reuse that
+server-side connection only if they carry the matching cookie, and by default the pool is keyed by NTLM user. The
+default `insert-cookie-passphrase` is `mypassphrase`, so set your own. Check F5 bugs 922413 (memory use with many
+long-lived NTLM connections) and 646604 (client hang with NTLM plus OneConnect) against your BIG-IP version. Fixing
+the reason Kerberos fails is the real cure; this profile only contains the damage.
+
+### 4.4 APM (if used)
+
+Set the access profile's Inactivity Timeout to 7200 seconds. Leave Maximum Session Timeout at its default.
+
+### 4.5 Sync an HA pair
+
+```
+tmsh show cm sync-status
+tmsh run cm config-sync to-group <device-group-name>
+```
+
+Confirm the sync direction before running it.
+
+## Guardrails
+
+Drift check across nodes. It shows a short hash, never the keys:
+
+```powershell
+$servers = '<node1>','<node2>'
+$sha = [Security.Cryptography.SHA256]::Create()
+foreach ($s in $servers) {
+    $p = "\\$s\C$\Program Files\Microsoft SQL Server Reporting Services\SSRS\ReportServer\RSReportServer.config"
+    if (-not (Test-Path $p)) { Write-Warning "Cannot reach $p"; continue }
+    $c  = New-Object System.Xml.XmlDocument; $c.Load($p)
+    $mk = $c.Configuration.MachineKey
+    $raw = "$($mk.ValidationKey)|$($mk.DecryptionKey)|$($mk.Validation)|$($mk.Decryption)"
+    $h  = ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($raw))) -replace '-','').Substring(0,16)
+    [pscustomobject]@{
+        Server          = $s
+        MachineKeyHash  = $h
+        Hostname        = $c.Configuration.Service.Hostname
+        UrlRoot         = $c.Configuration.Service.UrlRoot
+        ReportServerUrl = $c.Configuration.Service.ReportServerUrl
+    }
+}
+```
+
+All rows must show the same hash, Hostname and UrlRoot.
+
+Do not mark `RSReportServer.config` read-only: updates and the service itself write to it. Use the drift check,
+backups and NTFS permissions instead.
+
+## Phase 5: acceptance tests
+
+| # | Test | Expected | Owner |
+|---|---|---|---|
+| 1 | Clear cookies, open 5 reports through the VIP | All render | SSRS/DBA |
+| 2 | Query `ExecutionLog3` after test 1 | More than one `InstanceName` | SSRS/DBA |
+| 3 | Open an interactive report, idle 90 minutes, then page or export | Works, no `rsExecutionNotFound` | SSRS/DBA |
+| 4 | Disable F5 persistence, repeat test 3 | Still works, so MachineKey is doing its job | F5/DBA |
+| 5 | Export to PDF or Excel, click a drillthrough link | Link uses the VIP name, not a node name | SSRS/DBA |
+| 6 | Re-run the `ConfigurationInfo` query | `SessionTimeout` = 7200 | SSRS/DBA |
+| 7 | `klist` on a client after opening a report | Ticket for `HTTP/<vip-fqdn>` | AD/Windows |
+| 8 | Browse `/Reports` subfolders | No 401 | AD/Windows |
+| 9 | Disable one node in the pool mid-session | Session continues on the other node, no prompt | F5/DBA |
+| 10 | TempDB space query after one business day | Within the pre-grown size, no autogrow events | SSRS/DBA |
+| 11 | Run a 10-15 minute report | Completes, no reset (failure B) | F5/DBA |
+
+## Rollback
+
+SessionTimeout: set it back to 600 in SSMS Server Properties > Advanced.
+
+Config file, on a drained node:
+
+```powershell
+$dir = 'C:\Program Files\Microsoft SQL Server Reporting Services\SSRS\ReportServer'
+$b = Get-ChildItem $dir -Filter 'RSReportServer.config.*.bak' | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+if ($b) {
+    Copy-Item $b.FullName (Join-Path $dir 'RSReportServer.config') -Force
+    Restart-Service SQLServerReportingServices -Force
+}
+```
+
+SPNs, only if this change added them:
+
+```
+setspn -D HTTP/<vip-fqdn>      <DOMAIN>\<ssrs-svc>
+setspn -D HTTP/<vip-shortname> <DOMAIN>\<ssrs-svc>
+```
+
+F5: undo only what was added, using `/var/tmp/vs_ssrs_before.txt`:
+
+```
+tmsh modify ltm profile tcp tcp_ssrs idle-timeout <original-value>
+tmsh modify ltm virtual vs_ssrs persist none
+tmsh modify ltm virtual vs_ssrs profiles delete { ntlm_ssrs }
+tmsh save sys config
+```
+
+Use `persist none` only if the saved state had no persistence; otherwise put the old profile back. Last resort:
+`tmsh load sys ucs pre_ssrs_change` restores the whole BIG-IP configuration, so plan for its impact.
+
+## Sources
+
+- Microsoft: [Configure a report server on a network load balancing cluster](https://learn.microsoft.com/en-us/sql/reporting-services/report-server/configure-a-report-server-on-a-network-load-balancing-cluster?view=sql-server-ver16)
+  (MachineKey element, Hostname, UrlRoot, ReportServerUrl, BackConnectionHostNames)
+- Microsoft: [Report Server Catalog Best Practices (SQLCAT)](https://learn.microsoft.com/en-us/archive/blogs/sqlcat/report-server-catalog-best-practices)
+  (legacy TempDB tables, Segment table, pre-growing, SessionTimeout and data lifetime)
+- Microsoft: [Loopback check and BackConnectionHostNames (KB 926642)](https://support.microsoft.com/kb/926642)
+- Microsoft: [Session timeout during execution](https://learn.microsoft.com/en-us/archive/blogs/jgalla/session-timeout-during-execution)
+  (SessionTimeout and SessionAccessTimeout system properties)
+- F5: [tmsh ltm profile ntlm](https://clouddocs.f5.com/cli/tmsh-reference/v16/modules/ltm/ltm_profile_ntlm.html),
+  [tmsh ltm persistence cookie](https://clouddocs.f5.com/cli/tmsh-reference/v16/modules/ltm/ltm_persistence_cookie.html),
+  [tmsh cli transaction](https://clouddocs.f5.com/cli/tmsh-reference/v16/modules/cli/cli_transaction.html)
+- F5: [LTM profiles reference, NTLM and OneConnect](https://techdocs.f5.com/en-us/bigip-16-1-0/big-ip-local-traffic-management-profiles-reference/other-profiles.html)
+- F5 bugs: [922413](https://cdn.f5.com/product/bugtracker/ID922413.html), [646604](https://cdn.f5.com/product/bugtracker/ID646604.html)
+- F5 K13004262 (TCP idle timeout and keep-alive interval) is referenced on F5's forums; open it on my.f5.com to
+  read it.

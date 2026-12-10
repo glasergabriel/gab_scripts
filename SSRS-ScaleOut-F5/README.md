@@ -17,7 +17,8 @@ Names used below are examples. Replace them with yours:
 | `<vip-fqdn>`, `<vip-shortname>` | DNS names of the VIP |
 | `<DOMAIN>\<ssrs-svc>` | Shared SSRS service account |
 
-Items marked **VERIFY** could not be confirmed from vendor documentation. Test them in a lab first.
+All PowerShell here is for Windows PowerShell 5.1 (`powershell.exe`, the version built into Windows Server). It was
+run under 5.1 against a sample config file. Run it elevated on the SSRS nodes.
 
 ## Paths (SSRS 2022 standalone install)
 
@@ -120,6 +121,11 @@ $decryptionKey = New-CryptoHex 32   # 64 hex characters (AES-256)
 
 ### 1.2 Apply on each node (elevated, node drained)
 
+Save this as `Set-SsrsNlbConfig.ps1` and run it with
+`powershell.exe -ExecutionPolicy Bypass -File .\Set-SsrsNlbConfig.ps1 -VipFqdn <vip-fqdn> -ValidationKey <key> -DecryptionKey <key>`.
+It is safe to run again: it replaces the MachineKey rather than adding a second one. The first run also keeps
+`RSReportServer.config.pre-change.bak`, which rollback uses, and later runs never overwrite it.
+
 This matches Microsoft's documented element for SSRS 2017 and later:
 `<MachineKey ValidationKey="..." DecryptionKey="..." Validation="SHA1" Decryption="AES"/>` inside `<Configuration>`.
 Casing matters.
@@ -133,6 +139,11 @@ param(
 $dir    = 'C:\Program Files\Microsoft SQL Server Reporting Services\SSRS\ReportServer'
 $config = Join-Path $dir 'RSReportServer.config'
 $backup = Join-Path $dir ('RSReportServer.config.{0:yyyyMMdd-HHmmss}.bak' -f (Get-Date))
+$original = Join-Path $dir 'RSReportServer.config.pre-change.bak'
+if (-not (Test-Path $original)) {
+    Copy-Item $config $original
+    Write-Host "[+] Original kept for rollback: $original"
+}
 Copy-Item $config $backup -Force
 Write-Host "[+] Backup: $backup"
 
@@ -379,10 +390,13 @@ Config file, on a drained node:
 
 ```powershell
 $dir = 'C:\Program Files\Microsoft SQL Server Reporting Services\SSRS\ReportServer'
-$b = Get-ChildItem $dir -Filter 'RSReportServer.config.*.bak' | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-if ($b) {
-    Copy-Item $b.FullName (Join-Path $dir 'RSReportServer.config') -Force
+$original = Join-Path $dir 'RSReportServer.config.pre-change.bak'
+if (Test-Path $original) {
+    Copy-Item $original (Join-Path $dir 'RSReportServer.config') -Force
     Restart-Service SQLServerReportingServices -Force
+    Write-Host "[+] Restored $original"
+} else {
+    Write-Warning "No pre-change backup in $dir; restore one of the timestamped .bak files by hand."
 }
 ```
 

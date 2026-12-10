@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Reads the current SSRS scale-out configuration. Changes nothing.
 
@@ -20,8 +20,13 @@
 
     Kerberos: SPNs registered for the VIP name and for the SSRS service account.
 
-    Writes a .txt report (for reading) and a .json file (complete data).
-    The report contains server, database and account names, but no keys or passwords.
+    Writes a .txt report (for reading) and a .json file (complete data). Both are
+    anonymized by default: server names, IP addresses, domains, accounts, AD paths
+    (distinguished names), URL hosts, GUIDs and report paths are replaced with tokens
+    such as NODE1, SQLHOST1, VIP1, DOMAIN1, ACCOUNT1, DN1, IP1, GUID1, REPORT1. The same
+    value always gets the same token. A separate ...-MAP-PRIVATE.csv lists which token is
+    which real value: keep that file, share only the report. No keys or passwords are
+    collected at all.
 
     Windows PowerShell 5.1. Read-only: no Set-*, no UPDATE, no registry or file writes
     except the two report files.
@@ -48,6 +53,9 @@
     Full path of RSReportServer.config on the nodes, if WMI cannot supply it and SSRS is
     not in the default folder.
 
+.PARAMETER ShowNames
+    Do not anonymize. For use inside your organization only.
+
 .PARAMETER OutputFolder
     Where to write the report files. Default: the current folder.
 
@@ -63,11 +71,12 @@ param(
     [string]$ServiceAccount,
     [int]$Days = 7,
     [string]$ConfigPath,
+    [switch]$ShowNames,
     [string]$OutputFolder = (Get-Location).Path
 )
 
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '1.0.0'
+$ScriptVersion = '1.1.0'
 $script:SqlDown = $false
 
 # ---------------------------------------------------------------------------
@@ -375,13 +384,191 @@ if ($ServiceAccount -and $ServiceAccount -notmatch '^(NT SERVICE|NT AUTHORITY)\\
 if ($spn.Count) { $report.Spn = $spn }
 
 # ---------------------------------------------------------------------------
-# 4. Write the report
+# 4. Anonymize: every server name, IP, domain, account, AD path, URL host,
+#    GUID and report path becomes a token (NODE1, SQLHOST1, VIP1, IP1, DN1, ...).
+#    The same value always gets the same token, so nodes can still be compared.
+#    The token-to-value map goes to a separate private file.
+# ---------------------------------------------------------------------------
+$script:TokenOf  = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([StringComparer]::OrdinalIgnoreCase)
+$script:Counter  = @{}
+$script:MapRows  = New-Object System.Collections.Generic.List[object]
+$script:Known    = New-Object System.Collections.Generic.List[object]   # literal names to replace
+$builtinDomains  = '^(NT SERVICE|NT AUTHORITY|BUILTIN|NT VIRTUAL MACHINE|IIS APPPOOL|Window Manager|Font Driver Host)$'
+$fileExtensions  = '^(config|json|txt|exe|dll|bak|log|ps1|psd1|psm1|mdf|ldf|ndf|xml|csv|crt|key|pem|pfx|cer|rdl|rds|rsd|aspx|asmx|svc|html?|js|css|sh|app)$'
+
+function Get-Token([string]$Kind, [string]$Value) {
+    $k = "$Kind|$Value"
+    if (-not $script:TokenOf.ContainsKey($k)) {
+        $script:Counter[$Kind] = 1 + [int]$script:Counter[$Kind]
+        $t = "$Kind$($script:Counter[$Kind])"
+        $script:TokenOf[$k] = $t
+        $script:MapRows.Add([pscustomobject]@{ Token = $t; Kind = $Kind; Value = $Value })
+    }
+    $script:TokenOf[$k]
+}
+
+function Test-IPAddress([string]$s) {
+    $ip = $null
+    [System.Net.IPAddress]::TryParse($s, [ref]$ip) -and $s -match '[.:]'
+}
+
+# A host is keyed by its first label, so "web01" and "web01.contoso.com" get the same token.
+function Register-Host([string]$Name, [string]$Kind) {
+    if (-not $Name) { return }
+    $Name = $Name.Trim().TrimStart('\')
+    if ($Name -in @('.', 'localhost', '(local)', '+', '*') -or (Test-IPAddress $Name)) { return }
+    $short = $Name.Split('.')[0]
+    if ($short.Length -lt 3) { return }
+    $existing = $script:MapRows | Where-Object { $_.Value -ieq $short -and $_.Kind -in 'NODE', 'SQLHOST', 'VIP', 'HOST', 'DOMAIN' } | Select-Object -First 1
+    $token = if ($existing) { $existing.Token } else { Get-Token $Kind $short }
+    $script:Known.Add([pscustomobject]@{ Value = $short; Token = $token })
+}
+
+function Register-SqlInstance([string]$Name) {
+    if (-not $Name) { return }
+    $hostPart = ($Name -split '[\\,]')[0]
+    Register-Host $hostPart 'SQLHOST'
+    if ($Name -match '\\([^,]+)') {
+        $inst = $Matches[1]
+        if ($inst -ne 'MSSQLSERVER' -and $inst.Length -ge 3) {
+            $script:Known.Add([pscustomobject]@{ Value = $inst; Token = (Get-Token 'SQLINSTANCE' $inst) })
+        }
+    }
+}
+
+function Register-Account([string]$Account) {
+    if (-not $Account) { return }
+    if ($Account -match '^(.+?)\\(.+)$') {
+        $dom = $Matches[1]; $user = $Matches[2]
+        if ($dom -match $builtinDomains) { return }
+        Register-Host $dom 'DOMAIN'
+        if ($user.Length -ge 3) { $script:Known.Add([pscustomobject]@{ Value = $user; Token = (Get-Token 'ACCOUNT' $user) }) }
+    } elseif ($Account -match '^(.+)@(.+)$') {
+        $user = $Matches[1]
+        if ($user.Length -ge 3) { $script:Known.Add([pscustomobject]@{ Value = $user; Token = (Get-Token 'ACCOUNT' $user) }) }
+        Register-Host $Matches[2] 'DOMAIN'
+    }
+}
+
+# Token for a host name: the known token if its first label is known, else an IP or HOST token.
+function Resolve-HostToken([string]$Name) {
+    if ($Name -in @('+', '*', 'localhost') -or $Name -match '^(NODE|SQLHOST|VIP|HOST|DOMAIN|IP)\d+$') { return $Name }
+    if (Test-IPAddress $Name) { return Get-Token 'IP' $Name }
+    $short = $Name.Split('.')[0]
+    $k = $script:Known | Where-Object { $_.Value -ieq $short } | Select-Object -First 1
+    if ($k) { $k.Token } else { Get-Token 'HOST' $short }
+}
+
+function Protect-Text([string]$Text) {
+    if (-not $Text) { return $Text }
+    $s = $Text
+
+    # 1. AD distinguished names (CN=...,OU=...,DC=...), before anything inside them is replaced
+    $s = [regex]::Replace($s, '(?i)\b(?:(?:CN|OU|O|L|C|ST)=[^,"\r\n]+?,\s*)*DC=[A-Za-z0-9-]+(?:,\s*DC=[A-Za-z0-9-]+)*',
+        { param($m) Get-Token 'DN' $m.Value })
+
+    # 2. User principal names and e-mail addresses
+    $s = [regex]::Replace($s, '\b[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+\b',
+        { param($m) Get-Token 'UPN' $m.Value })
+
+    # 3. Known names, longest first. A host name also swallows any DNS suffix after it.
+    #    Not after "/" (so the /Reports path is not taken for a host called "reports");
+    #    SPNs and URLs are handled next.
+    foreach ($k in ($script:Known | Sort-Object { $_.Value.Length } -Descending)) {
+        $pattern = '(?<![A-Za-z0-9_./-])' + [regex]::Escape($k.Value) + '(?:\.[A-Za-z0-9_-]+)*(?![A-Za-z0-9_-])'
+        $s = [regex]::Replace($s, $pattern, $k.Token, 'IgnoreCase')
+    }
+
+    # 4. SPNs (HTTP/host, MSSQLSvc/host:1433, ...), UNC paths and URL hosts
+    $s = [regex]::Replace($s, '\b(HTTP|HOST|MSSQLSvc|RestrictedKrbHost|WSMAN|TERMSRV|ldap|cifs|GC|DNS)/([A-Za-z][A-Za-z0-9_.-]*)', {
+        param($m) $m.Groups[1].Value + '/' + (Resolve-HostToken $m.Groups[2].Value)
+    }, 'IgnoreCase')
+    #    A UNC path starts a value (\\server\share, or \\\\server\\share inside JSON);
+    #    "C:\Users" is not one.
+    $s = [regex]::Replace($s, '(?<=(?:^|[\s"''=(,])(?:\\\\\\\\|\\\\))[A-Za-z0-9_.-]+(?=\\)', {
+        param($m) Resolve-HostToken $m.Value
+    }, 'Multiline')
+    $s = [regex]::Replace($s, '(?i)(?<=\bhttps?://)[^/:\s\[\]"''<>]+', { param($m) Resolve-HostToken $m.Value })
+
+    # 5. GUIDs (InstallationIDs): same GUID, same token, so duplicates stay visible
+    $s = [regex]::Replace($s, '(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b',
+        { param($m) Get-Token 'GUID' $m.Value.ToLowerInvariant() })
+
+    # 6. IP addresses, line by line, skipping version lines (16.0.1.2 is a version, not an IP)
+    $lines = $s -split "`n"
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        if ($lines[$i] -match '(?i)version|PSVersion|"PowerShell"') { continue }
+        $lines[$i] = [regex]::Replace($lines[$i], '(?<![\d.])(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?![\d.])', {
+            param($m)
+            if ($m.Value -in @('0.0.0.0', '127.0.0.1') -or $m.Value -like '255.*') { $m.Value } else { Get-Token 'IP' $m.Value }
+        })
+        $lines[$i] = [regex]::Replace($lines[$i], '(?i)(?<![0-9a-f:])(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}(?:%\d+)?(?![0-9a-f:])', {
+            param($m)
+            $v = $m.Value
+            $colons = ($v.ToCharArray() | Where-Object { $_ -eq ':' }).Count
+            if (($colons -ge 3 -or $v.Contains('::')) -and $v -match '[0-9a-f]' -and (Test-IPAddress ($v -replace '%\d+$', ''))) { Get-Token 'IP' $v } else { $v }
+        })
+    }
+    $s = $lines -join "`n"
+
+    # 7. Any other DNS name, keeping a file extension: three or more labels, or two with an
+    #    alphabetic TLD. Version numbers (v16.0.1) and .NET type names are left alone.
+    $s = [regex]::Replace($s, '(?<![A-Za-z0-9_.-])[A-Za-z0-9_-]*[A-Za-z][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+)+(?![A-Za-z0-9_-])', {
+        param($m)
+        $labels = @($m.Value.Split('.'))
+        $ext = ''
+        if ($labels[-1] -match $fileExtensions) { $ext = '.' + $labels[-1]; $labels = @($labels[0..($labels.Count - 2)]) }
+        if ($labels.Count -lt 2) { return $m.Value }
+        if ($labels[0] -match '^(System|Microsoft|Windows|dbo|sys|INFORMATION_SCHEMA)$') { return $m.Value }
+        if (@($labels[1..($labels.Count - 1)] | Where-Object { $_ -notmatch '^\d+$' }).Count -eq 0) { return $m.Value }
+        if ($labels.Count -eq 2 -and $labels[-1] -notmatch '^[A-Za-z]{2,24}$') { return $m.Value }
+        (Get-Token 'HOST' $labels[0]) + $ext
+    })
+    $s
+}
+
+$Anonymize = -not $ShowNames
+if ($Anonymize) {
+    if ($VipFqdn) { Register-Host $VipFqdn 'VIP' }
+    foreach ($n in $report.Nodes) {
+        Register-Host $n.Computer 'NODE'
+        Register-SqlInstance $n.DatabaseServer
+        Register-Account $n.ServiceAccount
+        if ($n.Service) { Register-Account $n.Service.StartName }
+        if ($n.Config) {
+            foreach ($h in @($n.Config.Hostname)) { Register-Host $h 'HOST' }
+            foreach ($u in @($n.Config.UrlReservations)) { Register-Account $u.Account }
+        }
+        if ($n.Loopback) { foreach ($h in @($n.Loopback.BackConnectionHostNames)) { Register-Host $h 'HOST' } }
+    }
+    Register-SqlInstance $SqlInstance
+    Register-Account $ServiceAccount
+    Register-Host $env:COMPUTERNAME 'HOST'
+    if ($report.Sql) {
+        foreach ($qr in $report.Sql.Queries) {
+            foreach ($row in $qr.Rows) {
+                foreach ($col in 'MachineName', 'InstanceName') {
+                    if ($row.PSObject.Properties[$col] -and $row.$col) { Register-Host (($row.$col -split '\\')[0]) 'NODE' }
+                }
+                # Report paths can name departments or customers: replace them outright.
+                if ($row.PSObject.Properties['ItemPath'] -and $row.ItemPath) { $row.ItemPath = Get-Token 'REPORT' $row.ItemPath }
+            }
+        }
+    }
+    if ($report.Dns -and $report.Dns.Addresses) { foreach ($a in $report.Dns.Addresses) { [void](Get-Token 'IP' $a) } }
+}
+
+# ---------------------------------------------------------------------------
+# 5. Write the report
 # ---------------------------------------------------------------------------
 $stamp    = Get-Date -Format 'yyyyMMdd-HHmmss'
 $jsonPath = Join-Path $OutputFolder "SsrsNlbConfig-$stamp.json"
 $txtPath  = Join-Path $OutputFolder "SsrsNlbConfig-$stamp.txt"
+$mapPath  = Join-Path $OutputFolder "SsrsNlbConfig-$stamp-MAP-PRIVATE.csv"
 
-$report | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $jsonPath -Encoding UTF8
+$jsonText = $report | ConvertTo-Json -Depth 8
+if ($Anonymize) { $jsonText = Protect-Text $jsonText }
+$jsonText | Set-Content -LiteralPath $jsonPath -Encoding UTF8
 
 $sb = New-Object System.Text.StringBuilder
 function Add-Line([string]$s = '') { [void]$sb.AppendLine($s) }
@@ -485,7 +672,17 @@ if ($report.Dns -or $report.Spn) {
     if ($report.Spn) { foreach ($k in $report.Spn.Keys) { Add-Line "-- setspn for $k"; Add-Line $report.Spn[$k]; Add-Line } }
 }
 
-$sb.ToString() | Set-Content -LiteralPath $txtPath -Encoding UTF8
+$text = $sb.ToString()
+if ($Anonymize) { $text = Protect-Text $text }
+$text | Set-Content -LiteralPath $txtPath -Encoding UTF8
+
 Write-Host ''
 Write-Host "Report: $txtPath"
 Write-Host "Data:   $jsonPath"
+if ($Anonymize) {
+    $script:MapRows | Sort-Object Kind, Token | Export-Csv -LiteralPath $mapPath -NoTypeInformation -Encoding UTF8
+    Write-Host "Map:    $mapPath"
+    Write-Host '        The map turns tokens back into real names. Keep it private; share only the report.' -ForegroundColor Yellow
+} else {
+    Write-Host 'Names are NOT anonymized (-ShowNames). Do not share this report outside your organization.' -ForegroundColor Yellow
+}

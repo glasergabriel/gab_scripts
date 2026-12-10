@@ -50,12 +50,30 @@ What it reads:
 | ReportServerTempDB | File sizes and growth settings, space per table, recovery model |
 | Kerberos | DNS for the VIP; `setspn -Q` for `HTTP/<vip-fqdn>` and the short name; `setspn -L` for the service account |
 
-The reports contain server, database and account names, but no keys or passwords.
+**The reports are anonymized.** Every identifying value is replaced with a token:
+
+| Value | Token |
+|---|---|
+| SSRS nodes, SQL host, SQL instance, VIP | `NODE1`, `SQLHOST1`, `SQLINSTANCE1`, `VIP1` |
+| Domains, accounts, UPNs | `DOMAIN1`, `ACCOUNT1`, `UPN1` |
+| AD paths (`CN=...,OU=...,DC=...`) | `DN1` |
+| Other hosts in URLs, UNC paths, SPNs or DNS names | `HOST1` |
+| IPv4 and IPv6 addresses | `IP1` |
+| InstallationIDs | `GUID1` |
+| Report paths | `REPORT1` |
+
+The same value always gets the same token. That keeps the reports comparable: two nodes with the same MachineKey
+hash match, and a duplicate InstallationID shows up as the same `GUID` token twice.
+
+The real values go into a separate `...-MAP-PRIVATE.csv` next to the report. Keep that file and share only the
+`.txt` (or `.json`). Use `-ShowNames` only for a report that stays inside your organization. No keys or passwords
+are collected in either mode.
 
 **F5 virtual server:** [`Get-F5SsrsConfig.sh`](Get-F5SsrsConfig.sh), run in the BIG-IP bash shell
 
 ```
 bash Get-F5SsrsConfig.sh vs_ssrs
+bash Get-F5SsrsConfig.sh vs_ssrs --show-names    # internal use only, not anonymized
 ```
 
 It uses only `tmsh list` and `tmsh show`, so it changes nothing. It captures:
@@ -67,8 +85,24 @@ It uses only `tmsh list` and `tmsh show`, so it changes nothing. It captures:
 - connection statistics
 - the BIG-IP version and sync status
 
-Passphrases are replaced with `<redacted>`. The output is written to `/var/tmp/f5-ssrs-<vs>-<timestamp>.txt`.
-Run it with no argument to list the virtual servers.
+Passwords, passphrases, secrets and descriptions are replaced with `<redacted>`. Names and addresses are anonymized
+the same way as the SSRS report (using Perl, which is part of BIG-IP):
+- the virtual server, pool, nodes, devices, device groups, SNAT pools and virtual addresses become `VS1`, `POOL1`,
+  `NODE1`, `DEVICE1`, `DEVGROUP1`, `SNATPOOL1` and `VADDR1`
+- IPs, DNS names (including certificate names), Host headers, monitor user names and AD paths become `IP1`,
+  `HOST1`, `ACCOUNT1` and `DN1`
+
+Profile names stay, because they show which profile is which.
+
+Output, readable by your account only:
+- `/var/tmp/f5-ssrs-<timestamp>.txt`: the report, which you can share
+- `/var/tmp/f5-ssrs-<timestamp>-MAP-PRIVATE.txt`: the token map, which you keep
+
+`--show-names` skips the anonymization (secrets are still redacted). Run the script with no argument to list the
+virtual servers.
+
+Anonymization is pattern-based. Skim the report once before you share it: a name in an unusual place (for example,
+inside an iRule) can slip through.
 
 ## Paths (SSRS 2022 standalone install)
 

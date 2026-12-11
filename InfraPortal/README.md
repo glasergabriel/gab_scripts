@@ -10,6 +10,24 @@ repository. Do not edit it by hand: change the source and build it again.
 This copy was built with `-NoSeed`, so it carries no site data: a new server
 starts with an empty IPVPN site list, and a server that already has one keeps it.
 
+## Versions
+
+Every published script has a version: the date and time of the InfraPortal
+commit it was built from (`yyyy.MM.dd.HHmm`), so a higher number is newer
+code. [CHANGELOG.md](CHANGELOG.md) lists what changed in each one, and each
+version has a tag (`infraportal-v<version>`) and a
+[release](https://github.com/glasergabriel/gab_scripts/releases) with the
+script attached.
+
+- **This script's version:** in its first lines (`.NOTES`) and at the top of
+  its output when it runs.
+- **What a server runs:** at the bottom of the portal's sidebar (hover it for
+  the commit and the deploy time), or in `data\version.json` under the site
+  folder. The script prints it too before deploying, and warns if you are
+  about to install an older version than the one installed.
+- **An older version:** replace `main` in the download link with its tag,
+  e.g. `.../gab_scripts/infraportal-v2026.12.11.1451/InfraPortal/Deploy-InfraPortal.ps1`.
+
 ## Update a server
 
 On the IIS server, in Windows PowerShell 5.1 run as administrator (or

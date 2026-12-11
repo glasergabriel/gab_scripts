@@ -1,0 +1,12 @@
+# InfraPortal versions
+
+Newest first. The version is the date and time of the InfraPortal commit it
+was built from. Each version has a tag (infraportal-v<version>) and a
+release with the script attached.
+
+## 2026.12.11.1451 (commit 02d727f)
+
+- First versioned build: the Deploy script shows the version it installs and the one already installed, warns before a downgrade, and records it in data\version.json
+- The portal sidebar shows the deployed version (commit and deploy time on hover)
+- Windows Update: environments (dev, preprod1, preprod2, production1, production_system), each with its own SQL credential file
+- Windows Update: download the sanitized debug bundle of a run

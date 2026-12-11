@@ -4,6 +4,10 @@ Newest first. The version is the date and time of the InfraPortal commit it
 was built from. Each version has a tag (infraportal-v<version>) and a
 release with the script attached.
 
+## 2026.12.11.1957 (commit 8d490fc)
+
+- Windows Update: cap History's size, and tidy the by-hand run
+
 ## 2026.12.11.1915 (commit 11c747e)
 
 - Windows Update: run a queued run by hand, and a History tab

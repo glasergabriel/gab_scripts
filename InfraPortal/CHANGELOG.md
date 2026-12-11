@@ -4,6 +4,10 @@ Newest first. The version is the date and time of the InfraPortal commit it
 was built from. Each version has a tag (infraportal-v<version>) and a
 release with the script attached.
 
+## 2026.12.11.1459 (commit de824bd)
+
+- Build: -NoSeed, versioning, and publishing the Deploy script to gab_scripts
+
 ## 2026.12.11.1451 (commit 02d727f)
 
 - First versioned build: the Deploy script shows the version it installs and the one already installed, warns before a downgrade, and records it in data\version.json

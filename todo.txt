@@ -1,6 +1,8 @@
 ==============================================================================
- TODO - open tasks after the dry runs of 2026-12-03
+ TODO - open tasks, started after the dry runs of 2026-12-03
  (Staged-Reboot 2.13.0, Update-ExpectedBuilds 1.6.0)
+ Last updated 2026-12-13 (Staged-Reboot 2.18.2, Update-ExpectedBuilds
+ 1.8.1): InfraPortal UI added (tasks 12, 13). Older tasks unchanged.
 ==============================================================================
 Server names below are the aliases from the debug log (SRV-xx). The real
 names are in the local report of that run:
@@ -242,6 +244,8 @@ Goal: find out WHO deletes files over NFS (client IP + uid, file, time).
           admin runs Add-KdsRootKey -EffectiveImmediately, wait ~10 h)
       [ ] Install-WindowsFeature RSAT-AD-PowerShell on the admin host
       [ ] Install-StagedRebootTask.ps1 ... -WhatIf, then without -WhatIf
+          (on the InfraPortal host: Install-WinUpdateWorker.ps1 instead,
+          never both - see task 12)
       [ ] gMSA in the AD group that is local admin on the servers
       [ ] SQL logins + GRANTs for the gMSA on every replica
       [ ] First run of the task as a DRY RUN (-ScriptArguments '-Debug')
@@ -282,6 +286,39 @@ no missing update (not deployed to them).
       "!! Pre-flight ..." lines = something to fix first (firewall, health
       file, app). Check the AppBefore column: every checked server "OK".
   [ ] First live run with F5 waves: watch the [App] lines after each node.
+
+
+------------------------------------------------------------------------------
+12. First test of the InfraPortal UI (2026-12-14)               [NEXT]
+------------------------------------------------------------------------------
+The portal's Windows Update app runs these scripts as a gMSA (readme 6d).
+Steps: test-plan.txt part I.
+  [ ] Deploy the portal from main; the sidebar shows the new version
+  [ ] Install-WinUpdateWorker.ps1 with the gMSA; page shows "Worker online"
+  [ ] gMSA rights: local admin on the test servers (AD group via GPO,
+      NOT Domain Admins), SQL logins + GRANTs, read-only in SCCM
+  [ ] Settings; SQL credential file empty when the gMSA has SQL logins
+  [ ] Small plan (1-2 non-critical servers): dry run, then LIVE
+  [ ] History tab + debug bundle (aliases only)
+  [ ] Note every step that failed because of a missing gMSA right:
+      that decides what task 13 checks
+
+
+------------------------------------------------------------------------------
+13. Pre-flight check in the portal                    [AFTER TASK 12]
+------------------------------------------------------------------------------
+Decided 2026-12-13: after task 12, plan a "Pre-flight check" run in the
+portal that runs Invoke-TestPlan.ps1 through the worker, so it runs as
+the gMSA (the only easy way to prove the gMSA's real rights).
+  [ ] Invoke-TestPlan reads Staged-Reboot.settings.psd1, the portal passes
+      settings as parameters: decide how it gets them (change it HERE
+      first, then copy to the portal)
+  [ ] tests\ is not deployed with the portal: run with -SkipUnitTests -NoMail
+  [ ] A1 warns about files the portal does not deploy (Install-
+      StagedRebootTask.ps1, Update-FromGitHub.ps1, todo.txt, the example
+      settings file): expected there - decide whether A1 skips them
+  Not planned (decided): SCCM tuning options in the UI (only if the
+  defaults fail), Invoke-LocalUpdate.ps1 in the UI, -LogLevel.
 
 
 ------------------------------------------------------------------------------

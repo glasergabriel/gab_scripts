@@ -1,5 +1,5 @@
 ==============================================================================
- Staged-Reboot.ps1  -  version 2.13.0
+ Staged-Reboot.ps1  -  version 2.18.2
  Monthly Windows Update automation: staged, verified reboot of servers in
  waves, with F5 drain, SQL Server Always On maintenance, a check that the
  latest build is installed, and sanitized debug logging.
@@ -15,6 +15,7 @@ CONTENTS
   6a. Running as a gMSA (scheduled task, no stored password)
   6b. Installing the update where SCCM does not (-InstallOnly)
   6c. Servers not in the domain (Invoke-LocalUpdate.ps1)
+  6d. Running it from InfraPortal (web UI)
   7.  What happens in each wave type
   7a. Build check - is the latest update installed?
   7b. App check after the reboot
@@ -90,6 +91,7 @@ reboots every server in the CSV.
                              Invoke-LocalUpdate.ps1 (fake DP on 127.0.0.1).
   test-plan.txt              What to test on the real servers, in order,
                              with example commands.
+  todo.txt                   Open tasks found by the test runs.
   Invoke-TestPlan.ps1        Runs every test of test-plan.txt that changes
                              nothing, writes one sanitized result file.
   Invoke-LocalUpdate.ps1     For servers NOT in the domain: runs on the
@@ -407,6 +409,11 @@ Windows creates and changes by itself; only the hosts you name can use it.
 Nobody knows or stores the password. A gMSA cannot log on interactively,
 so the script runs as a scheduled task under it, started by hand.
 
+Using InfraPortal's Windows Update app? Then do NOT use
+Install-StagedRebootTask.ps1 on the portal host: the portal's own
+Install-WinUpdateWorker.ps1 sets up the gMSA task there (section 6d).
+The rights the gMSA needs on the servers (below) are the same.
+
 Once per domain (a domain admin), if the domain has no KDS root key yet:
      Add-KdsRootKey -EffectiveImmediately
   then wait about 10 hours (replication) before creating the gMSA.
@@ -599,6 +606,50 @@ Results (on the server)
   C:\ProgramData\StagedReboot-Local\LOCAL_ONLY_real_names.txt - the real
         names behind the aliases (do not send it)
   Exit code 0 = OK (or rebooting), 3 = attention, 1 = failed.
+
+
+------------------------------------------------------------------------------
+6d. RUNNING IT FROM INFRAPORTAL (WEB UI)
+------------------------------------------------------------------------------
+InfraPortal has a Windows Update app (/winupdate) that runs these scripts:
+the scripts are the engine, the portal is the UI. The portal keeps an
+unchanged copy of this repository in winupdate\engine\. Change a script
+HERE first, then copy it there; never edit the portal's copy.
+
+How it works
+  * The web page only reads and writes files (wave plans, settings, a
+    queue of runs). It never connects to a server.
+  * A worker (Invoke-WinUpdateWorker.ps1) runs every minute as a scheduled
+    task under a gMSA and starts the queued runs one at a time. Install it
+    once with the portal's winupdate\Install-WinUpdateWorker.ps1.
+  * Each run has its own folder: the CSV written from the plan, the
+    console log, and this script's normal output (report, debug bundle).
+
+What the UI covers
+  Staged-Reboot.ps1          Dry run and live run (-Live -Force, after
+                             typing REBOOT / INSTALL), reboot or
+                             -InstallOnly, -RebootAll, the wave plan
+                             (-CsvPath), -DomainSuffix, -F5HealthRelPath,
+                             the four timeouts, -ExpectedBuildsPath and
+                             -SqlCredentialFile (one per environment).
+  Update-ExpectedBuilds.ps1  "Preview from SCCM" (-NoWrite) and "Update
+                             from SCCM" (-SiteServer from the settings).
+
+Not in the UI (run these by hand)
+  Invoke-LocalUpdate.ps1     Runs on each server outside the domain
+                             (section 6c), not from the portal.
+  Invoke-TestPlan.ps1        The automatic checks of test-plan.txt.
+  Update-ExpectedBuilds.ps1  -SiteCode, -SampleSize, -MaxCandidates and
+                             -IncludeNotDeployed (the UI uses the defaults).
+  Staged-Reboot.ps1          -LogLevel (the UI uses the default, Trace).
+
+Never on the portal host
+  * Install-StagedRebootTask.ps1: it would register a second task next to
+    the portal's worker, and both could reboot the same servers.
+  * Update-FromGitHub.ps1: it would overwrite the engine outside the
+    portal's deploy. The portal's deploy ships the engine files.
+  * The portal host in a wave plan (same rule as the admin host,
+    section 3).
 
 
 ------------------------------------------------------------------------------

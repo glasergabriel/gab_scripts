@@ -4,7 +4,8 @@
 ==============================================================================
 How to use it
   * Do the parts in order: A once per admin host, then B-C the day before a
-    run, D-G when you get to them.
+    run, D-H when you get to them. I = the same through InfraPortal's
+    Windows Update app (readme section 6d).
   * Every test says: DO (the command), EXPECT (what a pass looks like) and
     IF NOT (what to check, or what to send).
   * The examples use placeholders: web-01, sql-01, SERVER.FQDN,
@@ -415,6 +416,66 @@ H3. First live run on ONE non-critical server
           C:\ProgramData\StagedReboot-Local\install\<KB>\dism.txt.
 
 
+------------------------------------------------------------------------------
+I. INFRAPORTAL UI (Windows Update app, readme section 6d)
+------------------------------------------------------------------------------
+The portal runs this script for you as a gMSA. Same tests as C, D and F,
+started from the web page. Use a SMALL plan first.
+
+I1. Deploy the portal
+  DO      Build Deploy-InfraPortal.ps1 from InfraPortal main, run it on the
+          portal host, open the portal, then /winupdate.
+  EXPECT  The sidebar shows the new version; the Windows Update page opens.
+
+I2. Install the worker (once, elevated, on the portal host)
+  DO      <site>\winupdate\Install-WinUpdateWorker.ps1 -GmsaName gmsa-reboot -WhatIf
+          Then the same without -WhatIf (add -CreateGmsa if the gMSA does
+          not exist yet; G1 first).
+  EXPECT  Task 'InfraPortal WinUpdate Worker' registered; within about
+          1 min the page shows "Worker online".
+  IF NOT  (Get-ScheduledTaskInfo -TaskName 'InfraPortal WinUpdate Worker').LastTaskResult
+          Get-Content <site>\winupdate\data\logs\worker.log -Tail 20
+  NOTE    Never Install-StagedRebootTask.ps1 on the portal host as well.
+
+I3. Settings tab
+  DO      Domain suffix, SCCM site server, F5 health path, timeouts. Per
+          environment: the SQL credential file, or EMPTY.
+  EXPECT  Saved. With the gMSA's own SQL logins (readme 6a), leave the
+          SQL credential file empty: a credential file only works for the
+          account that saved it, and nobody can save one as a gMSA.
+
+I4. Expected builds
+  DO      "Preview from SCCM", then "Update from SCCM" (Runs tab).
+  EXPECT  Result OK, as D1.
+  IF NOT  SCCM NOT REACHABLE -> the gMSA has no read access to the SMS
+          Provider on the site server (ConfigMgr: Administrative Users,
+          a read-only role).
+
+I5. A small plan + dry run
+  DO      Plans tab: 1-2 non-critical servers, one wave (never the portal
+          host). Queue a DRY RUN.
+  EXPECT  Same result as C1, now as the gMSA; console log, report and
+          debug bundle in the run's detail.
+  IF NOT  Access denied -> the gMSA is not local admin on the servers.
+          SQL errors -> SQL logins/GRANTs for DOMAIN\gmsa-reboot$.
+
+I6. Run by hand (optional, only while the worker is offline)
+  DO      The page shows the command line for a queued run; run it in an
+          elevated PowerShell as an account that is local admin on the
+          servers.
+  EXPECT  The console log is echoed every 2 s and the run finishes like a
+          scheduled one (its state.json says Manual = true).
+
+I7. First LIVE run from the portal
+  DO      Same small plan, LIVE reboot, type REBOOT. Watch the run.
+  EXPECT  Same as F1: servers rebooted and verified, build OK.
+
+I8. History and debug bundle
+  DO      History tab; download the run's debug bundle and open it.
+  EXPECT  One line per server. The zip has aliases only (SRV-xx), no real
+          server name, domain or IP.
+
+
 RESULTS (fill in)
 ------------------------------------------------------------------------------
   Test   Date        Admin host   Result / exit code   Notes
@@ -493,3 +554,8 @@ RESULTS (fill in)
   F1
   F3
   G3
+  I2
+  I4
+  I5
+  I7
+  I8

@@ -4,6 +4,10 @@ Newest first. The version is the date and time of the InfraPortal commit it
 was built from. Each version has a tag (infraportal-v<version>) and a
 release with the script attached.
 
+## 2026.12.13.0825 (commit 362178d)
+
+- Windows Update: an AD domain suffix per environment
+
 ## 2026.12.13.0032 (commit f16a823)
 
 - Windows Update: sync the engine with windows-update-reboot

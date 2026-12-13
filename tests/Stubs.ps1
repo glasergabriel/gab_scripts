@@ -65,7 +65,14 @@ function Write-SqlNodeDiagnostics { }
 function Enter-SqlMaintenance { param($Server, $St)
     Write-Log "TEST: Enter-SqlMaintenance $Server (mode $env:T_SQL)" 'WARN'
     if ($env:T_SQL -eq 'untouched') { throw 'TEST: TCP to SQL did not answer' }
+    # sql-01 is the primary of AG-TEST: it is moved to sql-02 before its reboot
+    if ($Server -like 'sql-01*') { Add-FailBack -AgName 'AG-TEST' -Server $Server -St $St -Replica 'SQL-01' -MovedTo 'sql-02.corp.example' }
     if ($env:T_SQL -eq 'touched' -and $Server -like 'sql-01*') { $St.SqlTouched = $true; $St.SqlPaused = $true; throw 'TEST: pause failed after failover' } }
+# The SQL part of the fail back (T_FAILBACKFAIL: the original primary is not ready)
+function Move-AgToHome { param($Fb)
+    Write-Log "TEST: Move-AgToHome $($Fb.Ag) -> $($Fb.Instance)" 'WARN'
+    if ($env:T_FAILBACKFAIL) { throw "TEST: AG '$($Fb.Ag)': the original primary is not ready (failover-ready databases 2/3)." }
+    "failed back from $($Fb.MovedTo), PRIMARY again (1 s, HEALTHY after 1 s)" }
 function Exit-SqlMaintenance { param($Server, $St) Write-Log "TEST: Exit-SqlMaintenance $Server ok" 'WARN' }
 function Resume-SqlClusterNode { param($Server, $St) $St.SqlPaused = $false; Write-Log "TEST: resumed $Server" 'WARN' }
 

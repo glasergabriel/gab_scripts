@@ -411,3 +411,43 @@ $Out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $Ueb -NoWrite 
 Assert-That ($Out -match 'Output file from the settings file: D:\\builds\\eb\.csv') 'ExpectedBuildsPath from the settings file is the output file'
 $Out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $Ueb -NoWrite -OutputPath (Join-Path $UebDir 'x.csv') 2>&1 | Out-String)
 Assert-That ($Out -notmatch 'Output file from the settings file') '-OutputPath wins over the settings file'
+
+Write-Host '=== SQL fail back (the AG goes back to its original primary)'
+& {
+    . ([scriptblock]::Create((Get-FunctionText 'Add-FailBack', 'Move-AgToHome', 'Invoke-AgFailover', 'Get-AgHealthForRow', 'Get-AgHealth')))
+    function Resolve-SqlInstance { param($Name) "$Name.corp.example".ToLowerInvariant() }
+    function Write-AgDiagnostics { }
+    $PollIntervalSeconds = 0; $SqlSyncTimeoutMinutes = 1
+    $script:FailBacks = [ordered]@{}
+    $Home1 = [pscustomobject]@{ SqlInstance = 'sql-01.corp.example' }
+    Add-FailBack -AgName 'AG1' -Server 'sql-01.corp.example' -St $Home1 -Replica 'SQL-01' -MovedTo 'sql-02.corp.example'
+    Add-FailBack -AgName 'AG1' -Server 'sql-02.corp.example' -St ([pscustomobject]@{ SqlInstance = 'sql-02.corp.example' }) -Replica 'SQL-02' -MovedTo 'sql-01.corp.example'
+    Assert-That ($script:FailBacks.Count -eq 1 -and $script:FailBacks['AG1'].Instance -eq 'sql-01.corp.example') 'an AG moved twice still goes back to where it was before the run'
+
+    # Fake SQL: the AG is on sql-02 now; sql-01 is a healthy synchronous secondary
+    $script:Fake = @{ Role = 'SECONDARY'; Health = 'HEALTHY'; Mode = 'SYNCHRONOUS_COMMIT'; Ready = 3 }
+    $script:Calls = New-Object System.Collections.Generic.List[string]
+    function Invoke-SqlQuery { param($Name, $Instance, $Query, $Parameters, $TimeoutSeconds, [switch]$NonQuery)
+        $script:Calls.Add("$Name@$Instance")
+        switch ($Name) {
+            'local-ags'      { [pscustomobject]@{ ag_name = 'AG1'; local_replica = 'SQL-01'; local_role = $script:Fake.Role; primary_replica = 'SQL-02' } }
+            'ag-health'      { [pscustomobject]@{ ag_health = $script:Fake.Health } }
+            'ag-replicas'    { [pscustomobject]@{ replica_server_name = 'SQL-01'; availability_mode_desc = $script:Fake.Mode; synchronization_health_desc = 'HEALTHY'; connected_state_desc = 'CONNECTED' } }
+            'failover-ready' { [pscustomobject]@{ total = 3; ready = $script:Fake.Ready } }
+            'ag-failover'    { $script:Fake.Role = 'PRIMARY' }
+            'local-role'     { [pscustomobject]@{ role_desc = $script:Fake.Role } }
+        }
+    }
+    $Fb = $script:FailBacks['AG1']
+    $R = Move-AgToHome -Fb $Fb
+    Assert-That ($R -match '^failed back from sql-02.*PRIMARY again' -and $script:Calls -contains 'ag-failover@sql-01.corp.example') 'healthy: ALTER ... FAILOVER runs on the original primary' $R
+    $script:Calls.Clear()
+    Assert-That ((Move-AgToHome -Fb $Fb) -eq 'already PRIMARY on its original node' -and $script:Calls -notcontains 'ag-failover@sql-01.corp.example') 'already primary there: nothing done'
+    foreach ($Case in @(@{ K = 'Mode'; V = 'ASYNCHRONOUS_COMMIT'; Want = 'mode ASYNCHRONOUS_COMMIT' }, @{ K = 'Ready'; V = 2; Want = 'failover-ready databases 2/3' }, @{ K = 'Health'; V = 'NOT_HEALTHY'; Want = 'NOT_HEALTHY \(not HEALTHY\)' })) {
+        $script:Fake = @{ Role = 'SECONDARY'; Health = 'HEALTHY'; Mode = 'SYNCHRONOUS_COMMIT'; Ready = 3 }
+        $script:Fake[$Case.K] = $Case.V
+        $script:Calls.Clear()
+        $E = try { Move-AgToHome -Fb $Fb; 'no throw' } catch { $_.Exception.Message }
+        Assert-That ($E -match $Case.Want -and $script:Calls -notcontains 'ag-failover@sql-01.corp.example') "not safe ($($Case.Want -replace '\\', '')): no failover, says why" $E
+    }
+}

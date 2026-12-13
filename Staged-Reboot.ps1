@@ -1,4 +1,4 @@
-# Staged-Reboot.ps1 - version 2.19.0   (keep in sync with $ScriptVersion below)
+# Staged-Reboot.ps1 - version 2.20.0   (keep in sync with $ScriptVersion below)
 
 <#
 .SYNOPSIS
@@ -17,9 +17,12 @@
       * ...SQL_AG...    - one node at a time: AG health gate, fail over AGs
                           this node is primary for, pause + drain the cluster
                           node, reboot, resume the node, wait until every AG
-                          is HEALTHY again before the next node. A SQL error
-                          skips the node (or, after a change on it, all
-                          further SQL_AG nodes); the other waves still run.
+                          is HEALTHY again before the next node. At the end
+                          of Stage 2 every AG the run moved is failed back
+                          to the node it was primary on before the run. A
+                          SQL error skips the node (or, after a change on
+                          it, all further SQL_AG nodes and the fail back);
+                          the other waves still run.
 
     Output of every run (<RunId> = yyyy-MM-dd_HHmmss, <Mode> = DRYRUN or LIVE,
     <Csv> = CSV file name without .csv):
@@ -317,7 +320,7 @@ $ConfirmPreference     = "None"
 # stops at this record, so only this run's errors reach the debug log.
 $ErrorMarker = if ($Error.Count -gt 0) { $Error[0] } else { $null }
 
-$ScriptVersion = '2.19.0'
+$ScriptVersion = '2.20.0'
 
 # >>> EXECUTION SETTINGS (from parameters - see Get-Help .\Staged-Reboot.ps1 -Full) <<<
 $DryRun         = -not $Live           # no -Live = simulate only, NOTHING is changed on servers
@@ -366,6 +369,7 @@ $SqlStopReason             = $null     # set when SQL_AG work is stopped: no fur
 $SqlDisabled               = $null     # set when the SQL account cannot be used at all: no SQL query is sent
 $ClusterLayoutProblems     = @()       # Test-SqlClusterLayout results (end of Stage 1)
 $ClusterSkip               = @{}       # Server -> reason: not rebooted in this run (SQL cluster check)
+$FailBacks                 = [ordered]@{}   # AG -> where it was primary before this run moved it (Add-FailBack)
 $LockRelPath               = 'C$\ProgramData\Staged-Reboot\run.lock'   # run lock marker, under \\<server>\
 $LockStaleHours            = 6         # a marker not refreshed for this long belongs to a dead run
 $LocksHeld                 = @{}       # Server -> marker path this run wrote (removed at the end)
@@ -374,6 +378,7 @@ $LocksRefreshedAt          = [datetime]::MinValue
 $SqlSkipActions            = @('Skipped (SQL error)', 'Skipped (SQL_AG stopped)', 'Skipped (SQL cluster check)')
 $SccmSkipActions           = @('Skipped (SCCM busy)', 'Deferred (SCCM busy)')
 $InstallBadPattern         = '^Install (FAILED|not applicable|still running)'
+$FailBackBadPattern        = 'NOT failed back|FAILED:'   # FailBack column: an AG left on the other node
 $SccmBusyWaitMinutes       = 30        # after the last wave: max wait for SCCM installs to finish
 $SccmPollSeconds           = 60
 $SccmDeferred              = New-Object System.Collections.Generic.List[string]   # servers SCCM was busy on
@@ -2351,6 +2356,122 @@ function Wait-ClusterDrain {
     }
 }
 
+# ALTER AVAILABILITY GROUP ... FAILOVER on the target replica (planned manual
+# failover, no data loss), then wait up to 5 min until the target reports
+# PRIMARY. Returns the ALTER time in ms. Throws if it is not confirmed.
+function Invoke-AgFailover {
+    param([string]$Target, [string]$AgName, [string]$Tag)
+    $Sw = New-Stopwatch
+    $Escaped = $AgName.Replace(']', ']]')
+    Invoke-SqlQuery -Name 'ag-failover' -Instance $Target -Query "ALTER AVAILABILITY GROUP [$Escaped] FAILOVER;" -TimeoutSeconds 600 -NonQuery
+    $AlterMs = $Sw.ElapsedMilliseconds
+    $Deadline = (Get-Date).AddMinutes(5)
+    $Role = ''
+    $Poll = 0
+    while ((Get-Date) -lt $Deadline) {
+        $Poll++
+        try {
+            $Row  = @(Invoke-SqlQuery -Name 'local-role' -Instance $Target -Query $SqlQueryLocalRole -Parameters @{ ag = $AgName }) | Select-Object -First 1
+            $Role = if ($Row) { [string]$Row.role_desc } else { '' }
+        } catch { $Role = "query failed: $(Get-InnermostMessage $_.Exception)" }
+        Write-Log "$Tag AG '$AgName' role check #${Poll} on ${Target}: '$Role'" 'TRACE' -Code 'sql.failover.poll'
+        if ($Role -eq 'PRIMARY') { return $AlterMs }
+        Start-Sleep -Seconds 5
+    }
+    throw "$Tag AG '$AgName': failover to $Target not confirmed (role: '$Role')."
+}
+
+# Remembers where an AG was primary before this run moved it off a node for
+# its reboot. Only the first move counts: if the AG moves again later in the
+# run, it still goes back to where it was before the run.
+function Add-FailBack {
+    param([string]$AgName, [string]$Server, $St, [string]$Replica, [string]$MovedTo)
+    if ($script:FailBacks.Contains($AgName)) { return }
+    $script:FailBacks[$AgName] = [PSCustomObject]@{ Ag = $AgName; Server = $Server; Instance = $St.SqlInstance; Replica = $Replica; MovedTo = $MovedTo }
+}
+
+# Fails one AG back to the instance it was primary on before the run ($Fb from
+# Add-FailBack), with the same checks as the failover before a reboot: the AG
+# HEALTHY, the original replica synchronous-commit, HEALTHY, CONNECTED and all
+# databases failover-ready. Then waits until the AG is HEALTHY again. Returns a
+# short result; throws when it is not safe or not confirmed.
+function Move-AgToHome {
+    param($Fb)
+    $Tag  = "[SQL][$($Fb.Server)]"
+    $Name = [string]$Fb.Ag
+    $HomeInst = [string]$Fb.Instance
+    $Row  = @(Invoke-SqlQuery -Name 'local-ags' -Instance $HomeInst -Query $SqlQueryLocalAgs) | Where-Object { [string]$_.ag_name -eq $Name } | Select-Object -First 1
+    if (-not $Row) { throw "$Tag AG '$Name' is not on $HomeInst any more." }
+    if ([string]$Row.local_role -eq 'PRIMARY') { return 'already PRIMARY on its original node' }
+    $Health = Get-AgHealthForRow -AgRow $Row
+    if ($Health -ne 'HEALTHY') { throw "$Tag AG '$Name' is $Health (not HEALTHY)." }
+
+    $Why = @()
+    $Me  = @(Invoke-SqlQuery -Name 'ag-replicas' -Instance $HomeInst -Query $SqlQueryAgReplicas -Parameters @{ ag = $Name }) | Where-Object { [string]$_.replica_server_name -eq [string]$Row.local_replica } | Select-Object -First 1
+    if (-not $Me) { $Why += 'replica state not readable' } else {
+        if ([string]$Me.availability_mode_desc -ne 'SYNCHRONOUS_COMMIT') { $Why += "mode $($Me.availability_mode_desc)" }
+        if ([string]$Me.synchronization_health_desc -ne 'HEALTHY')       { $Why += "health $($Me.synchronization_health_desc)" }
+        if ([string]$Me.connected_state_desc -ne 'CONNECTED')            { $Why += "connection $($Me.connected_state_desc)" }
+    }
+    $Ready = @(Invoke-SqlQuery -Name 'failover-ready' -Instance $HomeInst -Query $SqlQueryFailoverReady -Parameters @{ ag = $Name }) | Select-Object -First 1
+    if ($null -eq $Ready -or [int]$Ready.total -ne [int]$Ready.ready) { $Why += "failover-ready databases $($Ready.ready)/$($Ready.total)" }
+    if ($Why.Count -gt 0) { throw "$Tag AG '$Name': the original primary is not ready ($($Why -join ', '))." }
+
+    Write-Log "$Tag Failing AG '$Name' back to $HomeInst (primary now: $($Row.primary_replica))..."
+    $Sw = New-Stopwatch
+    $null = Invoke-AgFailover -Target $HomeInst -AgName $Name -Tag $Tag
+    $FailoverS = [math]::Round($Sw.Elapsed.TotalSeconds)
+    Write-AgDiagnostics -Instance $HomeInst -AgName $Name -Label 'after fail back'
+
+    $Deadline = (Get-Date).AddMinutes($SqlSyncTimeoutMinutes)
+    $Health   = ''
+    while ($true) {
+        try { $Health = Get-AgHealth -PrimaryInstance $HomeInst -AgName $Name }
+        catch { $Health = "UNKNOWN ($(Get-InnermostMessage $_.Exception))" }
+        if ($Health -eq 'HEALTHY' -or (Get-Date) -ge $Deadline) { break }
+        Write-Log "$Tag AG '$Name' after fail back: $Health" 'TRACE' -Code 'sql.failback.poll'
+        Start-Sleep -Seconds $PollIntervalSeconds
+    }
+    if ($Health -ne 'HEALTHY') { throw "$Tag AG '$Name' is PRIMARY on $HomeInst again but not HEALTHY within $SqlSyncTimeoutMinutes min ($Health)." }
+    return "failed back from $($Fb.MovedTo), PRIMARY again ($FailoverS s, HEALTHY after $([math]::Round($Sw.Elapsed.TotalSeconds)) s)"
+}
+
+# End of Stage 2: every AG this run failed over goes back to the node it was
+# primary on before the run, so the run leaves the primaries where it found
+# them. Not done when the run aborted, SQL_AG work was stopped or the original
+# node had an error (the cluster may be degraded - a person decides then).
+# Never throws; the result goes into the FailBack column of the original node.
+function Invoke-SqlFailBack {
+    if ($script:FailBacks.Count -eq 0) { return }
+    $Ctx.Wave = 'FAILBACK'
+    Write-Log "=== SQL fail back: $($script:FailBacks.Count) AG(s) to the node they were primary on before the run ==="
+    foreach ($Fb in @($script:FailBacks.Values)) {
+        $Ctx.Server = $Fb.Server
+        $St   = $State[$Fb.Server]
+        $Tag  = "[SQL][$($Fb.Server)]"
+        $Skip = if ($AbortReason) { 'the run was aborted' } elseif ($SqlStopReason) { "SQL_AG work was stopped ($SqlStopReason)" } elseif ($St.Error) { "error on this node ($($St.Error))" } else { $null }
+        if ($DryRun) {
+            $Text = "would fail back from $($Fb.MovedTo)"
+            Write-Log "[DRY-RUN]$Tag Would fail AG '$($Fb.Ag)' back to $($Fb.Instance) (moved to $($Fb.MovedTo) for the reboot)."
+        } elseif ($Skip) {
+            $Text = "NOT failed back: $Skip"
+            Write-Log "$Tag AG '$($Fb.Ag)' is left on its current primary, NOT failed back: $Skip. Fail it back by hand once the cluster is healthy." 'WARN' -Code 'sql.failback.skip'
+        } else {
+            try {
+                $Text = Move-AgToHome -Fb $Fb
+                Write-Log "$Tag AG '$($Fb.Ag)': $Text."
+                Add-Timeline $St 'sql.failback' "AG $($Fb.Ag): $Text"
+            } catch {
+                $Text = "FAILED: $($_.Exception.Message)"
+                Write-LogError "$Tag Fail back of AG '$($Fb.Ag)' FAILED, it stays on its current primary: $($_.Exception.Message)" $_
+            }
+        }
+        $Line = "$($Fb.Ag) $Text"
+        $St.FailBack = if ($St.FailBack) { "$($St.FailBack); $Line" } else { $Line }
+    }
+    $Ctx.Wave = ''; $Ctx.Server = ''
+}
+
 # Before the reboot: health gate -> fail over AGs this node is primary for ->
 # pause + drain the cluster node. Any problem throws (the caller skips the node,
 # or - when something was already changed - stops all further SQL_AG work).
@@ -2428,32 +2549,17 @@ function Enter-SqlMaintenance {
         }
 
         if ($DryRun) {
-            Write-Log "[DRY-RUN]$Tag Would fail over AG '$AgName' to $Target."
+            Write-Log "[DRY-RUN]$Tag Would fail over AG '$AgName' to $Target, and fail it back at the end of the run."
+            Add-FailBack -AgName $AgName -Server $Server -St $St -Replica $Local -MovedTo $Target
             continue
         }
 
         Write-Log "$Tag Failing over AG '$AgName' to $Target..."
         Add-Timeline $St 'sql.failover.start' "AG $AgName -> $Target"
         $AgSw = New-Stopwatch
-        $Escaped = $AgName.Replace(']', ']]')
         $St.SqlTouched = $true    # from here on, an error leaves the cluster in a changed state
-        Invoke-SqlQuery -Name 'ag-failover' -Instance $Target -Query "ALTER AVAILABILITY GROUP [$Escaped] FAILOVER;" -TimeoutSeconds 600 -NonQuery
-        $AlterMs = $AgSw.ElapsedMilliseconds
-
-        $Deadline = (Get-Date).AddMinutes(5)
-        $Role = ''
-        $Poll = 0
-        while ((Get-Date) -lt $Deadline) {
-            $Poll++
-            try {
-                $Row  = @(Invoke-SqlQuery -Name 'local-role' -Instance $Target -Query $SqlQueryLocalRole -Parameters @{ ag = $AgName }) | Select-Object -First 1
-                $Role = if ($Row) { [string]$Row.role_desc } else { '' }
-            } catch { $Role = "query failed: $(Get-InnermostMessage $_.Exception)" }
-            Write-Log "$Tag AG '$AgName' role check #${Poll} on ${Target}: '$Role'" 'TRACE' -Code 'sql.failover.poll'
-            if ($Role -eq 'PRIMARY') { break }
-            Start-Sleep -Seconds 5
-        }
-        if ($Role -ne 'PRIMARY') { throw "$Tag AG '$AgName': failover to $Target not confirmed (role: '$Role')." }
+        $AlterMs = Invoke-AgFailover -Target $Target -AgName $AgName -Tag $Tag
+        Add-FailBack -AgName $AgName -Server $Server -St $St -Replica $Local -MovedTo $Target
         Add-Timeline $St 'sql.failover.done' "AG $AgName now PRIMARY on $Target (ALTER $AlterMs ms, confirmed after $($AgSw.ElapsedMilliseconds) ms)"
         Write-Log "$Tag AG '$AgName' is now PRIMARY on $Target."
         Write-AgDiagnostics -Instance $Target -AgName $AgName -Label 'after failover'
@@ -3605,7 +3711,7 @@ function Write-HtmlReport {
         foreach ($Server in $Members) {
             $R   = $ByServer[$Server]
             $Bad = ($R.Status -in @('Unreachable', 'NOT REBOOTED')) -or ($R.Action -in (@('Error', 'Skipped (reboot state unknown)', 'Skipped (locked by another run)', 'Skipped (wave stopped)', 'Not reached') + $SqlSkipActions + $SccmSkipActions)) -or ($R.Action -match $InstallBadPattern) -or
-                   $R.BuildAttention -or $R.SqlAttention -or ($R.F5State -eq 'DRAINED') -or $R.AppAttention
+                   $R.BuildAttention -or $R.SqlAttention -or ($R.F5State -eq 'DRAINED') -or $R.AppAttention -or ($R.FailBack -match $FailBackBadPattern)
             $RowClass = if ($Bad) { 'bad' } elseif ($R.Status -eq 'Rebooted') { 'good' } else { '' }
             $CheckClass = if ($R.BuildCheck -eq 'OK') { 'ok' } elseif ($R.BuildAttention) { 'badt' } else { 'warnt' }
             $Check = "<span class=$CheckClass>$(& $Enc $R.BuildCheck)</span>"
@@ -3616,6 +3722,7 @@ function Write-HtmlReport {
             if ($R.F5State)          { $Notes += "F5: $($R.F5State)" }
             if ($R.ClusterNodeState) { $Notes += "Cluster node: $($R.ClusterNodeState)" }
             if ($R.SqlAfter)         { $Notes += "SQL: $($R.SqlAfter)" }
+            if ($R.FailBack)         { $Notes += "Fail back: $($R.FailBack)" }
             if ($R.SccmAfter -and $R.SccmAfter -ne 'SCCM: no missing updates') { $Notes += $R.SccmAfter }
             if ($R.AppAfter)         { $Notes += "App: $($R.AppAfter)" } elseif ($R.AppBefore -like 'FAILED*') { $Notes += "App (before): $($R.AppBefore)" }
             if ($R.Error)            { $Notes += "Error: $($R.Error)" }
@@ -3879,6 +3986,7 @@ try {
             SqlAgs       = @()
             SqlPaused    = $false
             SqlTouched   = $false   # an AG was failed over from this node
+            FailBack     = ''       # AGs failed back to this node at the end of Stage 2 (one result each)
             SccmBefore   = ''       # SCCM client state at the pre-check (text)
             SccmState    = ''       # ... as Busy / Error / Ready / NoClient / Unknown
             SccmMissing  = -1       # ... number of updates SCCM lists (-1 = not read)
@@ -4291,6 +4399,8 @@ try {
         Write-Log "Remaining servers/waves were NOT processed. Continuing to post-check and report." 'ERROR'
         $Ctx.Wave = ''; $Ctx.Server = ''
     }
+    # Every AG this run moved goes back to its original primary (or says why not)
+    Invoke-SqlFailBack
     Write-Log "Stage 2 took $([math]::Round($StageSw.Elapsed.TotalSeconds)) s" 'DEBUG' -Code 'stage.end'
 
     # ==============================================================================
@@ -4411,7 +4521,8 @@ try {
             SqlBefore              = if ($PreSql.ContainsKey($Server)) { $PreSql[$Server].Text } else { '' }
             SqlAfter               = if ($SqlAfter) { $SqlAfter.Text } else { '' }
             SqlAttention           = $SqlAttention
-            VersionBefore          = if ($Pre) { $Pre.BuildVer } else { 'Unknown' }
+            FailBack               = $St.FailBack
+            VersionBefore         = if ($Pre) { $Pre.BuildVer } else { 'Unknown' }
             VersionAfter           = if ($Post) { $Post.BuildVer } else { 'Unknown' }
             OsName                 = if ($Post) { $Post.OsName } elseif ($Pre) { $Pre.OsName } else { 'Unknown' }
             BuildCheck             = ''     # filled in below, once all servers are known
@@ -4538,10 +4649,12 @@ try {
     $StillPending = @($Summary | Where-Object { $_.StillNeedsReboot -eq 'True' }).Count
     $StillDrained = @($Summary | Where-Object { $_.F5State -eq 'DRAINED' })
     $SqlProblems  = @($Summary | Where-Object { $_.SqlAttention -eq $true })
-    $BuildOk       = @($Summary | Where-Object { $_.BuildCheck -eq 'OK' }).Count
+    $FailBackBad  = @($Summary | Where-Object { $_.FailBack -match $FailBackBadPattern })
+    $FailedBack   = @($Summary | ForEach-Object { if ($_.FailBack) { $_.FailBack -split '; ' } } | Where-Object { $_ -notmatch $FailBackBadPattern }).Count
+    $BuildOk      = @($Summary | Where-Object { $_.BuildCheck -eq 'OK' }).Count
     $BuildProblems = @($Summary | Where-Object { $_.BuildAttention -eq $true })
 
-    $NeedsAttention = $AbortReason -or $NotRebooted -or $Unreachable -or $Errors -or $SkipUnknown.Count -or $SqlSkipped.Count -or $SqlStopReason -or $StillDrained.Count -or $SqlProblems.Count -or $BuildProblems.Count -or @($ClusterLayoutProblems).Count -or $SccmSkipped.Count -or $LockSkipped.Count -or $InstallBad.Count -or $AppProblems.Count -or $WaveStopped.Count -or $PreFlightBad.Count
+    $NeedsAttention = $AbortReason -or $NotRebooted -or $Unreachable -or $Errors -or $SkipUnknown.Count -or $SqlSkipped.Count -or $SqlStopReason -or $StillDrained.Count -or $SqlProblems.Count -or $BuildProblems.Count -or @($ClusterLayoutProblems).Count -or $SccmSkipped.Count -or $LockSkipped.Count -or $InstallBad.Count -or $AppProblems.Count -or $WaveStopped.Count -or $PreFlightBad.Count -or $FailBackBad.Count
 
     # Per-server timelines (debug log only)
     foreach ($St in $State.Values) {
@@ -4572,6 +4685,9 @@ try {
     Write-Log "  Still flagged pending reboot   : $StillPending"
     Write-Log "  F5 nodes still DRAINED         : $($StillDrained.Count)"
     Write-Log "  App check FAILED after reboot  : $($AppProblems.Count)"
+    if ($script:FailBacks.Count -gt 0) {
+        Write-Log "  SQL AGs failed back            : $(if ($DryRun) { "$($script:FailBacks.Count) would be" } else { "$FailedBack of $($script:FailBacks.Count)" })"
+    }
     Write-Log "  Skipped (wave stopped)         : $($WaveStopped.Count)"
     if ($DryRun) { Write-Log "  Pre-flight blockers            : $($PreFlightBad.Count)" }
     Write-Log "  SQL nodes needing attention    : $($SqlProblems.Count)"
@@ -4614,6 +4730,9 @@ try {
     }
     if ($WaveStopped.Count -gt 0) {
         $Attention.Add("Not rebooted (their wave stopped after an app check failure): $(($WaveStopped | ForEach-Object { $_.Server }) -join ', ')")
+    }
+    foreach ($S in $FailBackBad) {
+        $Attention.Add("SQL fail back $($S.Server): $($S.FailBack) - the AG runs on the other node; fail it back by hand (ALTER AVAILABILITY GROUP [ag] FAILOVER on this node) once the cluster is healthy")
     }
     foreach ($P in $PreFlightBad) { $Attention.Add("Pre-flight $P") }
     foreach ($P in @($ClusterLayoutProblems)) { if ($P) { $Attention.Add("SQL cluster: $P") } }

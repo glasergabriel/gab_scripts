@@ -48,6 +48,8 @@ Assert-That ($R.Code -eq 0) 'exit code 0' "exit $($R.Code)"
 Assert-That (@($R.Rows.Values | Where-Object { $_.Status -eq 'Rebooted' }).Count -eq 4) 'all 4 servers Rebooted' (Get-Actions $R)
 Assert-That (@(Get-ChildItem -LiteralPath $R.LockDir -File).Count -eq 0) 'run markers removed at the end'
 Assert-That ($R.Log -notmatch 'web-01|sql-01|corp\.example') 'debug log has no real names'
+Assert-That ($R.Rows['sql-01'].FailBack -match '^AG-TEST failed back from sql-02') 'AG moved off sql-01 is failed back at the end' $R.Rows['sql-01'].FailBack
+Assert-That ($R.Log -match '(?s)=== SQL fail back.*=== STAGE 3') 'fail back runs at the end of Stage 2, before the post-check'
 
 Write-Host '=== Dry run'
 $R = Invoke-TestRun 'dryrun' -Extra '' -Prelude "Write-Error 'oldhost-77 typed in this console before the run' -ErrorAction SilentlyContinue; "
@@ -55,6 +57,7 @@ Assert-That (@($R.Rows.Values | Where-Object { $_.Action -eq 'DryRun (simulated)
 Assert-That ($R.Log -match 'lock\.taken' -eq $false -and @(Get-ChildItem -LiteralPath $R.LockDir -File).Count -eq 0) 'no run markers written'
 Assert-That ($R.Code -eq 0) 'clean dry run: exit code 0 (no pre-flight blocker)' "exit $($R.Code)"
 Assert-That ($R.Log -notmatch 'oldhost-77' -and $R.Log -match '1 older record\(s\) from before the run left out') 'console errors from before the run not in the debug log'
+Assert-That ($R.Rows['sql-01'].FailBack -match 'would fail back' -and $R.Log -notmatch 'TEST: Move-AgToHome') 'dry run: fail back only announced'
 
 Write-Host '=== SQL error before any change'
 $R = Invoke-TestRun 'sql-untouched' @{ T_SQL = 'untouched' }
@@ -65,6 +68,13 @@ Assert-That ($R.Code -eq 3) 'exit code 3 (attention)' "exit $($R.Code)"
 Write-Host '=== SQL error after a change'
 $R = Invoke-TestRun 'sql-touched' @{ T_SQL = 'touched' }
 Assert-That ($R.Rows['sql-01'].Action -eq 'Error' -and $R.Rows['sql-02'].Action -eq 'Skipped (SQL_AG stopped)') 'node with the error = Error, next SQL node not touched' (Get-Actions $R)
+Assert-That ($R.Rows['sql-01'].FailBack -match 'NOT failed back: .*SQL_AG work was stopped' -and $R.Log -notmatch 'TEST: Move-AgToHome') 'SQL_AG stopped: no fail back, says why' $R.Rows['sql-01'].FailBack
+
+Write-Host '=== Fail back not possible'
+$R = Invoke-TestRun 'failback-fail' @{ T_FAILBACKFAIL = '1' }
+Assert-That (@($R.Rows.Values | Where-Object { $_.Status -eq 'Rebooted' }).Count -eq 4) 'all 4 servers still Rebooted' (Get-Actions $R)
+Assert-That ($R.Rows['sql-01'].FailBack -match 'FAILED: .*not ready') 'FailBack column says FAILED and why' $R.Rows['sql-01'].FailBack
+Assert-That ($R.Code -eq 3 -and $R.Log -match '!! SQL fail back') 'exit code 3, listed under attention' "exit $($R.Code)"
 
 Write-Host '=== SQL cluster with a Failed role (offline quorum witness)'
 $R = Invoke-TestRun 'cluster-failed' @{ T_CLUSTERFAILED = '1' }

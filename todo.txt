@@ -1,7 +1,7 @@
 ==============================================================================
  TODO - open tasks, started after the dry runs of 2026-12-03
  (Staged-Reboot 2.13.0, Update-ExpectedBuilds 1.6.0)
- Last updated 2026-12-13 (Staged-Reboot 2.19.0, Update-ExpectedBuilds
+ Last updated 2026-12-13 (Staged-Reboot 2.20.0, Update-ExpectedBuilds
  1.8.1): InfraPortal UI (tasks 12, 13), first live SQL_AG run (14).
 ==============================================================================
 Server names below are the aliases from the debug log (SRV-xx). The real
@@ -335,12 +335,16 @@ each node. Fixed in 2.19.0: the hang on the drain (offline quorum witness
   [ ] Expected 2025 build: this admin host's file says 34034, the portal's
       SCCM run said 34029 (from the update title). Find the right one and
       fix the wrong file.
-  [ ] AG-01 is primary on the former secondary now (no failback, by
-      design). Fail back by hand only if the application needs it.
+  [ ] AG-01 is primary on the former secondary now (2.18.2 had no fail
+      back). Since 2.20.0 the run fails every AG it moved back at the end;
+      this time fail it back by hand (ALTER AVAILABILITY GROUP ... FAILOVER
+      on the original node) if wanted.
   [ ] Database names are not masked in the sanitized log (health gate
       JSON). Decide whether the sanitizer should alias them.
-  [ ] Next live SQL_AG run on 2.19.0: check the new "Drain check" lines
-      and that the cluster gate line says "no role Failed".
+  [ ] Next live SQL_AG run on 2.20.0: check the new "Drain check" lines,
+      that the cluster gate line says "no role Failed", and that "=== SQL
+      fail back" at the end of Stage 2 puts every AG back on the node it
+      was primary on (FailBack column of that node).
 
 
 ------------------------------------------------------------------------------

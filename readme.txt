@@ -1,5 +1,5 @@
 ==============================================================================
- Staged-Reboot.ps1  -  version 2.19.0
+ Staged-Reboot.ps1  -  version 2.20.0
  Monthly Windows Update automation: staged, verified reboot of servers in
  waves, with F5 drain, SQL Server Always On maintenance, a check that the
  latest build is installed, and sanitized debug logging.
@@ -724,8 +724,19 @@ SQL_AG wave (one at a time)
   FailoverClusters module is missing.
   Still a full stop: a node that does not come back from its reboot
   (timeout).
-  The primaries are NOT moved back at the end. After the wave the AGs run
-  on the nodes they were failed over to (see section 12 to move them).
+  Fail back (since 2.20.0, always): at the end of Stage 2, after the last
+  wave, every AG the run failed over goes back to the node it was primary
+  on before the run - the run leaves the primaries where it found them.
+  It uses the same checks and the same SQL failover as step 2 (the AG
+  HEALTHY; the original node synchronous-commit, HEALTHY, CONNECTED, all
+  databases failover-ready; ALTER AVAILABILITY GROUP ... FAILOVER on it),
+  then waits until the AG is HEALTHY. One more short failover per AG.
+  An AG that is already primary on its original node again is left alone.
+  NOT failed back when the run aborted, SQL_AG work was stopped, or the
+  original node had an error: the cluster may be degraded, a person
+  decides (section 12). The FailBack column of the original node says
+  what happened; NOT failed back / FAILED is listed under ATTENTION
+  REQUIRED (exit code 3). A dry run says which AGs it would fail back.
 
 
 ------------------------------------------------------------------------------
@@ -1029,6 +1040,9 @@ What the debug log records
   SqlBefore, SqlAfter          AG=role/health per AG on the node
   SqlAttention                 True if an AG is not HEALTHY or the node is
                                not Up after the run
+  FailBack                     Per AG moved off this node: "failed back
+                               from ...", "already PRIMARY ...", "NOT
+                               failed back: <why>" or "FAILED: <why>"
   VersionBefore/After          OS build 10.0.<build>.<UBR> (registry, or
                                ntoskrnl.exe version as fallback)
   OsName                       e.g. Windows Server 2022 Standard (21H2)
@@ -1173,6 +1187,12 @@ Server "Skipped (SCCM busy)" or "Deferred (SCCM busy)"
 ------------------------------------------------------------------------------
 14. CHANGE HISTORY
 ------------------------------------------------------------------------------
+  2.20.0 SQL fail back, always: at the end of Stage 2 every AG the run
+         failed over goes back to the node it was primary on before the
+         run (same checks and SQL failover as before the reboot, then
+         HEALTHY again). Skipped, with the reason, when the run aborted or
+         SQL_AG work was stopped. New report column FailBack; a fail back
+         that did not happen is listed under ATTENTION REQUIRED.
   2.19.0 From the first live SQL_AG run (2026-12-13, 2-node test cluster):
          * The quorum witness share was offline, so 'Cluster Group' was
            Failed. Suspend-ClusterNode -Drain -Wait then waited with no

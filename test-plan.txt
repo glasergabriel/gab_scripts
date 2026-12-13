@@ -1,5 +1,5 @@
 ==============================================================================
- TEST PLAN - Staged-Reboot 2.19.0 / Update-ExpectedBuilds 1.8.1
+ TEST PLAN - Staged-Reboot 2.20.0 / Update-ExpectedBuilds 1.8.1
  What to test on the real servers, in this order, with examples.
 ==============================================================================
 How to use it
@@ -64,7 +64,7 @@ A0. Get all files from GitHub (every time before testing)
 A1. The right versions are in place
   DO      Select-String -Path C:\Scripts\stage-reboot\Staged-Reboot.ps1 -Pattern '^\$ScriptVersion'
           Select-String -Path C:\Scripts\stage-reboot\Update-ExpectedBuilds.ps1 -Pattern '- version'
-  EXPECT  $ScriptVersion = '2.19.0'  and  version 1.8.1
+  EXPECT  $ScriptVersion = '2.20.0'  and  version 1.8.1
   IF NOT  Run A0 again.
 
 A2. The local settings file
@@ -327,8 +327,9 @@ F3. SQL_AG wave live (only after B1 is fixed, in a maintenance window)
           then the next node. Exit code 0.
           Afterwards, on the cluster:
             Get-ClusterNode -Cluster sql-01.corp.example     -> all Up
-          The primaries stay where they moved (no failback) - move them
-          back by hand if you want (readme section 12).
+          At the end of Stage 2 "=== SQL fail back": every AG is primary
+          again on the node it was on before the run; FailBack column of
+          that node "<AG> failed back from ..., PRIMARY again".
   IF NOT  The run stops touching SQL nodes after an error and says why;
           readme section 12 has the recovery steps.
 

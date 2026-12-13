@@ -6,7 +6,7 @@
 function Write-Log { param($Message, $Level = 'INFO', $Code, $Data) $script:LogLines.Add("[$Level] $Message") }
 $script:LogLines = New-Object System.Collections.Generic.List[string]
 
-. ([scriptblock]::Create((Get-FunctionText 'New-AliasName', 'Register-Alias', 'Test-IsIpAddress', 'ConvertTo-Fqdn', 'Get-ShortName', 'Register-HostAlias', 'Update-AliasRegex', 'Protect-Text', 'Get-InnermostMessage', 'Get-SqlOpenErrorText', 'Test-SqlClusterLayout', 'New-Stopwatch', 'Format-Time', 'Get-TcpAddresses', 'Start-TcpConnect', 'Connect-TcpAny', 'Test-TcpPort', 'Get-SqlTcpTarget', 'Invoke-SqlQuery', 'Get-ErrorDetail', 'Get-LockPath', 'Read-RunLock', 'Lock-Server', 'Unlock-AllServers', 'ConvertTo-SccmState', 'Send-DebugMail')))
+. ([scriptblock]::Create((Get-FunctionText 'New-AliasName', 'Register-Alias', 'Test-IsIpAddress', 'ConvertTo-Fqdn', 'Get-ShortName', 'Register-HostAlias', 'Update-AliasRegex', 'Protect-Text', 'Get-InnermostMessage', 'Get-SqlOpenErrorText', 'Test-SqlClusterLayout', 'Get-FailedClusterRoles', 'Get-ClusterRolesOnNode', 'Wait-ClusterDrain','New-Stopwatch', 'Format-Time', 'Get-TcpAddresses', 'Start-TcpConnect', 'Connect-TcpAny', 'Test-TcpPort', 'Get-SqlTcpTarget', 'Invoke-SqlQuery', 'Get-ErrorDetail', 'Get-LockPath', 'Read-RunLock', 'Lock-Server', 'Unlock-AllServers', 'ConvertTo-SccmState', 'Send-DebugMail')))
 . ([scriptblock]::Create((Get-AssignmentText 'SccmEvalStates')))
 . ([scriptblock]::Create((Get-AssignmentText 'SccmBusyStates')))
 
@@ -48,6 +48,10 @@ $State = [ordered]@{
     'sql-07.corp.example'       = [pscustomobject]@{ Wave = 'Wave2A_SQL_AG' }
     'web-01.corp.example'       = [pscustomobject]@{ Wave = 'Wave1' }
 }
+$script:GroupCalls = 0
+function Get-ClusterGroup { param($Name, $Cluster, $ErrorAction)
+    $script:GroupCalls++
+    @([pscustomobject]@{ Name = 'Cluster Group'; OwnerNode = 'SQL-03'; State = 'Online' }, [pscustomobject]@{ Name = 'Available Storage'; OwnerNode = 'SQL-10'; State = 'Offline' }) }
 function Get-ClusterNode { param($Name, $Cluster, $ErrorAction)
     if ($Cluster -like 'sql-07*') { throw 'There are no more endpoints available from the endpoint mapper' }
     @([pscustomobject]@{ Name = 'SQL-03'; State = 'Up'; DrainStatus = 'NotInitiated' }, [pscustomobject]@{ Name = 'SQL-10'; State = 'Up'; DrainStatus = 'InProgress' }) }
@@ -58,7 +62,38 @@ $State['sql-10.corp.example'].Wave = 'Wave3A_SQL_AG'; $ClusterSkip = @{}
 function Get-ClusterNode { param($Name, $Cluster, $ErrorAction)
     if ($Cluster -like 'sql-07*') { throw 'endpoint mapper' }
     @([pscustomobject]@{ Name = 'SQL-03'; State = 'Up'; DrainStatus = 'Completed' }, [pscustomobject]@{ Name = 'SQL-10'; State = 'Up'; DrainStatus = 'NotInitiated' }) }
-Assert-That (@(Test-SqlClusterLayout).Count -eq 0) 'all nodes in the SQL_AG wave, none draining: no problem'
+$script:GroupCalls = 0
+Assert-That (@(Test-SqlClusterLayout).Count -eq 0) 'all nodes in the SQL_AG wave, none draining, no Failed role: no problem'
+Assert-That ($script:GroupCalls -eq 1) 'roles read once per cluster, not once per server' "$script:GroupCalls call(s)"
+function Get-ClusterGroup { param($Name, $Cluster, $ErrorAction)
+    @([pscustomobject]@{ Name = 'Cluster Group'; OwnerNode = 'SQL-03'; State = 'Failed' }, [pscustomobject]@{ Name = 'Available Storage'; OwnerNode = 'SQL-10'; State = 'Offline' }) }
+$ClusterSkip = @{}
+$P = @(Test-SqlClusterLayout)
+Assert-That ($P.Count -eq 1 -and $P[0] -match 'Failed state: Cluster Group \(owner SQL-03\)') 'Failed role (offline witness) is a problem; an Offline one is not' ($P -join ' / ')
+Assert-That ($ClusterSkip['sql-03.corp.example'] -match 'Failed role' -and $ClusterSkip['sql-10.corp.example'] -match 'Failed role') 'servers of that cluster are marked to skip'
+function Get-ClusterGroup { param($Name, $Cluster, $ErrorAction) throw 'RPC server unavailable' }
+$ClusterSkip = @{}; $script:LogLines.Clear()
+Assert-That (@(Test-SqlClusterLayout).Count -eq 0 -and $ClusterSkip.Count -eq 0 -and @($script:LogLines -match 'role list not readable').Count -eq 1) 'role list not readable: WARN, nothing skipped'
+
+Write-Host '=== Cluster drain with a time limit'
+$PollIntervalSeconds = 0
+function Get-ClusterGroup { param($Name, $Cluster, $ErrorAction)
+    @([pscustomobject]@{ Name = 'Cluster Group'; OwnerNode = 'SQL-03'; State = 'Failed' }, [pscustomobject]@{ Name = 'AG-X'; OwnerNode = 'SQL-10'; State = 'Online' }) }
+$R = @(Get-ClusterRolesOnNode -Server 'sql-03.corp.example' -NodeName 'SQL-03')
+Assert-That ($R.Count -eq 1 -and $R[0] -eq 'Cluster Group (Failed)') 'roles still on a node are listed with their state' ($R -join ', ')
+$script:DrainSeq = @('NotInitiated', 'InProgress', 'InProgress', 'Completed'); $script:DrainPoll = 0
+function Get-ClusterNode { param($Name, $Cluster, $ErrorAction)
+    $D = $script:DrainSeq[[Math]::Min($script:DrainPoll, $script:DrainSeq.Count - 1)]; $script:DrainPoll++
+    [pscustomobject]@{ Name = $Name; State = 'Paused'; DrainStatus = $D } }
+$N = Wait-ClusterDrain -Server 'sql-03.corp.example' -NodeName 'SQL-03' -TimeoutMinutes 5
+Assert-That ([string]$N.DrainStatus -eq 'Completed' -and $script:DrainPoll -eq 4) 'waits through NotInitiated / InProgress until Completed' "$($N.DrainStatus) after $script:DrainPoll poll(s)"
+$script:DrainSeq = @('InProgress'); $script:DrainPoll = 0; $script:LogLines.Clear()
+$Sw = [Diagnostics.Stopwatch]::StartNew()
+$N = Wait-ClusterDrain -Server 'sql-03.corp.example' -NodeName 'SQL-03' -TimeoutMinutes 0
+Assert-That ([string]$N.DrainStatus -eq 'InProgress' -and $Sw.Elapsed.TotalSeconds -lt 5) 'a drain that never ends returns at the time limit (no endless wait)' "$($N.DrainStatus) after $([int]$Sw.Elapsed.TotalSeconds) s"
+Assert-That (@($script:LogLines -match "still on 'SQL-03': Cluster Group \(Failed\)").Count -eq 1) 'the role holding the drain is logged'
+$script:DrainSeq = @('Failed'); $script:DrainPoll = 0
+Assert-That ([string](Wait-ClusterDrain -Server 's' -NodeName 'SQL-03' -TimeoutMinutes 5).DrainStatus -eq 'Failed' -and $script:DrainPoll -eq 1) 'a Failed drain returns at once'
 
 Write-Host '=== SQL port check (no SQL account used when the port is closed)'
 $SqlSeen = @{}; $SqlCredBlocked = $null; $SqlDisabled = $null

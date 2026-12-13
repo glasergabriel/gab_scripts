@@ -1,4 +1,4 @@
-# Staged-Reboot.ps1 - version 2.18.2   (keep in sync with $ScriptVersion below)
+# Staged-Reboot.ps1 - version 2.19.0   (keep in sync with $ScriptVersion below)
 
 <#
 .SYNOPSIS
@@ -233,6 +233,7 @@ param(
     [ValidateRange(0, 3600)] [int]$F5DrainSeconds         = 450,  # wait after pulling health.txt before rebooting the node
     [ValidateRange(0, 600)]  [int]$F5MonitorSettleSeconds = 60,   # wait after restoring health.txt before the next node
     [ValidateRange(5, 480)]  [int]$SqlSyncTimeoutMinutes  = 30,   # max wait for all AGs to be HEALTHY after a SQL node returns
+    [ValidateRange(1, 120)]  [int]$ClusterDrainTimeoutMinutes = 10, # max wait for a paused SQL cluster node to drain its roles
 
     # Optional CSV with the build every OS must reach this month (columns: os, build - e.g. Windows Server 2022,20348.2762).
     # Without it every server is compared with the newest build of the same OS seen in this run.
@@ -316,7 +317,7 @@ $ConfirmPreference     = "None"
 # stops at this record, so only this run's errors reach the debug log.
 $ErrorMarker = if ($Error.Count -gt 0) { $Error[0] } else { $null }
 
-$ScriptVersion = '2.18.2'
+$ScriptVersion = '2.19.0'
 
 # >>> EXECUTION SETTINGS (from parameters - see Get-Help .\Staged-Reboot.ps1 -Full) <<<
 $DryRun         = -not $Live           # no -Live = simulate only, NOTHING is changed on servers
@@ -618,6 +619,48 @@ $LogWriteErrors = 0
 # fields packed onto indented lines that fit the console window.
 $ConsoleWidth = 120
 try { $ConsoleWidth = [Math]::Min(140, [Math]::Max(60, $Host.UI.RawUI.WindowSize.Width - 1)) } catch {}
+
+# A click in a console window with QuickEdit on starts a selection ("Select"
+# in the title bar). While it lasts Windows holds every write to that console,
+# so the run stops at its next screen line - in a live run that can be in the
+# middle of a SQL node's maintenance (seen: 7 minutes with a node paused).
+# Switched off for the run and restored at the end (Complete-Run's caller).
+# Only for a real console window: not ISE, not a scheduled or redirected run.
+$ConsoleModeSaved = $null
+function Disable-ConsoleQuickEdit {
+    try {
+        if ($Host.Name -ne 'ConsoleHost' -or -not [Environment]::UserInteractive -or [Console]::IsInputRedirected) { return }
+        if (-not ('StagedRebootConsole' -as [type])) {
+            Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class StagedRebootConsole {
+    [DllImport("kernel32.dll", SetLastError = true)] public static extern IntPtr GetStdHandle(int nStdHandle);
+    [DllImport("kernel32.dll", SetLastError = true)] public static extern bool GetConsoleMode(IntPtr hConsoleHandle, out uint lpMode);
+    [DllImport("kernel32.dll", SetLastError = true)] public static extern bool SetConsoleMode(IntPtr hConsoleHandle, uint dwMode);
+}
+'@
+        }
+        $Handle = [StagedRebootConsole]::GetStdHandle(-10)   # STD_INPUT_HANDLE
+        $Mode   = [uint32]0
+        if (-not [StagedRebootConsole]::GetConsoleMode($Handle, [ref]$Mode)) { return }
+        if (($Mode -band 0x40) -eq 0) { return }             # ENABLE_QUICK_EDIT_MODE already off
+        # ENABLE_EXTENDED_FLAGS (0x80) must be set, or the QuickEdit bit is ignored
+        $New = [uint32]((([long]$Mode) -bor 0x80) -band (4294967295 - 0x40))
+        if ([StagedRebootConsole]::SetConsoleMode($Handle, $New)) {
+            $script:ConsoleModeSaved = $Mode
+            Write-Log "Console QuickEdit switched off for this run: a click in the window can no longer pause it." 'DEBUG' -Code 'console.quickedit'
+        }
+    } catch {
+        Write-Log "Console QuickEdit left as it is: $($_.Exception.Message)" 'DEBUG' -Code 'console.quickedit'
+    }
+}
+
+function Restore-ConsoleQuickEdit {
+    if ($null -eq $script:ConsoleModeSaved) { return }
+    try { $null = [StagedRebootConsole]::SetConsoleMode([StagedRebootConsole]::GetStdHandle(-10), $script:ConsoleModeSaved) } catch {}
+    $script:ConsoleModeSaved = $null
+}
 
 function Format-ConsoleLines {
     param([string]$Text, [string]$Prefix)
@@ -2127,6 +2170,26 @@ function Get-ClusterNodeStateText {
     catch { return "Unknown ($(Get-InnermostMessage $_.Exception))" }
 }
 
+# Cluster roles in Failed state, one "name (owner X)" each (empty = none).
+# Throws when the role list cannot be read; callers wrap the result in @().
+# A node cannot be drained while a role is Failed: the role cannot move, so
+# the drain never completes. An offline quorum witness share makes the core
+# 'Cluster Group' Failed - seen in a live run that hung 20 minutes on it.
+function Get-FailedClusterRoles {
+    param([string]$Server)
+    $Failed = @(Get-ClusterGroup -Cluster $Server -ErrorAction Stop | Where-Object { [string]$_.State -eq 'Failed' })
+    return @($Failed | ForEach-Object { "$($_.Name) (owner $($_.OwnerNode))" })
+}
+
+# Roles a node still owns, one "name (state)" each. Never throws.
+function Get-ClusterRolesOnNode {
+    param([string]$Server, [string]$NodeName)
+    try {
+        $On = @(Get-ClusterGroup -Cluster $Server -ErrorAction Stop | Where-Object { [string]$_.OwnerNode -eq $NodeName })
+        return @($On | ForEach-Object { "$($_.Name) ($($_.State))" })
+    } catch { return @("role list not readable: $(Get-InnermostMessage $_.Exception)") }
+}
+
 # Cluster name, quorum, every node and every role with owner/state. Never throws.
 function Write-ClusterDiagnostics {
     param([string]$Server, [string]$Label, [string]$Level = 'DEBUG')
@@ -2168,6 +2231,8 @@ function Write-ClusterDiagnostics {
 #    hang for a long time on the cluster drain.
 #  * A node that is paused or being drained means something else (another
 #    tool, a person, an earlier run) is working on the cluster right now.
+#  * A role in Failed state (e.g. 'Cluster Group' with an offline witness)
+#    cannot move, so no node of the cluster could be drained.
 # Cluster node names are NetBIOS names (max 15 characters), so CSV names are
 # compared by their short name and by its first 15 characters.
 function Test-SqlClusterLayout {
@@ -2188,12 +2253,14 @@ function Test-SqlClusterLayout {
         }
         $Members = New-Object System.Collections.Generic.List[string]   # CSV servers that are nodes of this cluster
         $Busy    = $null
+        $NewCluster = $false
         foreach ($N in $Nodes) {
             $NodeName = [string]$N.Name
             $null = Register-HostAlias -Name $NodeName
             $Key = $NodeName.ToUpperInvariant()
             if ($Seen.ContainsKey($Key)) { continue }
             $Seen[$Key] = $true
+            $NewCluster = $true
             $InCsv = $ByNode[$Key]
             if ($InCsv) { $Members.Add($InCsv) }
             if ($InCsv -and $State[$InCsv].Wave -notlike $SqlWaveTag) {
@@ -2205,6 +2272,16 @@ function Test-SqlClusterLayout {
             if ($NodeState -eq 'Paused' -or $Drain -eq 'InProgress') {
                 $Problems.Add("Cluster node $NodeName (cluster of $Server) is $NodeState, drain $Drain - something else is working on this cluster now (another tool, a person, or a shutdown that is waiting for the drain). All servers of this cluster in the CSV are SKIPPED.")
                 $Busy = "cluster of $Server is busy (node $NodeName $NodeState, drain $Drain)"
+            }
+        }
+        # Roles: once per cluster (the nodes of a cluster seen before were checked with it)
+        if ($NewCluster) {
+            $Failed = @()
+            try { $Failed = @(Get-FailedClusterRoles -Server $Server) }
+            catch { Write-Log "[Cluster][$Server] cluster layout check: role list not readable ($(Get-InnermostMessage $_.Exception)) - roles not checked." 'WARN' -Code 'cluster.layout.error' }
+            if ($Failed.Count -gt 0) {
+                $Problems.Add("Cluster of $Server has role(s) in Failed state: $($Failed -join ', '). A node of this cluster cannot be drained while a role is Failed (an offline quorum witness makes 'Cluster Group' Failed). All servers of this cluster in the CSV are SKIPPED. Bring the role online first (Start-ClusterGroup), then run again.")
+                if (-not $Busy) { $Busy = "cluster of $Server has Failed role(s): $($Failed -join ', ')" }
             }
         }
         if ($Busy) { foreach ($M in $Members) { $ClusterSkip[$M] = $Busy } }
@@ -2250,6 +2327,30 @@ function Resume-SqlClusterNode {
     Write-Log "[SQL][$Server] Cluster node '$NodeName' resumed (Up). Roles were NOT failed back."
 }
 
+# Polls a node whose drain was started until the drain is Completed or Failed,
+# or the time limit is up, and returns the last node object (its DrainStatus
+# says which). About once a minute it logs the roles still on the node, so a
+# hang shows what holds it. Throws only when the node cannot be read.
+function Wait-ClusterDrain {
+    param([string]$Server, [string]$NodeName, [int]$TimeoutMinutes)
+    $Deadline = (Get-Date).AddMinutes($TimeoutMinutes)
+    $Poll = 0
+    while ($true) {
+        $Poll++
+        $Node  = Get-ClusterNode -Name $NodeName -Cluster $Server -ErrorAction Stop
+        $Drain = [string]$Node.DrainStatus
+        # No DrainStatus at all: nothing to wait for (the caller checked it the same way before)
+        if (-not $Drain -or $Drain -in @('Completed', 'Failed')) { return $Node }
+        if ($Poll % 4 -eq 1) {
+            Write-Log "[SQL][$Server] Drain check #${Poll}: $Drain, role(s) still on '$NodeName': $(@(Get-ClusterRolesOnNode -Server $Server -NodeName $NodeName) -join ', ')" 'DEBUG' -Code 'cluster.drain.poll'
+        } else {
+            Write-Log "[SQL][$Server] Drain check #${Poll}: $Drain" 'TRACE' -Code 'cluster.drain.poll'
+        }
+        if ((Get-Date) -ge $Deadline) { return $Node }
+        Start-Sleep -Seconds $PollIntervalSeconds
+    }
+}
+
 # Before the reboot: health gate -> fail over AGs this node is primary for ->
 # pause + drain the cluster node. Any problem throws (the caller skips the node,
 # or - when something was already changed - stops all further SQL_AG work).
@@ -2283,7 +2384,12 @@ function Enter-SqlMaintenance {
         if ($Others.Count -gt 0) {
             throw "$Tag Other cluster node(s) not Up: $(($Others | ForEach-Object { "$($_.Name)=$($_.State)" }) -join ', ') - not touching this node."
         }
-        Write-Log "$Tag Cluster gate passed: all $($AllNodes.Count - 1) other node(s) Up." 'DEBUG' -Code 'cluster.gate'
+        # Checked again here: a role can fail between Stage 1 and this wave
+        $Failed = @(Invoke-Timed "Get-ClusterGroup (Failed) via $Server" { Get-FailedClusterRoles -Server $Server })
+        if ($Failed.Count -gt 0) {
+            throw "$Tag Cluster role(s) in Failed state: $($Failed -join ', '). The node could not be drained (an offline quorum witness makes 'Cluster Group' Failed) - not touching this node. Bring the role online first (Start-ClusterGroup)."
+        }
+        Write-Log "$Tag Cluster gate passed: all $($AllNodes.Count - 1) other node(s) Up, no role Failed." 'DEBUG' -Code 'cluster.gate'
     }
 
     # 3. Fail over every AG where this node is PRIMARY, from SQL (not from the cluster)
@@ -2365,15 +2471,22 @@ function Enter-SqlMaintenance {
         Write-Log "[DRY-RUN]$Tag Would pause cluster node '$NodeName' (currently $($Node.State)) and drain its roles."
         return
     }
-    Write-Log "$Tag Pausing cluster node '$NodeName' and draining roles..."
-    $St.SqlPaused = $true     # set first, so the caller resumes the node if anything below fails
+    Write-Log "$Tag Pausing cluster node '$NodeName' and draining roles (up to $ClusterDrainTimeoutMinutes min)..."
+    $St.SqlPaused = $true     # set first, so the caller resumes the node (which also cancels a drain) if anything below fails
     $PauseSw = New-Stopwatch
-    $null = Invoke-Timed "Suspend-ClusterNode $NodeName -Drain -Wait" { Suspend-ClusterNode -Name $NodeName -Cluster $Server -Drain -Wait -ErrorAction Stop }
+    # No -Wait: it waits with no time limit, and a role that cannot move keeps
+    # the drain InProgress for ever. Start the drain, then poll with a deadline.
+    $null = Invoke-Timed "Suspend-ClusterNode $NodeName -Drain" { Suspend-ClusterNode -Name $NodeName -Cluster $Server -Drain -ErrorAction Stop }
+    $Node = Wait-ClusterDrain -Server $Server -NodeName $NodeName -TimeoutMinutes $ClusterDrainTimeoutMinutes
     $St.Timing['ClusterPauseSeconds'] = [math]::Round($PauseSw.Elapsed.TotalSeconds)
-    $Node = Get-ClusterNode -Name $NodeName -Cluster $Server -ErrorAction Stop
     Write-ClusterDiagnostics -Server $Server -Label 'after pause'
+    $Drain = [string]$Node.DrainStatus
+    if ($Drain -and $Drain -ne 'Completed') {
+        $Left = @(Get-ClusterRolesOnNode -Server $Server -NodeName $NodeName)
+        $Why  = if ($Drain -eq 'Failed') { 'drain Failed' } else { "drain still $Drain after $ClusterDrainTimeoutMinutes min" }
+        throw "$Tag Cluster node '$NodeName': $Why. Role(s) still on the node: $(if ($Left.Count) { $Left -join ', ' } else { 'none listed' }). The node is resumed and not rebooted; check the cluster roles (Get-ClusterGroup) before the next run."
+    }
     if ([string]$Node.State -ne 'Paused') { throw "$Tag Cluster node state after pause is $($Node.State)." }
-    if ($Node.DrainStatus -and [string]$Node.DrainStatus -ne 'Completed') { throw "$Tag Cluster drain status is $($Node.DrainStatus)." }
     Add-Timeline $St 'cluster.paused' "drain $($Node.DrainStatus) in $($St.Timing['ClusterPauseSeconds']) s"
     Write-Log "$Tag Cluster node '$NodeName' paused, roles drained."
 }
@@ -3685,12 +3798,14 @@ try {
         DomainSuffix = $DomainSuffix; DomainSuffixSource = $DomainSuffixSource; OutputDir = $OutputDir; F5HealthRelPath = $F5HealthRelPath
         RebootTimeoutMinutes = $RebootTimeoutMinutes; F5DrainSeconds = $F5DrainSeconds
         F5MonitorSettleSeconds = $F5MonitorSettleSeconds; SqlSyncTimeoutMinutes = $SqlSyncTimeoutMinutes
+        ClusterDrainTimeoutMinutes = $ClusterDrainTimeoutMinutes
         ExpectedBuildsPath = $ExpectedBuildsPath
         LogLevel = $LogLevel; ShutdownGraceSeconds = $ShutdownGraceSeconds; PollIntervalSeconds = $PollIntervalSeconds; ParallelChecks = $ParallelChecks
         ClockSkewToleranceMinutes = $ClockSkewToleranceMinutes; ShutdownReason = $ShutdownReason
         MailDebug = $MailDebug; SettingsFileKeys = @($LocalSettings.Keys | Sort-Object); InstallOnly = [bool]$InstallOnly
         BoundParameters = @($PSBoundParameters.Keys)
     })
+    Disable-ConsoleQuickEdit
 
     if ($InstallOnly -and $RebootAll) { Stop-Run "-InstallOnly never reboots: leave out -RebootAll. Nothing was changed." }
     if ($DomainSuffixSource -eq 'none') {
@@ -4553,6 +4668,7 @@ try {
     }
 } finally {
     Complete-Run
+    Restore-ConsoleQuickEdit
 }
 
 # Someone at the console (no -Force, interactive session): open the local HTML

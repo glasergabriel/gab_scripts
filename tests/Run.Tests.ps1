@@ -66,6 +66,13 @@ Write-Host '=== SQL error after a change'
 $R = Invoke-TestRun 'sql-touched' @{ T_SQL = 'touched' }
 Assert-That ($R.Rows['sql-01'].Action -eq 'Error' -and $R.Rows['sql-02'].Action -eq 'Skipped (SQL_AG stopped)') 'node with the error = Error, next SQL node not touched' (Get-Actions $R)
 
+Write-Host '=== SQL cluster with a Failed role (offline quorum witness)'
+$R = Invoke-TestRun 'cluster-failed' @{ T_CLUSTERFAILED = '1' }
+Assert-That ($R.Rows['sql-01'].Action -eq 'Skipped (SQL cluster check)' -and $R.Rows['sql-02'].Action -eq 'Skipped (SQL cluster check)') 'both SQL nodes skipped before anything is paused' (Get-Actions $R)
+Assert-That ($R.Log -notmatch 'TEST: Enter-SqlMaintenance') 'no SQL maintenance started'
+Assert-That ($R.Rows['web-01'].Status -eq 'Rebooted' -and $R.Rows['web-02'].Status -eq 'Rebooted') 'other waves still rebooted'
+Assert-That ($R.Code -eq 3 -and $R.Log -match '!! SQL cluster: .*Failed state: Cluster Group') 'exit code 3, the Failed role named in the attention list' "exit $($R.Code)"
+
 Write-Host '=== SCCM installing, done before the end of the run'
 $R = Invoke-TestRun 'sccm-late' @{ T_SCCMBUSY = 'web-01' }
 Assert-That ($R.Log -match 'web-01|SRV-\d+' -and $R.Console -match 'DEFERRED') 'server deferred in its wave'

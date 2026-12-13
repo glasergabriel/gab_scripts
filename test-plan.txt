@@ -1,5 +1,5 @@
 ==============================================================================
- TEST PLAN - Staged-Reboot 2.18.2 / Update-ExpectedBuilds 1.8.1
+ TEST PLAN - Staged-Reboot 2.19.0 / Update-ExpectedBuilds 1.8.1
  What to test on the real servers, in this order, with examples.
 ==============================================================================
 How to use it
@@ -64,7 +64,7 @@ A0. Get all files from GitHub (every time before testing)
 A1. The right versions are in place
   DO      Select-String -Path C:\Scripts\stage-reboot\Staged-Reboot.ps1 -Pattern '^\$ScriptVersion'
           Select-String -Path C:\Scripts\stage-reboot\Update-ExpectedBuilds.ps1 -Pattern '- version'
-  EXPECT  $ScriptVersion = '2.18.2'  and  version 1.8.1
+  EXPECT  $ScriptVersion = '2.19.0'  and  version 1.8.1
   IF NOT  Run A0 again.
 
 A2. The local settings file

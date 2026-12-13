@@ -1,5 +1,5 @@
 ==============================================================================
- Staged-Reboot.ps1  -  version 2.18.2
+ Staged-Reboot.ps1  -  version 2.19.0
  Monthly Windows Update automation: staged, verified reboot of servers in
  waves, with F5 drain, SQL Server Always On maintenance, a check that the
  latest build is installed, and sanitized debug logging.
@@ -318,6 +318,8 @@ the top shows every wave in run order with its servers.
                                  next node. Default 60 (0-600).
   -SqlSyncTimeoutMinutes <n>     Max wait for all AGs to be HEALTHY after a
                                  SQL node returns. Default 30 (5-480).
+  -ClusterDrainTimeoutMinutes <n> Max wait for a paused SQL cluster node to
+                                 drain its roles. Default 10 (1-120).
   -SqlCredential <DOMAIN\user>   Domain account for the SQL connections only
                                  (asks for the password). See section 3.
   -SqlCredentialFile <path>      The same from an Export-Clixml file
@@ -685,14 +687,19 @@ F5_Drain wave (one at a time)
 
 SQL_AG wave (one at a time)
   1. Health gate: every AG on the node must be HEALTHY (asked from the AG's
-     current primary) and every OTHER cluster node must be Up. Otherwise
-     the node is not touched and is skipped (see below).
+     current primary), every OTHER cluster node must be Up and no cluster
+     role may be Failed (a Failed role cannot move, so the drain in step 3
+     would never finish - an offline quorum witness makes 'Cluster Group'
+     Failed). Otherwise the node is not touched and is skipped (see below).
   2. For every AG where this node is PRIMARY: pick a secondary that is
      synchronous-commit, HEALTHY, CONNECTED and has all databases
      failover-ready; run ALTER AVAILABILITY GROUP [AG] FAILOVER on it;
      wait until it reports PRIMARY (max 5 min). No data loss.
-  3. Pause the cluster node and drain its roles
-     (Suspend-ClusterNode -Drain -Wait).
+  3. Pause the cluster node and drain its roles (Suspend-ClusterNode
+     -Drain), checking every 15 s for up to ClusterDrainTimeoutMinutes
+     (default 10); about once a minute the log names the roles still on
+     the node. A drain that fails or does not finish in time: the node is
+     resumed, NOT rebooted, and the roles that held it are named.
   4. Reboot, wait for a confirmed new boot time.
   5. Wait for the cluster service to rejoin (node Paused or Up).
   6. Resume the node WITHOUT failback (roles stay where they are now).
@@ -711,7 +718,8 @@ SQL_AG wave (one at a time)
     reboot is resumed automatically.
   Skipped SQL nodes are listed under ATTENTION REQUIRED (exit code 3).
   Also skipped, not stopped: a cluster node in a non-SQL_AG wave, all CSV
-  nodes of a cluster with a paused/draining node (SQL cluster check), and
+  nodes of a cluster with a paused/draining node or a Failed role (SQL
+  cluster check, end of Stage 1), and
   all SQL_AG servers when the SQL account cannot be used or (LIVE) the
   FailoverClusters module is missing.
   Still a full stop: a node that does not come back from its reboot
@@ -1156,14 +1164,30 @@ Server "Skipped (SCCM busy)" or "Deferred (SCCM busy)"
     a local test web server only. Check the AppBefore column of the first
     dry run: every server with a check should show "OK: ...".
   * Tested with dry runs under Windows PowerShell 5.1 (fake servers, local
-    SQL Express, F5 health file). A live reboot, AG failover and cluster
-    pause/resume have not been tested in a lab - do the first live run on
-    non-critical servers or in a maintenance window with someone watching.
+    SQL Express, F5 health file). A live run with AG failover and cluster
+    pause/resume worked on a 2-node test cluster on 2026-12-13 (version
+    2.18.2); do the first live run of every other cluster in a maintenance
+    window with someone watching.
 
 
 ------------------------------------------------------------------------------
 14. CHANGE HISTORY
 ------------------------------------------------------------------------------
+  2.19.0 From the first live SQL_AG run (2026-12-13, 2-node test cluster):
+         * The quorum witness share was offline, so 'Cluster Group' was
+           Failed. Suspend-ClusterNode -Drain -Wait then waited with no
+           limit (20 min, until the share was fixed by hand). Now the SQL
+           cluster check at the end of Stage 1 skips every server of a
+           cluster with a Failed role, the health gate checks it again
+           before the node is touched, and the drain runs without -Wait:
+           polled every 15 s for up to -ClusterDrainTimeoutMinutes (new,
+           default 10), logging the roles still on the node. On a failed
+           or timed-out drain the node is resumed and not rebooted.
+         * A click in the console window started a selection ("Select" in
+           the title bar), which holds every write to the console: the
+           run stopped for 7 min with a SQL node paused. QuickEdit is now
+           switched off for the run and restored at the end (a real
+           console window only - not ISE, not scheduled or portal runs).
   2.18.2 Stage 1 with parallel checks took 150 s on 33 servers instead of
          ~40 s: each server whose dynamic RPC ports are blocked hung its
          event log open for 21 s, and the Windows event log API made the

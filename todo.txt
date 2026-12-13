@@ -1,8 +1,8 @@
 ==============================================================================
  TODO - open tasks, started after the dry runs of 2026-12-03
  (Staged-Reboot 2.13.0, Update-ExpectedBuilds 1.6.0)
- Last updated 2026-12-13 (Staged-Reboot 2.18.2, Update-ExpectedBuilds
- 1.8.1): InfraPortal UI added (tasks 12, 13). Older tasks unchanged.
+ Last updated 2026-12-13 (Staged-Reboot 2.19.0, Update-ExpectedBuilds
+ 1.8.1): InfraPortal UI (tasks 12, 13), first live SQL_AG run (14).
 ==============================================================================
 Server names below are the aliases from the debug log (SRV-xx). The real
 names are in the local report of that run:
@@ -319,6 +319,28 @@ the gMSA (the only easy way to prove the gMSA's real rights).
       settings file): expected there - decide whether A1 skips them
   Not planned (decided): SCCM tuning options in the UI (only if the
   defaults fail), Invoke-LocalUpdate.ps1 in the UI, -LogLevel.
+
+
+------------------------------------------------------------------------------
+14. After the first live SQL_AG run (2026-12-13, mdev test cluster)  [OPEN]
+------------------------------------------------------------------------------
+Run 2026-12-13_162801 (2.18.2, by hand on the admin host): both nodes
+rebooted and verified, AG-01 failed over in 10 s and was HEALTHY after
+each node. Fixed in 2.19.0: the hang on the drain (offline quorum witness
+= Failed 'Cluster Group') and the console "Select" freeze.
+  [ ] Both nodes are still on 26100.33822 (BEHIND): the pending reboot was
+      not the December CU, and SCCM lists no missing update - the CU is
+      not deployed to their collection. Deploy it (or -InstallOnly), then
+      reboot again: the build check should show OK.
+  [ ] Expected 2025 build: this admin host's file says 34034, the portal's
+      SCCM run said 34029 (from the update title). Find the right one and
+      fix the wrong file.
+  [ ] AG-01 is primary on the former secondary now (no failback, by
+      design). Fail back by hand only if the application needs it.
+  [ ] Database names are not masked in the sanitized log (health gate
+      JSON). Decide whether the sanitizer should alias them.
+  [ ] Next live SQL_AG run on 2.19.0: check the new "Drain check" lines
+      and that the cluster gate line says "no role Failed".
 
 
 ------------------------------------------------------------------------------

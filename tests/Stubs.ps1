@@ -53,6 +53,11 @@ function Get-ClusterNode { param($Name, $Cluster, $ErrorAction)
     $Nodes = @([pscustomobject]@{ Name = 'SQL-01'; State = 'Up'; DrainStatus = 'NotInitiated' }, [pscustomobject]@{ Name = 'SQL-02'; State = 'Up'; DrainStatus = 'NotInitiated' })
     if ($Name) { $Nodes = @($Nodes | Where-Object { $_.Name -eq $Name }) }
     $Nodes }
+# T_CLUSTERFAILED: the core 'Cluster Group' is Failed (an offline quorum witness)
+function Get-ClusterGroup { param($Name, $Cluster, $ErrorAction)
+    @([pscustomobject]@{ Name = 'Cluster Group'; OwnerNode = 'SQL-01'; State = $(if ($env:T_CLUSTERFAILED) { 'Failed' } else { 'Online' }) }
+      [pscustomobject]@{ Name = 'Available Storage'; OwnerNode = 'SQL-02'; State = 'Offline' }
+      [pscustomobject]@{ Name = 'AG-TEST'; OwnerNode = 'SQL-01'; State = 'Online' }) }
 function Get-SqlAgSummary { param($Instance)
     if ($env:T_SQL) { return [PSCustomObject]@{ Text = 'SQL ERROR: TEST pre-check'; AllHealthy = $false } }
     [PSCustomObject]@{ Text = 'AG TEST HEALTHY'; AllHealthy = $true } }

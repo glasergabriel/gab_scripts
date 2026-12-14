@@ -1,4 +1,4 @@
-# Staged-Reboot.ps1 - version 2.20.0   (keep in sync with $ScriptVersion below)
+# Staged-Reboot.ps1 - version 2.21.0   (keep in sync with $ScriptVersion below)
 
 <#
 .SYNOPSIS
@@ -320,7 +320,7 @@ $ConfirmPreference     = "None"
 # stops at this record, so only this run's errors reach the debug log.
 $ErrorMarker = if ($Error.Count -gt 0) { $Error[0] } else { $null }
 
-$ScriptVersion = '2.20.0'
+$ScriptVersion = '2.21.0'
 
 # >>> EXECUTION SETTINGS (from parameters - see Get-Help .\Staged-Reboot.ps1 -Full) <<<
 $DryRun         = -not $Live           # no -Live = simulate only, NOTHING is changed on servers
@@ -2819,6 +2819,21 @@ function ConvertTo-SccmState {
     return [PSCustomObject]@{ State = $State; Text = $Text; Updates = $List }
 }
 
+# This month's update as SCCM still lists it for a server, still to be
+# installed by SCCM, e.g. "KB5143580 WaitInstall", from the one-line SCCM text.
+# '' when SCCM does not list it, or lists it as failed (Error: -InstallOnly may
+# install it) or as installed and waiting for the reboot / verification.
+# When not '', a pending reboot on the server is NOT this update. Pure function.
+function Get-QueuedKb {
+    param([string]$Kb, [string]$SccmText)
+    if ("$Kb" -notmatch '^KB\d+$' -or -not $SccmText) { return '' }
+    $M = [regex]::Match($SccmText, '(?<![A-Za-z0-9])' + $Kb + '(?![0-9])[^,|]*')
+    if (-not $M.Success) { return '' }
+    $Hit = $M.Value.Trim()
+    if ($Hit -match '\b(Error|PendingSoftReboot|PendingHardReboot|WaitReboot|Verifying|InstallComplete)\b') { return '' }
+    return $Hit
+}
+
 # Never throws. -Level: log level of the result line.
 function Get-SccmUpdateState {
     param([string]$Server, [ValidateSet('TRACE', 'DEBUG')][string]$Level = 'DEBUG')
@@ -3012,13 +3027,17 @@ function Stop-ServerChecks {
 
 # Whether a server gets the install, and the report text when not. Pure function.
 # -SccmMissing: number of updates SCCM lists for the server (-1 = not known).
+# -Queued: this month's update as SCCM still lists it (Get-QueuedKb), or ''.
 function Get-InstallDecision {
-    param($Pre, $Expected, [string]$SccmState, [int]$SccmMissing = -1)
+    param($Pre, $Expected, [string]$SccmState, [int]$SccmMissing = -1, [string]$Queued = '')
     $No = { param([string]$Why) [PSCustomObject]@{ Install = $false; Action = $Why } }
     if ($null -eq $Pre)           { return (& $No 'Install skipped (unreachable)') }
     if ($null -eq $Pre.OsUbr)     { return (& $No 'Install skipped (build not readable)') }
     if ($null -eq $Expected)      { return (& $No 'Install skipped (no expected build for this Windows version)') }
     if ($Pre.OsUbr -ge $Expected.Ubr) { return (& $No 'Install not needed (build OK)') }
+    # SCCM still has this month's update to install: a pending reboot is something
+    # else, and SCCM's own job is not raced with DISM.
+    if ($Queued) { return (& $No "Install skipped (SCCM has $Queued - not installed yet)") }
     if ($Pre.NeedsReboot -eq $true -and "$($Pre.PendingReasons)" -match 'RebootPending|RebootRequired|WinSxS') {
         return (& $No 'Install not needed (update waiting for a reboot)')
     }
@@ -3152,7 +3171,8 @@ function Invoke-InstallStage {
         $St  = $State[$Server]
         $Pre = $PreData[$Server]
         $Exp = if ($null -ne $Pre -and $null -ne $Pre.OsBuild) { $ExpectedBuilds[(Get-BuildKey -Build $Pre.OsBuild -OsName $Pre.OsName)] } else { $null }
-        $D   = Get-InstallDecision -Pre $Pre -Expected $Exp -SccmState $St.SccmState -SccmMissing $St.SccmMissing
+        $Queued = if ($null -ne $Exp) { Get-QueuedKb -Kb $Exp.Kb -SccmText $St.SccmBefore } else { '' }
+        $D   = Get-InstallDecision -Pre $Pre -Expected $Exp -SccmState $St.SccmState -SccmMissing $St.SccmMissing -Queued $Queued
         if (-not $D.Install) {
             $St.Action = $D.Action
             Write-Log "[Install][$Server] $($D.Action)" $(if ($D.Action -like 'Install not needed*') { 'DEBUG' } else { 'INFO' }) -Code 'install.decision'
@@ -4597,9 +4617,14 @@ try {
         # PendingFileRenameOperations alone does not count: antivirus, agents and installers set it
         # too, so it says nothing about a cumulative update being installed.
         $UpdatePending = ($null -ne $P) -and $P.NeedsReboot -eq $true -and "$($P.PendingReasons)" -match 'RebootPending|RebootRequired|WinSxS'
-        $Explained = ($Check -eq 'BEHIND') -and -not $St.RebootIssued -and $UpdatePending
+        # ... unless SCCM still lists this month's update as not installed: then the
+        # pending reboot is something else, and a reboot alone will not bring the build.
+        $ExpRow = if ($Key -and $ExpectedBuilds.ContainsKey($Key)) { $ExpectedBuilds[$Key] } else { $null }
+        $Queued = if ($Check -eq 'BEHIND' -and $null -ne $ExpRow) { Get-QueuedKb -Kb $ExpRow.Kb -SccmText $(if ($Row.SccmAfter) { $Row.SccmAfter } else { $St.SccmBefore }) } else { '' }
+        $Explained = ($Check -eq 'BEHIND') -and -not $St.RebootIssued -and $UpdatePending -and -not $Queued
         $Row.BuildAttention = ($null -ne $P) -and ($Check -ne 'OK') -and -not $Explained
-        if ($Explained) { $Check += ' - reboot pending' }
+        if ($Queued) { $Check += " - $Queued in SCCM (not installed yet)" }
+        elseif ($Explained) { $Check += ' - reboot pending' }
         elseif ($Check -eq 'BEHIND' -and -not $St.RebootIssued) { $Check += ' - update not installed (no Windows Update reboot flag)' }
         $Row.BuildCheck     = $Check
         $Row.ExpectedBuild  = $Expected

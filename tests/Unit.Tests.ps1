@@ -175,7 +175,7 @@ Assert-That ($Text -match 'mail FAILED: Mailbox unavailable' -and $Text -match '
 Remove-Item -LiteralPath $BundleDir, $LocalDir -Recurse -Force
 
 Write-Host '=== -InstallOnly: who gets the install'
-. ([scriptblock]::Create((Get-FunctionText 'Get-InstallDecision', 'ConvertFrom-DismExitCode', 'Select-DismPackages')))
+. ([scriptblock]::Create((Get-FunctionText 'Get-InstallDecision', 'ConvertFrom-DismExitCode', 'Select-DismPackages', 'Get-QueuedKb')))
 $Exp = [pscustomobject]@{ Build = 26100; Ubr = 40000; Kb = 'KB5099999'; Files = @('\\share\x\windows11.0-kb5099999-x64.msu') }
 $Pre = [pscustomobject]@{ OsUbr = 33822; NeedsReboot = $false; PendingReasons = '' }
 $Ok = [pscustomobject]@{ OsUbr = 40000; NeedsReboot = $false; PendingReasons = '' }
@@ -194,6 +194,19 @@ Assert-That ((Get-InstallDecision -Pre $null -Expected $Exp -SccmState 'NoClient
 Assert-That ((Get-InstallDecision -Pre $Pre -Expected $null -SccmState 'NoClient').Install -eq $false) 'no expected build for the version: no install'
 $NoFiles = [pscustomobject]@{ Build = 26100; Ubr = 40000; Kb = 'KB5099999'; Files = @() }
 Assert-That ((Get-InstallDecision -Pre $Pre -Expected $NoFiles -SccmState 'NoClient').Action -eq 'Install skipped (no update files from SCCM)') 'no files: no install'
+
+Write-Host '=== SCCM still has this month''s update queued (2026-12-14: pending reboot, KB WaitInstall behind stuck Edge downloads)'
+$Real = 'SCCM: KB5137282 WaitInstall, KB5143580 WaitInstall, Microsoft Edge-WebView2 Runtime Version 159 Update for x64 based Editions (Build 159.0.4402.55) Downloading | SCCM reboot pending'
+Assert-That ((Get-QueuedKb -Kb 'KB5143580' -SccmText $Real) -eq 'KB5143580 WaitInstall') 'the KB and its state from the SCCM text' (Get-QueuedKb -Kb 'KB5143580' -SccmText $Real)
+Assert-That ((Get-QueuedKb -Kb 'KB5143581' -SccmText $Real) -eq '') 'another KB: not listed'
+Assert-That ((Get-QueuedKb -Kb 'KB514358' -SccmText $Real) -eq '') 'a shorter KB number is not a match'
+Assert-That ((Get-QueuedKb -Kb 'KB5099999' -SccmText 'SCCM: KB5099999 Downloading 40%') -eq 'KB5099999 Downloading 40%') 'percent kept'
+Assert-That ((Get-QueuedKb -Kb 'KB5099999' -SccmText 'SCCM: KB5099999 Error 0x80240017') -eq '') 'failed in SCCM: not queued (-InstallOnly may install it)'
+Assert-That ((Get-QueuedKb -Kb 'KB5099999' -SccmText 'SCCM: KB5099999 PendingSoftReboot') -eq '') 'installed, waiting for the reboot: not queued'
+Assert-That ((Get-QueuedKb -Kb 'KB5099999' -SccmText 'SCCM: no missing updates') -eq '' -and (Get-QueuedKb -Kb '' -SccmText $Real) -eq '') 'nothing listed / no KB: not queued'
+Assert-That ((Get-InstallDecision -Pre $Wait -Expected $Exp -SccmState 'Busy' -Queued 'KB5099999 WaitInstall').Action -eq 'Install skipped (SCCM has KB5099999 WaitInstall - not installed yet)') 'pending reboot + KB queued in SCCM: skipped, not "waiting for a reboot"'
+Assert-That ((Get-InstallDecision -Pre $Wait -Expected $Exp -SccmState 'Busy').Action -like 'Install not needed (update waiting*') 'pending reboot, KB not queued: waiting for a reboot (as before)'
+Assert-That ((Get-InstallDecision -Pre $Ok -Expected $Exp -SccmState 'Busy' -Queued 'KB5099999 WaitInstall').Action -eq 'Install not needed (build OK)') 'build OK wins over a stale SCCM entry'
 
 Write-Host '=== -InstallOnly: DISM result and packages'
 Assert-That ((ConvertFrom-DismExitCode 0) -eq 'Installed' -and (ConvertFrom-DismExitCode 3010) -eq 'Installed (reboot pending)') '0 and 3010 = installed'

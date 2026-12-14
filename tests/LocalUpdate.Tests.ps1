@@ -6,7 +6,7 @@
 $Local = Join-Path (Split-Path -Path $PSScriptRoot -Parent) 'Invoke-LocalUpdate.ps1'
 
 Write-Host '=== Local update: functions shared with Staged-Reboot.ps1 are the same'
-foreach ($N in 'Get-InnermostMessage', 'Format-Time', 'Get-BuildKey', 'ConvertTo-SccmState', 'Get-InstallDecision', 'ConvertFrom-DismExitCode', 'Select-DismPackages') {
+foreach ($N in 'Get-InnermostMessage', 'Format-Time', 'Get-BuildKey', 'ConvertTo-SccmState', 'Get-InstallDecision', 'Get-QueuedKb', 'ConvertFrom-DismExitCode', 'Select-DismPackages') {
     Assert-That ((Get-FunctionText $N) -eq (Get-FunctionText $N -Path $Local)) "$N identical"
 }
 foreach ($V in 'SccmEvalStates', 'SccmBusyStates') {

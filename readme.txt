@@ -1,5 +1,5 @@
 ==============================================================================
- Staged-Reboot.ps1  -  version 2.20.0
+ Staged-Reboot.ps1  -  version 2.21.0
  Monthly Windows Update automation: staged, verified reboot of servers in
  waves, with F5 drain, SQL Server Always On maintenance, a check that the
  latest build is installed, and sanitized debug logging.
@@ -1202,6 +1202,16 @@ Server "Skipped (SCCM busy)" or "Deferred (SCCM busy)"
 ------------------------------------------------------------------------------
 14. CHANGE HISTORY
 ------------------------------------------------------------------------------
+  2.21.0 A pending reboot is not this month's update while SCCM still
+         lists that update to install (e.g. "KB5143580 WaitInstall"
+         behind Edge downloads that never finish, 2026-12-14). Before,
+         -InstallOnly said "Install not needed (update waiting for a
+         reboot)" and SUCCESS, and the build check said "BEHIND - reboot
+         pending" without ATTENTION. Now: "Install skipped (SCCM has KBx
+         WaitInstall - not installed yet)", build check "BEHIND - KBx
+         WaitInstall in SCCM (not installed yet)", ATTENTION REQUIRED.
+         Failed (Error) or installed-and-waiting-for-reboot states in SCCM
+         are not counted. Invoke-LocalUpdate.ps1 1.3.0: the same rule.
   Update-ExpectedBuilds.ps1 1.10.0: the build is read from the update
          file (Package_for_RollupFix in update.mum; the inner KB .cab of a
          combined update) when the title has none - before reading

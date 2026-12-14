@@ -1,5 +1,5 @@
 #Requires -Version 5.1
-# Invoke-LocalUpdate.ps1 - version 1.2.0
+# Invoke-LocalUpdate.ps1 - version 1.3.0
 <#
 .SYNOPSIS
     Patches THIS server the way Staged-Reboot.ps1 does, run locally by a
@@ -116,7 +116,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference    = 'SilentlyContinue'
-$ScriptVersion = '1.2.0'
+$ScriptVersion = '1.3.0'
 $Stamp   = Get-Date -Format 'yyyy-MM-dd_HHmmss'
 $EventSource = 'StagedReboot-Local'
 $AdminSids   = @('S-1-5-18', 'S-1-5-32-544')   # SYSTEM, Administrators
@@ -179,13 +179,26 @@ function ConvertTo-SccmState {
     return [PSCustomObject]@{ State = $State; Text = $Text; Updates = $List }
 }
 
+function Get-QueuedKb {
+    param([string]$Kb, [string]$SccmText)
+    if ("$Kb" -notmatch '^KB\d+$' -or -not $SccmText) { return '' }
+    $M = [regex]::Match($SccmText, '(?<![A-Za-z0-9])' + $Kb + '(?![0-9])[^,|]*')
+    if (-not $M.Success) { return '' }
+    $Hit = $M.Value.Trim()
+    if ($Hit -match '\b(Error|PendingSoftReboot|PendingHardReboot|WaitReboot|Verifying|InstallComplete)\b') { return '' }
+    return $Hit
+}
+
 function Get-InstallDecision {
-    param($Pre, $Expected, [string]$SccmState, [int]$SccmMissing = -1)
+    param($Pre, $Expected, [string]$SccmState, [int]$SccmMissing = -1, [string]$Queued = '')
     $No = { param([string]$Why) [PSCustomObject]@{ Install = $false; Action = $Why } }
     if ($null -eq $Pre)           { return (& $No 'Install skipped (unreachable)') }
     if ($null -eq $Pre.OsUbr)     { return (& $No 'Install skipped (build not readable)') }
     if ($null -eq $Expected)      { return (& $No 'Install skipped (no expected build for this Windows version)') }
     if ($Pre.OsUbr -ge $Expected.Ubr) { return (& $No 'Install not needed (build OK)') }
+    # SCCM still has this month's update to install: a pending reboot is something
+    # else, and SCCM's own job is not raced with DISM.
+    if ($Queued) { return (& $No "Install skipped (SCCM has $Queued - not installed yet)") }
     if ($Pre.NeedsReboot -eq $true -and "$($Pre.PendingReasons)" -match 'RebootPending|RebootRequired|WinSxS') {
         return (& $No 'Install not needed (update waiting for a reboot)')
     }
@@ -594,7 +607,9 @@ try {
     Write-Log "SCCM: $($Sccm.Text) (state $($Sccm.State))"
 
     $Pre = [PSCustomObject]@{ OsUbr = $Os.Ubr; NeedsReboot = $Pending.NeedsReboot; PendingReasons = $Pending.Reasons }
-    $Decision = Get-InstallDecision -Pre $Pre -Expected $Exp -SccmState $Sccm.State -SccmMissing @($Sccm.Updates).Count
+    $Queued = if ($Exp) { Get-QueuedKb -Kb $Exp.Kb -SccmText $Sccm.Text } else { '' }
+    if ($Queued) { Write-Log "SCCM still has this month's update to install ($Queued): a pending reboot is not this update." 'WARN' }
+    $Decision = Get-InstallDecision -Pre $Pre -Expected $Exp -SccmState $Sccm.State -SccmMissing @($Sccm.Updates).Count -Queued $Queued
     $LastReboot = if ($null -ne $State -and $State.RebootAt) { [datetime]$State.RebootAt } else { $null }
     $Next = Get-NextStep -Decision $Decision -NeedsReboot ([bool]$Pending.NeedsReboot) -PendingReasons $Pending.Reasons -SccmState $Sccm.State -NoReboot ([bool]$NoReboot) -LastRebootAt $LastReboot -Now (Get-Date) -GuardHours $RebootGuardHours
     Write-Log "Decision: $(if ($Decision.Install) { 'install' } else { $Decision.Action }) -> next step: $($Next.Step) ($($Next.Why))"
@@ -602,7 +617,7 @@ try {
     $Behind = $Exp -and $Os.Ubr -lt $Exp.Ubr
     switch ($Next.Step) {
         'None' {
-            if ($Behind -and -not ($Pending.NeedsReboot -and "$($Pending.Reasons)" -match 'RebootPending|RebootRequired')) {
+            if ($Behind -and ($Queued -or -not ($Pending.NeedsReboot -and "$($Pending.Reasons)" -match 'RebootPending|RebootRequired'))) {
                 Complete-Run 'ATTENTION' "build $($Os.Version) BEHIND $($script:ExpectedText): $($Next.Why)" 3
             }
             Complete-Run 'OK' $Next.Why 0

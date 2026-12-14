@@ -1,7 +1,7 @@
 ==============================================================================
  TODO - open tasks, started after the dry runs of 2026-12-03
  (Staged-Reboot 2.13.0, Update-ExpectedBuilds 1.6.0)
- Last updated 2026-12-14 (Staged-Reboot 2.20.0, Update-ExpectedBuilds
+ Last updated 2026-12-14 (Staged-Reboot 2.21.0, Update-ExpectedBuilds
  1.10.0): InfraPortal UI (tasks 12, 13), first live SQL_AG run (14).
 ==============================================================================
 Server names below are the aliases from the debug log (SRV-xx). The real
@@ -353,6 +353,18 @@ each node. Fixed in 2.19.0: the hang on the drain (offline quorum witness
       that the cluster gate line says "no role Failed", and that "=== SQL
       fail back" at the end of Stage 2 puts every AG back on the node it
       was primary on (FailBack column of that node).
+  [x] 2.20.0 checked live (PRE, 2026-12-14 16:47): AG failed over, node
+      rebooted to 34034, AG failed back in 7 s (HEALTHY after 84 s).
+  [ ] PRE cluster: after the first node's reboot 'Cluster Group' was
+      Failed on SRV-03 (quorum witness offline again), so SRV-03 and
+      SRV-01 were skipped. Check the witness share from SRV-03
+      (Get-ClusterQuorum; Get-ClusterResource; the share path) - it
+      may only fail when SRV-03 owns 'Cluster Group'.
+  [ ] SCCM: KB5143580 WaitInstall behind Edge 159 downloads that stay
+      "Downloading" (PRE SRV-03, mdev both nodes). Check the Edge
+      content (CAS.log, DataTransferService.log). Since 2.21.0 the run
+      says "KBx WaitInstall in SCCM (not installed yet)" + ATTENTION
+      instead of "reboot pending" / -InstallOnly SUCCESS.
 
 
 ------------------------------------------------------------------------------

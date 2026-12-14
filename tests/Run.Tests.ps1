@@ -124,11 +124,18 @@ $InstallEnv = @{ T_NOPENDING = '1'; T_SCCMNOCLIENT = 'web-01'; T_SCCMERROR = 'we
 $R = Invoke-TestRun 'install' $InstallEnv -Extra "-Live -Force -InstallOnly -ExpectedBuildsPath '$Builds'"
 Assert-That ($R.Rows['web-01'].Action -eq 'Installed (reboot pending)') 'no SCCM client: installed' (Get-Actions $R)
 Assert-That ($R.Rows['web-02'].Action -like 'Install FAILED (0x800F0823*') 'SCCM error + DISM error: FAILED with the reason' (Get-Actions $R)
-Assert-That ($R.Rows['sql-01'].Action -eq 'Install skipped (SCCM client patches it)') 'SCCM lists the update (waiting): left alone' (Get-Actions $R)
+Assert-That ($R.Rows['sql-01'].Action -eq 'Install skipped (SCCM has KB5099999 WaitServiceWindow - not installed yet)') 'SCCM lists the update (waiting): left alone, says which state' (Get-Actions $R)
 Assert-That ($R.Rows['sql-02'].Action -eq 'Installed (reboot pending)') 'SCCM lists nothing although behind (not deployed): installed' (Get-Actions $R)
 Assert-That ($R.Console -notmatch 'TEST: REBOOT' -and $R.Console -notmatch 'Enter-SqlMaintenance') 'nothing rebooted, no SQL touched'
 Assert-That ($R.Code -eq 3 -and $R.Console -match 'Install .*FAILED') 'exit 3, ATTENTION names the failed install' "exit $($R.Code)"
 Assert-That (@(Get-ChildItem -LiteralPath $R.LockDir -File).Count -eq 0) 'run markers removed at the end'
+
+Write-Host '=== -InstallOnly: a pending reboot is not this update while SCCM still has it queued'
+$R = Invoke-TestRun 'install-queued' @{ T_SCCMWAITING = 'sql-01' } -Extra "-Live -Force -InstallOnly -ExpectedBuildsPath '$Builds'"
+Assert-That ($R.Rows['sql-01'].Action -eq 'Install skipped (SCCM has KB5099999 WaitServiceWindow - not installed yet)') 'pending reboot + update queued in SCCM: not "waiting for a reboot"' (Get-Actions $R)
+Assert-That ($R.Rows['sql-02'].Action -eq 'Install not needed (update waiting for a reboot)') 'pending reboot, SCCM lists nothing: waiting for a reboot (as before)' (Get-Actions $R)
+Assert-That ($R.Rows['sql-01'].BuildCheck -eq 'BEHIND - KB5099999 WaitServiceWindow in SCCM (not installed yet)' -and $R.Rows['sql-01'].BuildAttention -eq 'True') 'build check names the queued update and needs attention' "$($R.Rows['sql-01'].BuildCheck) / $($R.Rows['sql-01'].BuildAttention)"
+Assert-That ($R.Code -eq 3 -and $R.Log -match '!! Build .*KB5099999 WaitServiceWindow in SCCM') 'not SUCCESS: exit 3, ATTENTION names the queued update' "exit $($R.Code)"
 
 Write-Host '=== -InstallOnly dry run'
 $R = Invoke-TestRun 'install-dry' $InstallEnv -Extra "-InstallOnly -ExpectedBuildsPath '$Builds'"

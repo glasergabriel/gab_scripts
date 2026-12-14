@@ -1,5 +1,5 @@
 #Requires -Version 5.1
-# Update-ExpectedBuilds.ps1 - version 1.8.1
+# Update-ExpectedBuilds.ps1 - version 1.9.0
 
 <#
 .SYNOPSIS
@@ -26,9 +26,14 @@
     SCCM does not store the build number of an update, so step 3 is how the
     KB number is turned into a build number without internet access.
 
-    Fail-safe: a version whose build cannot be confirmed is left OUT of the
-    file. Staged-Reboot.ps1 then reports those servers as NO BASELINE
-    instead of passing them against an old build.
+    Not confirmed yet: right after Patch Tuesday no server has the new
+    update, so its build cannot be read. Then the version's line in the
+    current file (last month's build, KB and files) is KEPT, with a yellow
+    "NOT CONFIRMED YET" line and exit code 3: servers below that build still
+    show BEHIND, servers that already have the new update show OK. Run the
+    script again once a server of that version has the new update.
+    A version with no line in the current file is left OUT (Staged-Reboot.ps1
+    reports those servers as NO BASELINE).
 
     The previous file is kept as <OutputPath>.bak.
     Output is console only (no log file). Computer names are shown only
@@ -38,7 +43,8 @@
       0  File written, every version that has a deployed update was confirmed
       1  Nothing confirmed - file not changed
       2  SCCM could not be queried - file not changed
-      3  File written, but at least one version is missing (see the yellow lines)
+      3  File written, but at least one version is not confirmed: its line was
+         kept from the previous file, or it is missing (see the yellow lines)
 
 .PARAMETER SiteServer
     SCCM server that hosts the SMS Provider (usually the primary site server).
@@ -85,7 +91,7 @@
     Also shows which reference servers were read.
 
 .NOTES
-    Version 1.7.0. Windows PowerShell 5.1.
+    Version 1.9.0. Windows PowerShell 5.1.
     The "files" column also needs read access to the deployment package
     source share (the paths are checked with Test-Path).
     Needs: read access to the SCCM SMS Provider (WMI/DCOM to SiteServer),
@@ -144,6 +150,29 @@ function Select-CommonUbr {
         Sort-Object @{ Expression = 'Count'; Descending = $true }, @{ Expression = { [int]$_.Name }; Descending = $false } |
         Select-Object -First 1
     return [int]$Top.Name
+}
+
+# A version whose newest update's build cannot be confirmed yet keeps its
+# server line from the current file (instead of being left out, which drops
+# the baseline every Patch Tuesday until a server has the new update).
+# Returns $null when the file has no line for that Windows build (e.g. 20348),
+# else the line to write (os = this version's label, build without "10.0.")
+# and SameKb = the line is already for $Kb (confirmed by an earlier run).
+# Pure function.
+function Get-KeptRow {
+    param([object[]]$Rows, [string]$Os, [int]$Build, [string]$Kb)
+    foreach ($R in @($Rows)) {
+        if ($null -eq $R) { continue }
+        if ("$($R.os)" -notmatch 'Server') { continue }   # client lines are kept anyway
+        if ("$($R.build)".Trim() -notmatch '^(?:10\.0\.)?(\d{4,6})\.(\d+)$' -or [int]$Matches[1] -ne $Build) { continue }
+        $B = "$($Matches[1]).$($Matches[2])"
+        $K = "$($R.kb)".Trim()
+        return [PSCustomObject]@{
+            Row    = [PSCustomObject]@{ os = $Os; build = $B; kb = $K; released = "$($R.released)".Trim(); files = "$($R.files)" }
+            SameKb = [bool]($K -and $K -eq $Kb)
+        }
+    }
+    return $null
 }
 
 # Quick TCP 445 check so an offline server does not stall the remote registry call.
@@ -320,8 +349,31 @@ if ($ServerCu.Count -eq 0 -and $AllCu.Count -gt 0) {
         ForEach-Object { Write-Host "    $($_.LocalizedDisplayName)" }
 }
 
-$Rows    = @()
-$Missing = @()
+$Rows      = @()
+$Missing   = @()
+$Unproven  = @()   # versions whose line was kept from the current file
+$Confirmed = 0
+# The current file: a version whose new build cannot be confirmed yet keeps its line from it.
+$Previous = @()
+if (Test-Path -LiteralPath $OutputPath -PathType Leaf) {
+    try { $Previous = @(Import-Csv -LiteralPath $OutputPath -ErrorAction Stop) }
+    catch { Write-Host "  The current file $OutputPath could not be read ($($_.Exception.Message)) - no line can be kept from it." -ForegroundColor Yellow }
+}
+# Not confirmed: keep the version's line from the current file, else leave it out.
+function Add-Unconfirmed {
+    param($O, [string]$Kb)
+    $K = Get-KeptRow -Rows $script:Previous -Os $O.Os -Build $O.Build -Kb $Kb
+    if (-not $K) { $script:Missing += $O.Os; return }
+    $script:Rows += $K.Row
+    $Was = if ($K.Row.kb) { $K.Row.kb } else { 'no KB' }
+    if ($K.SameKb) {
+        Write-Host ("  {0}: line kept from the current file - 10.0.{1} ({2}), confirmed by an earlier run" -f $O.Os, $K.Row.build, $Kb) -ForegroundColor Green
+        $script:Confirmed++
+    } else {
+        Write-Host ("  {0}: line KEPT from the current file - 10.0.{1} ({2}), not {3} yet" -f $O.Os, $K.Row.build, $Was, $Kb) -ForegroundColor Yellow
+        $script:Unproven += "$($O.Os) (still $($K.Row.build) $Was - run again once a server has $Kb)"
+    }
+}
 foreach ($O in $OsMap) {
     # WMI datetime strings sort correctly as text.
     $ForOs = @($ServerCu | Where-Object { (Get-TitleBuild $_.LocalizedDisplayName) -eq $O.Build -and -not $_.IsExpired } |
@@ -356,6 +408,7 @@ foreach ($O in $OsMap) {
         $Ubr = [int]$Matches[2]
         Write-Host ("  {0}: {1} ({2}) -> 10.0.{3}.{4}  (build from the update title)" -f $O.Os, $Kb, $Posted, $O.Build, $Ubr) -ForegroundColor Green
         $Rows += [PSCustomObject]@{ os = $O.Os; build = "$($O.Build).$Ubr"; kb = $Kb; released = $Posted; files = $Files }
+        $Confirmed++
         continue
     }
 
@@ -365,8 +418,8 @@ foreach ($O in $OsMap) {
             "INNER JOIN SMS_UpdateComplianceStatus ON SMS_UpdateComplianceStatus.MachineID = SMS_R_System.ResourceID " +
             "WHERE SMS_UpdateComplianceStatus.CI_ID = $($Cu.CI_ID) AND SMS_UpdateComplianceStatus.Status = 3"))
     } catch {
-        Write-Host "  $($O.Os): $Kb - SCCM compliance query failed ($($_.Exception.Message)) - left OUT of the file" -ForegroundColor Yellow
-        $Missing += $O.Os
+        Write-Host "  $($O.Os): $Kb - SCCM compliance query failed ($($_.Exception.Message)) - new build not confirmed" -ForegroundColor Yellow
+        Add-Unconfirmed $O $Kb
         continue
     }
     $Names = @($Clients | ForEach-Object {
@@ -387,8 +440,8 @@ foreach ($O in $OsMap) {
     }
 
     if ($Ubrs.Count -eq 0) {
-        Write-Host "  $($O.Os): $Kb ($Posted) - $($Names.Count) servers have it in SCCM, none readable - left OUT of the file" -ForegroundColor Yellow
-        $Missing += $O.Os
+        Write-Host "  $($O.Os): $Kb ($Posted) - $($Names.Count) servers have it in SCCM, none readable - new build not confirmed" -ForegroundColor Yellow
+        Add-Unconfirmed $O $Kb
         continue
     }
     $Ubr   = Select-CommonUbr $Ubrs
@@ -397,13 +450,14 @@ foreach ($O in $OsMap) {
     Write-Host ("  {0}: {1} ({2}) -> 10.0.{3}.{4}  ({5} of {6} reference servers agree; seen: {7})" -f
         $O.Os, $Kb, $Posted, $O.Build, $Ubr, $Agree, $Ubrs.Count, (($Ubrs | Sort-Object -Unique) -join ', ')) -ForegroundColor $Color
     $Rows += [PSCustomObject]@{ os = $O.Os; build = "$($O.Build).$Ubr"; kb = $Kb; released = $Posted; files = $Files }
+    $Confirmed++
 }
 
 # ---------------------------------------------------------------------------
 # 3. Write the file (os,build are what Staged-Reboot.ps1 reads; kb,released are
 #    for people; files - paths separated by | - for Staged-Reboot.ps1 -InstallOnly)
 # ---------------------------------------------------------------------------
-if ($Rows.Count -eq 0) {
+if ($Confirmed -eq 0) {
     Write-Host "No build confirmed - $OutputPath not changed." -ForegroundColor Red
     exit 1
 }
@@ -429,11 +483,16 @@ if ($NoWrite) {
         $Backup = " Previous file: $OutputPath.bak"
     }
     [IO.File]::WriteAllLines($OutputPath, [string[]]$Lines, (New-Object Text.ASCIIEncoding))
-    Write-Host "`nWrote $OutputPath ($($Rows.Count) versions).$Backup"
+    $KeptNote = if ($Unproven.Count -gt 0) { ", $($Unproven.Count) of them kept from the previous file" } else { '' }
+    Write-Host "`nWrote $OutputPath ($($Rows.Count) versions$KeptNote).$Backup"
 }
 
+if ($Unproven.Count -gt 0) {
+    Write-Host "NOT CONFIRMED YET: $($Unproven -join '; ')." -ForegroundColor Yellow
+    Write-Host "  Until then these versions are checked against the older build: a server below it shows BEHIND, one that already has the new update shows OK." -ForegroundColor Yellow
+}
 if ($Missing.Count -gt 0) {
     Write-Host "MISSING: $($Missing -join ', ') - servers of these versions will show NO BASELINE in Staged-Reboot.ps1." -ForegroundColor Yellow
-    exit 3
 }
+if ($Unproven.Count -gt 0 -or $Missing.Count -gt 0) { exit 3 }
 exit 0

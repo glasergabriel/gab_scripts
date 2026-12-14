@@ -1,8 +1,8 @@
 ==============================================================================
  TODO - open tasks, started after the dry runs of 2026-12-03
  (Staged-Reboot 2.13.0, Update-ExpectedBuilds 1.6.0)
- Last updated 2026-12-13 (Staged-Reboot 2.20.0, Update-ExpectedBuilds
- 1.8.1): InfraPortal UI (tasks 12, 13), first live SQL_AG run (14).
+ Last updated 2026-12-14 (Staged-Reboot 2.20.0, Update-ExpectedBuilds
+ 1.9.0): InfraPortal UI (tasks 12, 13), first live SQL_AG run (14).
 ==============================================================================
 Server names below are the aliases from the debug log (SRV-xx). The real
 names are in the local report of that run:
@@ -332,9 +332,14 @@ each node. Fixed in 2.19.0: the hang on the drain (offline quorum witness
       not the December CU, and SCCM lists no missing update - the CU is
       not deployed to their collection. Deploy it (or -InstallOnly), then
       reboot again: the build check should show OK.
-  [ ] Expected 2025 build: this admin host's file says 34034, the portal's
-      SCCM run said 34029 (from the update title). Find the right one and
-      fix the wrong file.
+  [ ] Expected 2025 build: 26100.34034 is right (Update-ExpectedBuilds on
+      the SCCM server, 2026-12-14, from the KB5143580 title); 34029 is only
+      the servicing stack file (SSU-26100.34029). Refresh the portal's
+      file with a Builds run.
+  [ ] 2016 / 2022: KB5143581 / KB5143584 (2026-12-10) are on no server yet,
+      so 1.8.1 dropped both lines (MISSING). Since 1.9.0 the old line is
+      kept ("NOT CONFIRMED YET"). Run Update-ExpectedBuilds again once a
+      2016 and a 2022 server have the December CU.
   [ ] AG-01 is primary on the former secondary now (2.18.2 had no fail
       back). Since 2.20.0 the run fails every AG it moved back at the end;
       this time fail it back by hand (ALTER AVAILABILITY GROUP ... FAILOVER

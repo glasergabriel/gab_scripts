@@ -1,5 +1,5 @@
 ==============================================================================
- TEST PLAN - Staged-Reboot 2.20.0 / Update-ExpectedBuilds 1.8.1
+ TEST PLAN - Staged-Reboot 2.20.0 / Update-ExpectedBuilds 1.9.0
  What to test on the real servers, in this order, with examples.
 ==============================================================================
 How to use it
@@ -64,7 +64,7 @@ A0. Get all files from GitHub (every time before testing)
 A1. The right versions are in place
   DO      Select-String -Path C:\Scripts\stage-reboot\Staged-Reboot.ps1 -Pattern '^\$ScriptVersion'
           Select-String -Path C:\Scripts\stage-reboot\Update-ExpectedBuilds.ps1 -Pattern '- version'
-  EXPECT  $ScriptVersion = '2.20.0'  and  version 1.8.1
+  EXPECT  $ScriptVersion = '2.20.0'  and  version 1.9.0
   IF NOT  Run A0 again.
 
 A2. The local settings file
@@ -236,6 +236,9 @@ D2. Write the file and look at it
   DO      C:\Scripts\stage-reboot\Update-ExpectedBuilds.ps1 -SiteServer <sccm server>
           Import-Csv C:\Scripts\stage-reboot\expected_builds.csv | Format-Table os, build, kb, @{ n = 'files'; e = { @($_.files -split '\|' | Where-Object { $_ }).Count } }
   EXPECT  Every server version with a build, a KB and 1 or more files.
+          Right after Patch Tuesday a version whose new update no server
+          has yet keeps last month's line (yellow "line KEPT" and "NOT
+          CONFIRMED YET", exit 3): run D2 again once a server has it.
 
 D3. -InstallOnly dry run
   DO      C:\Scripts\stage-reboot\Staged-Reboot.ps1 -CsvPath C:\Scripts\stage-reboot\msite_waves.csv -InstallOnly

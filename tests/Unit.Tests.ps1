@@ -412,6 +412,78 @@ Assert-That ($Out -match 'Output file from the settings file: D:\\builds\\eb\.cs
 $Out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $Ueb -NoWrite -OutputPath (Join-Path $UebDir 'x.csv') 2>&1 | Out-String)
 Assert-That ($Out -notmatch 'Output file from the settings file') '-OutputPath wins over the settings file'
 
+Write-Host '=== Update-ExpectedBuilds: a new build not confirmed yet keeps the old line'
+& {
+    . $Ueb
+    $Prev = @(
+        [pscustomobject]@{ os = 'Windows 11 24H2'; build = '26100.30000'; kb = ''; released = ''; files = '' }
+        [pscustomobject]@{ os = 'Windows Server 2016'; build = '10.0.14393.8600'; kb = 'KB5140001'; released = '2026-11-11'; files = '\\s\a.cab' }
+    )
+    $K = Get-KeptRow -Rows $Prev -Os 'Windows Server 2016' -Build 14393 -Kb 'KB5143581'
+    Assert-That ($K -and $K.Row.build -eq '14393.8600' -and $K.Row.kb -eq 'KB5140001' -and $K.Row.files -eq '\\s\a.cab' -and -not $K.SameKb) 'old line kept as it is (build without 10.0., KB, files), not the new KB' "$($K.Row.build) $($K.Row.kb) $($K.SameKb)"
+    $K = Get-KeptRow -Rows $Prev -Os 'Windows Server 2016' -Build 14393 -Kb 'KB5140001'
+    Assert-That ($K.SameKb) 'line already for that KB: confirmed by an earlier run'
+    Assert-That ($null -eq (Get-KeptRow -Rows $Prev -Os 'Windows Server 2022' -Build 20348 -Kb 'KB1')) 'no line for that version: nothing kept'
+    Assert-That ($null -eq (Get-KeptRow -Rows $Prev -Os 'Windows Server 2025' -Build 26100 -Kb 'KB1')) 'a client line with the same build is never used for a server version'
+    Assert-That ($null -eq (Get-KeptRow -Rows @() -Os 'Windows Server 2016' -Build 14393 -Kb 'KB1')) 'no current file: nothing kept'
+}
+
+# The whole script with SCCM and the servers faked: 2016 and 2022 have a new
+# update no server has yet; 2019 is confirmed by a server.
+$UebFake = Join-Path $UebDir 'ueb-fake.ps1'
+$Stub = @'
+function Invoke-Wql { param($Ns, $Query)
+    if ($Query -match 'SMS_UpdateComplianceStatus') {
+        if ($Query -match 'CI_ID = 19 ' -and $env:T_UEB -ne 'none') { return @([pscustomobject]@{ Name = 'srv19' }) }
+        return @()
+    }
+    $D = '20261210000000.000000+000'
+    return @(
+        [pscustomobject]@{ CI_ID = 16; ArticleID = '5143581'; LocalizedDisplayName = '2026-12 Cumulative Update for Windows Server 2016 for x64-based Systems (KB5143581)'; DatePosted = $D; IsDeployed = $true; IsExpired = $false }
+        [pscustomobject]@{ CI_ID = 19; ArticleID = '5143582'; LocalizedDisplayName = '2026-12 Cumulative Update for Windows Server 2019 for x64-based Systems (KB5143582)'; DatePosted = $D; IsDeployed = $true; IsExpired = $false }
+        [pscustomobject]@{ CI_ID = 22; ArticleID = '5143584'; LocalizedDisplayName = '2026-12 Cumulative Update for Microsoft server operating system version 21H2 for x64-based Systems (KB5143584)'; DatePosted = $D; IsDeployed = $true; IsExpired = $false }
+    )
+}
+function Get-UpdateFiles { param($Namespace, $CiId) [pscustomobject]@{ Paths = @(); Notes = @('test') } }
+function Test-Smb { param($Name) $true }
+function Get-RemoteBuild { param($Name) [pscustomobject]@{ Build = 17763; Ubr = 9625 } }
+'@
+$UebText = [IO.File]::ReadAllText($Ueb)
+$Marker  = "if (`$MyInvocation.InvocationName -eq '.') { return }"
+Assert-That ($UebText.Contains($Marker)) 'Update-ExpectedBuilds has the dot-source stop line the fake inserts after'
+[IO.File]::WriteAllText($UebFake, $UebText.Replace($Marker, $Marker + "`r`n" + $Stub), (New-Object Text.ASCIIEncoding))
+Remove-Item -LiteralPath (Join-Path $UebDir 'Staged-Reboot.settings.psd1') -Force
+function Invoke-Ueb { param([string]$Csv, [string]$Mode = '')
+    $env:T_UEB = $Mode
+    try { $Out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $UebFake -SiteServer 'sccm.invalid' -SiteCode 'TST' -OutputPath $Csv 2>&1 | Out-String) }
+    finally { $env:T_UEB = '' }
+    return [pscustomobject]@{ Out = $Out; Code = $LASTEXITCODE }
+}
+$PrevText = "os,build,kb,released,files`r`nWindows Server 2016,14393.8600,KB5140001,2026-11-11,""\\s\a.cab""`r`nWindows Server 2019,17763.9500,KB5140002,2026-11-11,""""`r`nWindows 11 24H2,26100.30000,,,""""`r`n"
+$Csv = Join-Path $UebDir 'eb.csv'
+[IO.File]::WriteAllText($Csv, $PrevText)
+$R = Invoke-Ueb $Csv
+$New = @(Import-Csv -LiteralPath $Csv)
+$L16 = $New | Where-Object { $_.os -eq 'Windows Server 2016' }
+$L19 = $New | Where-Object { $_.os -eq 'Windows Server 2019' }
+Assert-That ($R.Code -eq 3) 'not confirmed / missing: exit 3' "exit $($R.Code)"
+Assert-That ($L16 -and $L16.build -eq '14393.8600' -and $L16.kb -eq 'KB5140001' -and $L16.files -eq '\\s\a.cab') '2016: no server has the new update - last month''s line kept as it was' "$($L16.build) $($L16.kb) $($L16.files)"
+Assert-That ($L19 -and $L19.build -eq '17763.9625' -and $L19.kb -eq 'KB5143582') '2019: confirmed by a server - new build written' "$($L19.build) $($L19.kb)"
+Assert-That (-not ($New | Where-Object { $_.os -eq 'Windows Server 2022' })) '2022: no line in the old file - left out'
+Assert-That (($New | Where-Object { $_.os -eq 'Windows 11 24H2' }).build -eq '26100.30000') 'client line still kept'
+Assert-That ($R.Out -match 'NOT CONFIRMED YET: Windows Server 2016 \(still 14393\.8600 KB5140001 - run again once a server has KB5143581\)' -and $R.Out -match 'MISSING: Windows Server 2022' -and $R.Out -match '1 of them kept from the previous file') 'console names the kept and the missing version' $R.Out
+Assert-That ((Get-Content -LiteralPath "$Csv.bak" -Raw) -eq $PrevText) 'previous file saved as .bak'
+
+# The line is already for the newest update (an earlier run confirmed it): not "not confirmed"
+[IO.File]::WriteAllText($Csv, $PrevText.Replace('KB5140001', 'KB5143581'))
+$R = Invoke-Ueb $Csv
+Assert-That ($R.Out -notmatch 'NOT CONFIRMED YET' -and $R.Out -match 'confirmed by an earlier run' -and $R.Out -match 'MISSING: Windows Server 2022' -and $R.Code -eq 3) 'line already for the new KB: kept as confirmed (only 2022 missing)' $R.Out
+
+# Nothing confirmed by this run (only old lines): file not changed, exit 1
+[IO.File]::WriteAllText($Csv, $PrevText)
+$R = Invoke-Ueb $Csv 'none'
+Assert-That ($R.Code -eq 1 -and [IO.File]::ReadAllText($Csv) -eq $PrevText) 'nothing confirmed, only old lines: file unchanged, exit 1' "exit $($R.Code)"
+
 Write-Host '=== SQL fail back (the AG goes back to its original primary)'
 & {
     . ([scriptblock]::Create((Get-FunctionText 'Add-FailBack', 'Move-AgToHome', 'Invoke-AgFailover', 'Get-AgHealthForRow', 'Get-AgHealth')))

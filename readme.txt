@@ -806,12 +806,19 @@ The build is compared with a baseline for that Windows version:
     column files (update files in the SCCM package source) is used only
     by -InstallOnly (section 6b). Client lines (os without "Server") are not
     read from SCCM: the ones already in the file are kept as they are.
-    A version it cannot confirm is left OUT of the file (fail-safe: its
-    servers show NO BASELINE instead of passing against an old build).
+    Not confirmed yet (since 1.9.0): right after Patch Tuesday no server
+    has the new update, so its build cannot be read. The version's line in
+    the current file (last month's build, KB and files) is then KEPT and
+    the run ends with "NOT CONFIRMED YET" and exit code 3: until it runs
+    again, a server below last month's build shows BEHIND, one that already
+    has the new update shows OK. Run it again once a server of that version
+    has the update. A version with no line in the current file is left OUT
+    (its servers show NO BASELINE).
     The old file is kept as expected_builds.csv.bak. Console only, no log
     file; server names only with -Verbose.
     Exit codes: 0 OK, 1 nothing confirmed (file unchanged), 2 SCCM not
-    reachable (file unchanged), 3 written but a version is missing.
+    reachable (file unchanged), 3 written but a version is not confirmed
+    (line kept from the old file) or missing.
     The first lines show how many cumulative updates SCCM has and how many
     are deployed; if no title matches, the newest titles are printed.
     When the update title ends with the build, e.g. (26100.33822), that
@@ -1187,6 +1194,11 @@ Server "Skipped (SCCM busy)" or "Deferred (SCCM busy)"
 ------------------------------------------------------------------------------
 14. CHANGE HISTORY
 ------------------------------------------------------------------------------
+  Update-ExpectedBuilds.ps1 1.9.0: a version whose newest update no
+         server has yet (right after Patch Tuesday) keeps its line from
+         the current file instead of being dropped - before, the run after
+         Patch Tuesday took the 2016/2022 baseline away (NO BASELINE) and
+         -InstallOnly lost their update files. "NOT CONFIRMED YET" + exit 3.
   2.20.0 SQL fail back, always: at the end of Stage 2 every AG the run
          failed over goes back to the node it was primary on before the
          run (same checks and SQL failover as before the reboot, then

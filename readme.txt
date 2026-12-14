@@ -823,6 +823,14 @@ The build is compared with a baseline for that Windows version:
     are deployed; if no title matches, the newest titles are printed.
     When the update title ends with the build, e.g. (26100.33822), that
     build is used directly and no server is read.
+    Since 1.10.0 the build is otherwise read from the update file itself:
+    the version of Package_for_RollupFix in its update.mum (e.g.
+    14393.9784.1.1 = build 14393.9784), with expand.exe (no elevation).
+    A combined update (servicing stack + cumulative update, e.g. Server
+    2022) holds the cumulative update as an inner .cab named after the KB;
+    that is unpacked to the temp folder (a few hundred MB, removed after)
+    and read. So the new build is known on Patch Tuesday, before any server
+    has the update. Servers are read only when the file gives no build.
     -IncludeNotDeployed: also use updates with no SCCM deployment (newest
     non-expired per version), e.g. when they are installed another way.
     Needs: read access to the SCCM SMS Provider (WMI) and the same remote
@@ -1194,6 +1202,10 @@ Server "Skipped (SCCM busy)" or "Deferred (SCCM busy)"
 ------------------------------------------------------------------------------
 14. CHANGE HISTORY
 ------------------------------------------------------------------------------
+  Update-ExpectedBuilds.ps1 1.10.0: the build is read from the update
+         file (Package_for_RollupFix in update.mum; the inner KB .cab of a
+         combined update) when the title has none - before reading
+         servers. The new 2016/2022 builds are known on Patch Tuesday.
   Update-ExpectedBuilds.ps1 1.9.0: a version whose newest update no
          server has yet (right after Patch Tuesday) keeps its line from
          the current file instead of being dropped - before, the run after

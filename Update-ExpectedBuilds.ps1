@@ -1,5 +1,5 @@
 #Requires -Version 5.1
-# Update-ExpectedBuilds.ps1 - version 1.9.0
+# Update-ExpectedBuilds.ps1 - version 1.10.0
 
 <#
 .SYNOPSIS
@@ -21,14 +21,21 @@
          on servers that SCCM does not patch. A version whose files are not
          found still gets its build - only the install is not possible.
 
-    Newer catalog titles end with the build, e.g. (26100.33822); then that
-    build is used and no server is read. Otherwise step 3 runs:
-    SCCM does not store the build number of an update, so step 3 is how the
-    KB number is turned into a build number without internet access.
+    Where the build comes from, first match wins (SCCM itself stores no
+    build numbers; no internet access is needed for any of them):
+      a. The update title, when it ends with the build, e.g. (26100.33822).
+      b. The update file (since 1.10.0): the version of Package_for_RollupFix
+         in its update.mum (expand.exe, no elevation). A combined update
+         (servicing stack + cumulative update) holds the cumulative update
+         as an inner .cab named after the KB: that one is unpacked to the
+         temp folder (a few hundred MB, removed afterwards) and read.
+         This works on Patch Tuesday, before any server has the update.
+      c. Steps 2-3: servers that SCCM reports as having it installed.
 
-    Not confirmed yet: right after Patch Tuesday no server has the new
-    update, so its build cannot be read. Then the version's line in the
-    current file (last month's build, KB and files) is KEPT, with a yellow
+    Not confirmed yet: when neither the title, the update file (not
+    downloaded, or no access to the package source) nor a server gives the
+    build. Then the version's line in the current file (last month's
+    build, KB and files) is KEPT, with a yellow
     "NOT CONFIRMED YET" line and exit code 3: servers below that build still
     show BEHIND, servers that already have the new update show OK. Run the
     script again once a server of that version has the new update.
@@ -91,7 +98,7 @@
     Also shows which reference servers were read.
 
 .NOTES
-    Version 1.9.0. Windows PowerShell 5.1.
+    Version 1.10.0. Windows PowerShell 5.1.
     The "files" column also needs read access to the deployment package
     source share (the paths are checked with Test-Path).
     Needs: read access to the SCCM SMS Provider (WMI/DCOM to SiteServer),
@@ -272,6 +279,96 @@ function Get-UpdateFiles {
     return [PSCustomObject]@{ Paths = @($Paths | Select-Object -Unique); Notes = @($Notes) }
 }
 
+# ---------------------------------------------------------------------------
+# Build from the update file itself (no server needs to have the update yet).
+# A cumulative update .cab holds update.mum; its assemblyIdentity is
+# Package_for_RollupFix, version <build>.<UBR>.x.y (e.g. 14393.9784.1.1).
+# A combined update (servicing stack + cumulative update, Server 2022 and
+# newer, also every .msu) has no such update.mum at the top: the cumulative
+# update is a .cab inside it, named after the KB (next to SSU-<build>.cab).
+# That inner .cab is unpacked to the temp folder and read the same way.
+# expand.exe only - no DISM, so no elevation is needed.
+# ---------------------------------------------------------------------------
+
+# File names inside a .cab/.msu (expand.exe -D). Never throws.
+function Get-CabFileNames {
+    param([string]$Path)
+    $Prefix = "${Path}: ".ToLowerInvariant()
+    $Names = @()
+    try {
+        foreach ($Line in @(& expand.exe -D $Path 2>$null)) {
+            $L = "$Line"
+            if ($L.ToLowerInvariant().StartsWith($Prefix)) { $Names += $L.Substring($Prefix.Length).Trim() }
+        }
+    } catch { }
+    return $Names
+}
+
+# Unpacks one file (top level) of a .cab/.msu into $Dest. Returns its path or $null.
+function Expand-CabFile {
+    param([string]$Cab, [string]$Name, [string]$Dest)
+    try { $null = & expand.exe "-F:$Name" $Cab $Dest 2>&1 } catch { return $null }
+    $F = Join-Path $Dest $Name
+    if (Test-Path -LiteralPath $F -PathType Leaf) { return $F }
+    return $null
+}
+
+# Name and version of the package an update.mum describes, or $null.
+function Get-MumIdentity {
+    param([string]$Path)
+    try {
+        $X = New-Object Xml.XmlDocument
+        $X.XmlResolver = $null
+        $X.Load($Path)
+        $Id = @($X.DocumentElement.ChildNodes | Where-Object { $_.LocalName -eq 'assemblyIdentity' }) | Select-Object -First 1
+        if (-not $Id) { return $null }
+        return [PSCustomObject]@{ Name = [string]$Id.GetAttribute('name'); Version = [string]$Id.GetAttribute('version') }
+    } catch { return $null }
+}
+
+# The update files worth reading for the build: the KB's own .cab, then its
+# .msu (never the servicing stack, metadata or express files). Pure function.
+function Select-BuildFiles {
+    param([string[]]$Paths, [string]$Kb)
+    $Num  = "$Kb" -replace '^(?i)KB', ''
+    $Mine = @($Paths | Where-Object { $_ -and (Split-Path -Path $_ -Leaf) -match "(?i)kb$Num(\D|$)" -and (Split-Path -Path $_ -Leaf) -notmatch '(?i)^SSU-|baseless|express' })
+    return @(@($Mine | Where-Object { $_ -match '(?i)\.cab$' }) + @($Mine | Where-Object { $_ -match '(?i)\.msu$' }))
+}
+
+# UBR the update file installs for Windows build $Build, read from the file.
+# Returns Ubr (0 = not found) and Note (the package version, or why not).
+# Never throws; the temp folder is always removed.
+function Get-PackageBuild {
+    param([string]$Path, [string]$Kb, [int]$Build, [int]$Depth = 0)
+    $Tmp = Join-Path ([IO.Path]::GetTempPath()) ('ueb-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    try {
+        $null = New-Item -ItemType Directory -Path $Tmp -Force -ErrorAction Stop
+        $Mum = Expand-CabFile -Cab $Path -Name 'update.mum' -Dest $Tmp
+        $Id  = if ($Mum) { Get-MumIdentity $Mum } else { $null }
+        if ($Id -and $Id.Name -eq 'Package_for_RollupFix') {
+            if ($Id.Version -match '^(\d+)\.(\d+)\.' -and [int]$Matches[1] -eq $Build) {
+                return [PSCustomObject]@{ Ubr = [int]$Matches[2]; Note = "Package_for_RollupFix $($Id.Version)" }
+            }
+            return [PSCustomObject]@{ Ubr = 0; Note = "Package_for_RollupFix $($Id.Version) is not build $Build" }
+        }
+        $Top = if ($Id) { "$($Id.Name) $($Id.Version)".Trim() } else { 'no update.mum' }
+        if ($Depth -ge 1) { return [PSCustomObject]@{ Ubr = 0; Note = "no Package_for_RollupFix ($Top)" } }
+        $Num   = "$Kb" -replace '^(?i)KB', ''
+        $Inner = @(Get-CabFileNames $Path | Where-Object { $_ -match "(?i)kb$Num(\D|$)" -and $_ -match '(?i)\.cab$' -and $_ -notmatch '(?i)^SSU-|WSUSSCAN' }) | Select-Object -First 1
+        if (-not $Inner) { return [PSCustomObject]@{ Ubr = 0; Note = "no Package_for_RollupFix ($Top) and no $Kb .cab inside" } }
+        Write-Host "    $(Split-Path -Path $Path -Leaf) is a combined update - unpacking $Inner to read its build (can take a minute)..."
+        $InnerPath = Expand-CabFile -Cab $Path -Name $Inner -Dest $Tmp
+        if (-not $InnerPath) { return [PSCustomObject]@{ Ubr = 0; Note = "$Inner could not be unpacked (space in $([IO.Path]::GetTempPath())?)" } }
+        $R = Get-PackageBuild -Path $InnerPath -Kb $Kb -Build $Build -Depth ($Depth + 1)
+        if ($R.Ubr -gt 0) { $R.Note = "$($R.Note) in $Inner" }
+        return $R
+    } catch {
+        return [PSCustomObject]@{ Ubr = 0; Note = "could not be read: $($_.Exception.Message)" }
+    } finally {
+        if (Test-Path -LiteralPath $Tmp) { Remove-Item -LiteralPath $Tmp -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+}
+
 # Dot-sourced (for testing the functions): stop here.
 if ($MyInvocation.InvocationName -eq '.') { return }
 
@@ -412,7 +509,22 @@ foreach ($O in $OsMap) {
         continue
     }
 
-    # Computers that report this update as installed (Status 3).
+    # Else the build from the update file itself: known on Patch Tuesday,
+    # before any server has installed the update.
+    $FromFile = $null
+    foreach ($P in (Select-BuildFiles -Paths $Content.Paths -Kb $Kb)) {
+        $R = Get-PackageBuild -Path $P -Kb $Kb -Build $O.Build
+        if ($R.Ubr -gt 0) { $FromFile = $R; break }
+        Write-Host ("  {0}: {1} - no build in {2}: {3}" -f $O.Os, $Kb, (Split-Path -Path $P -Leaf), $R.Note) -ForegroundColor Yellow
+    }
+    if ($FromFile) {
+        Write-Host ("  {0}: {1} ({2}) -> 10.0.{3}.{4}  (build from the update file: {5})" -f $O.Os, $Kb, $Posted, $O.Build, $FromFile.Ubr, $FromFile.Note) -ForegroundColor Green
+        $Rows += [PSCustomObject]@{ os = $O.Os; build = "$($O.Build).$($FromFile.Ubr)"; kb = $Kb; released = $Posted; files = $Files }
+        $Confirmed++
+        continue
+    }
+
+    # Last resort: computers that report this update as installed (Status 3).
     try {
         $Clients = @(Invoke-Wql $Ns ("SELECT SMS_R_System.Name, SMS_R_System.ResourceNames FROM SMS_R_System " +
             "INNER JOIN SMS_UpdateComplianceStatus ON SMS_UpdateComplianceStatus.MachineID = SMS_R_System.ResourceID " +

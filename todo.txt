@@ -2,7 +2,7 @@
  TODO - open tasks, started after the dry runs of 2026-12-03
  (Staged-Reboot 2.13.0, Update-ExpectedBuilds 1.6.0)
  Last updated 2026-12-14 (Staged-Reboot 2.20.0, Update-ExpectedBuilds
- 1.9.0): InfraPortal UI (tasks 12, 13), first live SQL_AG run (14).
+ 1.10.0): InfraPortal UI (tasks 12, 13), first live SQL_AG run (14).
 ==============================================================================
 Server names below are the aliases from the debug log (SRV-xx). The real
 names are in the local report of that run:
@@ -338,8 +338,11 @@ each node. Fixed in 2.19.0: the hang on the drain (offline quorum witness
       file with a Builds run.
   [ ] 2016 / 2022: KB5143581 / KB5143584 (2026-12-10) are on no server yet,
       so 1.8.1 dropped both lines (MISSING). Since 1.9.0 the old line is
-      kept ("NOT CONFIRMED YET"). Run Update-ExpectedBuilds again once a
-      2016 and a 2022 server have the December CU.
+      kept; since 1.10.0 the build is read from the update file (DISM on
+      the 2016 file: Package_for_RollupFix 14393.9784.1.1; the 2022 file
+      is combined - KB .cab + SSU-20348.6004 inside). Run 1.10.0 on the
+      SCCM server: 2016 and 2022 should come out green, "build from the
+      update file", 2016 = 14393.9784.
   [ ] AG-01 is primary on the former secondary now (2.18.2 had no fail
       back). Since 2.20.0 the run fails every AG it moved back at the end;
       this time fail it back by hand (ALTER AVAILABILITY GROUP ... FAILOVER

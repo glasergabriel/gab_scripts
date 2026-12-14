@@ -444,7 +444,7 @@ function Invoke-Wql { param($Ns, $Query)
         [pscustomobject]@{ CI_ID = 22; ArticleID = '5143584'; LocalizedDisplayName = '2026-12 Cumulative Update for Microsoft server operating system version 21H2 for x64-based Systems (KB5143584)'; DatePosted = $D; IsDeployed = $true; IsExpired = $false }
     )
 }
-function Get-UpdateFiles { param($Namespace, $CiId) [pscustomobject]@{ Paths = @(); Notes = @('test') } }
+function Get-UpdateFiles { param($Namespace, $CiId) $P = [Environment]::GetEnvironmentVariable("T_UEB_CAB$CiId"); [pscustomobject]@{ Paths = @(if ($P) { $P }); Notes = @('test') } }
 function Test-Smb { param($Name) $true }
 function Get-RemoteBuild { param($Name) [pscustomobject]@{ Build = 17763; Ubr = 9625 } }
 '@
@@ -483,6 +483,85 @@ Assert-That ($R.Out -notmatch 'NOT CONFIRMED YET' -and $R.Out -match 'confirmed 
 [IO.File]::WriteAllText($Csv, $PrevText)
 $R = Invoke-Ueb $Csv 'none'
 Assert-That ($R.Code -eq 1 -and [IO.File]::ReadAllText($Csv) -eq $PrevText) 'nothing confirmed, only old lines: file unchanged, exit 1' "exit $($R.Code)"
+
+Write-Host '=== Update-ExpectedBuilds: build from the update file (real .cab files, makecab + expand)'
+& {
+    . $Ueb
+    $Base = Join-Path (New-TestDir 'uebcab') 'Windows Updates'   # a space, like the real package share
+    $null = New-Item -ItemType Directory -Path $Base -Force
+    function New-Mum { param([string]$Dir, [string]$Name, [string]$Version)
+        $null = New-Item -ItemType Directory -Path $Dir -Force
+        $Text = "<?xml version=""1.0"" encoding=""utf-8"" standalone=""yes""?>`r`n<assembly xmlns=""urn:schemas-microsoft-com:asm.v3"" manifestVersion=""1.0"" copyright=""test""><assemblyIdentity name=""$Name"" version=""$Version"" processorArchitecture=""amd64"" language=""neutral"" buildType=""release"" publicKeyToken=""31bf3856ad364e35"" /><package identifier=""KB"" releaseType=""Security Update"" /></assembly>"
+        [IO.File]::WriteAllText((Join-Path $Dir 'update.mum'), $Text, (New-Object Text.UTF8Encoding $true))
+        return (Join-Path $Dir 'update.mum')
+    }
+    function New-TestCab { param([string]$Out, [string[]]$Files)
+        $null = New-Item -ItemType Directory -Path (Split-Path $Out) -Force
+        $Ddf = Join-Path (Split-Path $Out) ('make-' + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.ddf')
+        $Lines = @('.OPTION EXPLICIT', ".Set CabinetNameTemplate=""$(Split-Path $Out -Leaf)""", ".Set DiskDirectoryTemplate=""$(Split-Path $Out)""",
+                   '.Set Cabinet=on', '.Set Compress=on', '.Set MaxDiskSize=0', '.Set RptFileName=nul', '.Set InfFileName=nul') + @($Files | ForEach-Object { """$_""" })
+        [IO.File]::WriteAllLines($Ddf, [string[]]$Lines, (New-Object Text.ASCIIEncoding))
+        $null = & makecab.exe /F $Ddf 2>&1
+        Remove-Item -LiteralPath $Ddf -Force
+        return $Out
+    }
+    $Src = Join-Path $Base 'src'
+    $Cat = Join-Path $Src 'update.cat'; $null = New-Item -ItemType Directory -Path $Src -Force; [IO.File]::WriteAllText($Cat, 'x')
+    $Toc = Join-Path $Src 'toc.xml'; [IO.File]::WriteAllText($Toc, '<toc/>')
+    # 2016: a plain cumulative update - update.mum at the top
+    $Dir16 = Join-Path $Base '52cee759'; $null = New-Item -ItemType Directory -Path $Dir16
+    $Cab16 = New-TestCab (Join-Path $Dir16 'windows10.0-kb5143581-x64.cab') @((New-Mum (Join-Path $Src 'm16') 'Package_for_RollupFix' '14393.9784.1.1'), $Cat)
+    # 2022: combined - Multiple_Packages at the top, the KB .cab and the SSU .cab inside
+    $Inner = New-TestCab (Join-Path (Join-Path $Src 'inner') 'Windows10.0-KB5143584-x64.cab') @((New-Mum (Join-Path $Src 'm22') 'Package_for_RollupFix' '20348.4529.1.13'), $Cat)
+    $Ssu   = New-TestCab (Join-Path (Join-Path $Src 'inner') 'SSU-20348.6004-x64.cab') @((New-Mum (Join-Path $Src 'mssu') 'Package_for_ServicingStack_6004' '20348.6004.1.1'), $Cat)
+    $Dir22 = Join-Path $Base '9467ca43'; $null = New-Item -ItemType Directory -Path $Dir22
+    $Cab22 = New-TestCab (Join-Path $Dir22 'windows10.0-kb5143584-x64.cab') @((New-Mum (Join-Path $Src 'mmulti') 'Multiple_Packages' '0.0.0.0'), $Toc, $Cat, $Ssu, $Inner)
+    # .msu: no update.mum at the top, the KB .cab next to WSUSSCAN.cab
+    $Wsus  = New-TestCab (Join-Path (Join-Path $Src 'inner') 'WSUSSCAN.cab') @($Cat)
+    $Msu   = New-TestCab (Join-Path $Dir22 'windows10.0-kb5143584-x64.msu') @($Inner, $Wsus)
+    Assert-That ((Test-Path -LiteralPath $Cab16) -and (Test-Path -LiteralPath $Cab22) -and (Test-Path -LiteralPath $Msu)) 'test .cab files made' "$Cab16 | $Cab22 | $Msu"
+
+    $Names = @(Get-CabFileNames $Cab22)
+    Assert-That ($Names.Count -eq 5 -and $Names -contains 'Windows10.0-KB5143584-x64.cab' -and $Names -contains 'SSU-20348.6004-x64.cab') 'file names inside a .cab (path with a space)' ($Names -join ', ')
+    $TmpBefore = @(Get-ChildItem -LiteralPath ([IO.Path]::GetTempPath()) -Directory -Filter 'ueb-*').Count
+
+    $R = Get-PackageBuild -Path $Cab16 -Kb 'KB5143581' -Build 14393
+    Assert-That ($R.Ubr -eq 9784 -and $R.Note -match '14393\.9784\.1\.1') 'plain update: UBR from Package_for_RollupFix in update.mum' "$($R.Ubr) $($R.Note)"
+    $R = Get-PackageBuild -Path $Cab22 -Kb 'KB5143584' -Build 20348
+    Assert-That ($R.Ubr -eq 4529 -and $R.Note -match 'in Windows10\.0-KB5143584-x64\.cab') 'combined update: UBR from the inner KB .cab, not the servicing stack (6004)' "$($R.Ubr) $($R.Note)"
+    $R = Get-PackageBuild -Path $Msu -Kb 'KB5143584' -Build 20348
+    Assert-That ($R.Ubr -eq 4529) '.msu: UBR from the KB .cab inside it' "$($R.Ubr) $($R.Note)"
+    $R = Get-PackageBuild -Path $Cab16 -Kb 'KB5143581' -Build 20348
+    Assert-That ($R.Ubr -eq 0 -and $R.Note -match 'is not build 20348') 'package of another Windows build: not used' "$($R.Ubr) $($R.Note)"
+    $R = Get-PackageBuild -Path $Cab22 -Kb 'KB5999999' -Build 20348
+    Assert-That ($R.Ubr -eq 0 -and $R.Note -match 'Multiple_Packages' -and $R.Note -match 'no KB5999999 \.cab inside') 'combined update without a .cab of that KB: says so' "$($R.Note)"
+    $R = Get-PackageBuild -Path $Cat -Kb 'KB5143581' -Build 14393
+    Assert-That ($R.Ubr -eq 0 -and $R.Note -match 'no update\.mum') 'not a .cab: 0, no error' "$($R.Note)"
+    $R = Get-PackageBuild -Path (Join-Path $Base 'missing.cab') -Kb 'KB5143581' -Build 14393
+    Assert-That ($R.Ubr -eq 0) 'missing file: 0, no error' "$($R.Note)"
+    $TmpAfter = @(Get-ChildItem -LiteralPath ([IO.Path]::GetTempPath()) -Directory -Filter 'ueb-*').Count
+    Assert-That ($TmpAfter -eq $TmpBefore) 'temp folders removed' "$TmpBefore before, $TmpAfter after"
+
+    $P2025 = @('\\s\u\d\Windows11.0-KB5043080-x64.msu', '\\s\u\d\SSU-26100.34029-x64-express.cab', '\\s\u\d\Windows11.0-KB5134644-x64-baseless.cab',
+               '\\s\u\d\Windows11.0-KB5143580-x64.msu', '\\s\u\d\AA63_Microsoft-Windows-FodMetadataServicing-Server-Metadata-Package.cab', '\\s\u\d\Windows11.0-KB5143580-x64.cab')
+    $Sel = @(Select-BuildFiles -Paths $P2025 -Kb 'KB5143580')
+    Assert-That ($Sel.Count -eq 2 -and $Sel[0] -like '*KB5143580-x64.cab' -and $Sel[1] -like '*KB5143580-x64.msu') 'files read for the build: the KB .cab, then its .msu; never checkpoint, SSU or metadata' ($Sel -join ', ')
+    Assert-That (@(Select-BuildFiles -Paths @('\\s\windows10.0-kb51435810-x64.cab') -Kb 'KB5143581').Count -eq 0) 'a longer KB number is not a match'
+    $script:UebCab16 = $Cab16; $script:UebCab22 = $Cab22
+}
+
+# The whole script: 2016 and 2022 from their files, on the day no server has them
+$env:T_UEB_CAB16 = $script:UebCab16; $env:T_UEB_CAB22 = $script:UebCab22
+try {
+    [IO.File]::WriteAllText($Csv, $PrevText)
+    $R = Invoke-Ueb $Csv
+} finally { $env:T_UEB_CAB16 = ''; $env:T_UEB_CAB22 = '' }
+$New = @(Import-Csv -LiteralPath $Csv)
+$L16 = $New | Where-Object { $_.os -eq 'Windows Server 2016' }
+$L22 = $New | Where-Object { $_.os -eq 'Windows Server 2022' }
+Assert-That ($R.Code -eq 0 -and $R.Out -notmatch 'NOT CONFIRMED|MISSING') 'every version confirmed: exit 0' "exit $($R.Code)"
+Assert-That ($L16.build -eq '14393.9784' -and $L16.kb -eq 'KB5143581' -and $L22.build -eq '20348.4529' -and $L22.kb -eq 'KB5143584') 'new builds read from the update files, no server needed' "$($L16.build) $($L16.kb) / $($L22.build) $($L22.kb)"
+Assert-That ($R.Out -match 'build from the update file: Package_for_RollupFix 20348\.4529\.1\.13 in Windows10\.0-KB5143584-x64\.cab' -and $R.Out -match 'combined update - unpacking') 'console says where the build came from' $R.Out
 
 Write-Host '=== SQL fail back (the AG goes back to its original primary)'
 & {

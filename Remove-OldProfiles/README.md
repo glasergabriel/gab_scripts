@@ -1,7 +1,8 @@
 # Remove-OldProfiles
 
 Deletes local Windows user profiles that have not been used for a given
-number of days (default 90). Windows PowerShell 5.1. Made to run on the
+number of days (default 90), and with `-Cleanup` also old temp files, crash
+dumps and Windows Update downloads. Windows PowerShell 5.1. Made to run on the
 computer itself, for example as a PDQ Deploy PowerShell step, or from an
 admin PC against remote computers with `-ComputerName`.
 
@@ -16,6 +17,10 @@ admin PC against remote computers with `-ComputerName`.
 # Delete, but never touch svc_* and kiosk
 .\Remove-OldProfiles.ps1 -Days 90 -Delete -ExcludeUser 'svc_*,kiosk'
 
+# Also free disk space: report first, then clean
+.\Remove-OldProfiles.ps1 -Days 90 -Cleanup
+.\Remove-OldProfiles.ps1 -Days 90 -Cleanup -Delete
+
 # Report on remote computers (PowerShell remoting / WinRM)
 .\Remove-OldProfiles.ps1 -ComputerName PC01,PC02
 .\Remove-OldProfiles.ps1 -ComputerName (Get-Content .\pcs.txt) -Delete
@@ -25,6 +30,7 @@ admin PC against remote computers with `-ComputerName`.
 |----------------|----------------------------------------------------|---------------------------------------------------------------|
 | `-Days`        | 90                                                 | Delete profiles last used more than this many days ago        |
 | `-Delete`      | off                                                | Really delete; without it the script only reports             |
+| `-Cleanup`     | off                                                | Also clean temp files, crash dumps, update downloads (below)  |
 | `-ExcludeUser` | none                                               | Names never deleted; wildcards, array or comma separated text |
 | `-LogPath`     | `C:\ProgramData\ProfileCleanup\ProfileCleanup.log` | Log file, renamed to `.old` above 5 MB                        |
 | `-ComputerName` | none (local)                                     | Run on these computers through WinRM, in parallel             |
@@ -74,11 +80,37 @@ Profiles are deleted through `Win32_UserProfile`, which removes the folder
 and the ProfileList registry key. Deleting only the folder would give the
 user a TEMP profile at the next logon.
 
+## Cleanup (`-Cleanup`)
+
+Removes files that were neither created nor changed in the last 7 days from:
+
+| What                       | Where                                                                                     |
+|----------------------------|-------------------------------------------------------------------------------------------|
+| Windows temp               | `C:\Windows\Temp`                                                                         |
+| User temp                  | `<profile>\AppData\Local\Temp` of every user profile that is kept                         |
+| Crash dumps, error reports | `C:\Windows\MEMORY.DMP`, `Minidump`, `LiveKernelReports`, `ProgramData\Microsoft\Windows\WER\ReportArchive`, `ReportQueue`, `Temp`, `<profile>\AppData\Local\CrashDumps` |
+| Windows Update downloads   | `C:\Windows\SoftwareDistribution\Download`, skipped while a restart is pending            |
+
+- Runs after the profiles, so profiles that are deleted are not counted twice.
+- Without `-Delete` it only reports how much it would free.
+- The creation time counts too: files an installer has just unpacked (which
+  keep their old change times) are not touched.
+- Junctions and symbolic links are never followed, so nothing outside these
+  folders is touched. The folders themselves stay; empty subfolders older
+  than 7 days are removed.
+- Files in use are skipped and counted. They never change the exit code.
+
+Not cleaned on purpose: the Recycle Bin (users expect to get files back), the
+Delivery Optimization cache (Windows manages its size, and other PCs download
+updates from it), and the component store (`DISM /StartComponentCleanup` is
+slow and better run on its own).
+
 ## Output and exit codes
 
 One short line per user profile, oldest first, on the console (PDQ output)
 and in the log file. The log contains user names; computer names only in remote mode.
-At the end: free space on the system drive before and after.
+With `-Cleanup`, one line per cleanup target. At the end: what was deleted
+and freed, and the free space on the system drive before and after.
 
 | Exit code | Meaning                                                       |
 |-----------|---------------------------------------------------------------|

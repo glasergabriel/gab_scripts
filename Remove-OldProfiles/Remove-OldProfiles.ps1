@@ -1,7 +1,8 @@
 <#
 .SYNOPSIS
-    Remove-OldProfiles.ps1 1.1.0 - deletes local Windows user profiles that
-    have not been used for a given number of days (default 90).
+    Remove-OldProfiles.ps1 1.2.0 - deletes local Windows user profiles that
+    have not been used for a given number of days (default 90), and with
+    -Cleanup also old temporary files, crash dumps and update downloads.
 
 .DESCRIPTION
     Runs on the computer itself, for example as a PDQ Deploy PowerShell step
@@ -38,12 +39,35 @@
     User Profiles > Delete". Deleting only the folder would leave a broken
     profile and the user would get a TEMP profile at the next logon.
 
+    With -Cleanup, files that were neither created nor changed in the last
+    7 days are also removed from (after the profiles, so deleted profiles
+    are not counted twice):
+      - Windows temp            C:\Windows\Temp
+      - User temp               <profile>\AppData\Local\Temp of every kept
+                                user profile
+      - Crash dumps, error      C:\Windows\MEMORY.DMP, Minidump,
+        reports                 LiveKernelReports, ProgramData\Microsoft\
+                                Windows\WER\ReportArchive|ReportQueue|Temp,
+                                <profile>\AppData\Local\CrashDumps
+      - Windows Update          C:\Windows\SoftwareDistribution\Download;
+        downloads               skipped while a restart is pending
+    The creation time counts too, so files an installer has just unpacked
+    (with old change times) are kept. Junctions and symbolic links are never
+    followed. Files in use are skipped and do not change the exit code.
+    The folders themselves are kept; empty subfolders older than 7 days go.
+
 .PARAMETER Days
     A profile is deleted when it was last used more than this many days ago.
     Default 90.
 
 .PARAMETER Delete
-    Really delete. Without it the script only reports.
+    Really delete. Without it the script only reports. Applies to the
+    profiles and to -Cleanup.
+
+.PARAMETER Cleanup
+    Also clean old temporary files, crash dumps and Windows Update
+    downloads (see DESCRIPTION). Without -Delete it only reports how much
+    space that would free.
 
 .PARAMETER ExcludeUser
     User names that are never deleted. Wildcards allowed. Matched against
@@ -85,6 +109,11 @@
     .\Remove-OldProfiles.ps1 -Days 90 -Delete -ExcludeUser 'svc_*,kiosk'
     Deletes profiles not used for more than 90 days, except svc_* and kiosk.
 
+.EXAMPLE
+    .\Remove-OldProfiles.ps1 -Days 90 -Cleanup -Delete
+    Deletes old profiles, then cleans temp files, crash dumps and old
+    Windows Update downloads.
+
 .NOTES
     PDQ Deploy: new package > PowerShell step > add this .ps1 file.
       Parameters (report first): -Days 90
@@ -101,6 +130,7 @@
     All console text is written with Write-Output, so PDQ shows it.
 
     Changes:
+      1.2.0  -Cleanup: temp files, crash dumps, Windows Update downloads.
       1.1.0  -ComputerName and -Credential: run on remote computers.
       1.0.1  Console output through Write-Output instead of Write-Host.
       1.0.0  First version.
@@ -110,6 +140,7 @@ param(
     [ValidateRange(1, 3650)]
     [int]$Days = 90,
     [switch]$Delete,
+    [switch]$Cleanup,
     [string[]]$ExcludeUser = @(),
     [string]$LogPath = (Join-Path $env:ProgramData 'ProfileCleanup\ProfileCleanup.log'),
     [string[]]$ComputerName = @(),
@@ -117,7 +148,9 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '1.1.0'
+$ScriptVersion = '1.2.0'
+# -Cleanup: files not created or changed for this many days are removed
+$CleanupDays = 7
 
 # ---------------------------------------------------------------------------
 # Logging: console (PDQ output) and log file. A local run has no computer
@@ -211,6 +244,86 @@ function Get-SystemDriveFreeGB {
     catch { return $null }
 }
 
+function Format-Size {
+    param([int64]$Bytes)
+    if ($Bytes -ge 1GB) { return '{0:N1} GB' -f ($Bytes / 1GB) }
+    if ($Bytes -ge 1MB) { return '{0:N0} MB' -f ($Bytes / 1MB) }
+    if ($Bytes -ge 1KB) { return '{0:N0} KB' -f ($Bytes / 1KB) }
+    return "$Bytes bytes"
+}
+
+# True when Windows waits for a restart to finish installing updates. The
+# Windows Update download cache is left alone then.
+function Test-RebootPending {
+    foreach ($Sub in 'SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired',
+                     'SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') {
+        $Key = $null
+        try {
+            $Key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($Sub)
+            if ($Key) { return $true }
+        }
+        catch { }
+        finally { if ($Key) { $Key.Close() } }
+    }
+    return $false
+}
+
+# Finds the files in the given folders (and their subfolders) that were
+# neither created nor changed since $Before; a path can also be one file.
+# With -Remove they are deleted, then empty subfolders created before
+# $Before. Junctions and symbolic links are never followed, so nothing
+# outside these folders is touched. The given folders themselves are kept.
+# Files in use are skipped and counted in Locked. Returns counts only.
+function Invoke-FolderCleanup {
+    param([string[]]$Path, [DateTime]$Before, [switch]$Remove)
+    $Res = [pscustomobject]@{ Files = 0; Bytes = [int64]0; Freed = [int64]0; Locked = 0 }
+    $Link = [IO.FileAttributes]::ReparsePoint
+    $Stack = New-Object 'System.Collections.Generic.Stack[IO.DirectoryInfo]'
+    $Folders = New-Object 'System.Collections.Generic.List[IO.DirectoryInfo]'
+    $Files = New-Object 'System.Collections.Generic.List[IO.FileInfo]'
+    foreach ($P in $Path) {
+        if (-not $P) { continue }
+        if ([IO.File]::Exists($P)) {
+            $F = New-Object IO.FileInfo $P
+            if (-not ($F.Attributes -band $Link)) { $Files.Add($F) }
+        }
+        elseif ([IO.Directory]::Exists($P)) { $Stack.Push((New-Object IO.DirectoryInfo $P)) }
+    }
+    while ($Stack.Count) {
+        $Dir = $Stack.Pop()
+        try { $Items = $Dir.GetFileSystemInfos() } catch { continue }   # access denied, path too long
+        foreach ($I in $Items) {
+            if ($I.Attributes -band $Link) { continue }
+            if ($I -is [IO.DirectoryInfo]) { $Stack.Push($I); $Folders.Add($I) }
+            else { $Files.Add($I) }
+        }
+    }
+    foreach ($F in $Files) {
+        try {
+            if ($F.CreationTime -ge $Before -or $F.LastWriteTime -ge $Before) { continue }
+            $Size = $F.Length
+        }
+        catch { continue }
+        $Res.Files++
+        $Res.Bytes += $Size
+        if (-not $Remove) { continue }
+        try {
+            if ($F.Attributes -band [IO.FileAttributes]::ReadOnly) { $F.Attributes = [IO.FileAttributes]::Normal }
+            $F.Delete()
+            $Res.Freed += $Size
+        }
+        catch { $Res.Locked++ }
+    }
+    if ($Remove) {
+        # Deepest first, so a folder whose subfolders were just removed can go too.
+        # DirectoryInfo.Delete() without $true only removes an empty folder.
+        foreach ($D in @($Folders | Sort-Object { $_.FullName.Length } -Descending)) {
+            try { if ($D.CreationTime -lt $Before) { $D.Delete() } } catch { }
+        }
+    }
+    return $Res
+}
+
 # ---------------------------------------------------------------------------
 # Start
 # ---------------------------------------------------------------------------
@@ -243,6 +356,7 @@ if ($Computers.Count) {
         if ($Key -notin 'ComputerName', 'Credential') { $Params[$Key] = $PSBoundParameters[$Key] }
     }
     if ($Params.ContainsKey('Delete')) { $Params['Delete'] = [bool]$Delete }
+    if ($Params.ContainsKey('Cleanup')) { $Params['Cleanup'] = [bool]$Cleanup }
     if ($Params.ContainsKey('ExcludeUser')) { $Params['ExcludeUser'] = $Exclude -join ',' }
 
     # On the remote computer: save the script to a temp file and run it as a
@@ -300,6 +414,7 @@ Write-Log "=== Remove-OldProfiles $ScriptVersion"
 Write-Log "Mode: $Mode"
 Write-Log "Delete profiles last used before $($Cutoff.ToString('yyyy-MM-dd')) ($Days days)"
 if ($Exclude.Count) { Write-Log "Excluded names: $($Exclude -join ', ')" }
+if ($Cleanup) { Write-Log "Cleanup: temp files, crash dumps, update downloads not changed for $CleanupDays days" }
 
 if (-not $IsAdmin) {
     if ($Delete) {
@@ -307,6 +422,7 @@ if (-not $IsAdmin) {
         exit 2
     }
     Write-Log 'Not running as administrator: other users'' NTUSER.DAT may not be readable, so some profiles can show "no last-use time".' 'WARN'
+    if ($Cleanup) { Write-Log 'Not running as administrator: other users'' temp folders cannot be read, so the cleanup sizes are too low.' 'WARN' }
 }
 
 try { $AllProfiles = @(Get-CimInstance -ClassName Win32_UserProfile) }
@@ -386,60 +502,114 @@ foreach ($R in $Listed) {
     }
 }
 
-if (-not $Delete) {
-    Write-Log ''
-    Write-Log 'Report only - nothing was deleted.'
-    exit 0
-}
-if ($ToDelete.Count -eq 0) {
-    Write-Log ''
-    Write-Log 'Nothing to delete.'
-    exit 0
-}
-
 # ---------------------------------------------------------------------------
 # Delete
 # ---------------------------------------------------------------------------
-Write-Log ''
-Write-Log '=== Deleting'
 $FreeBefore = Get-SystemDriveFreeGB
 $Deleted = 0
 $Failed = 0
-foreach ($R in $ToDelete) {
-    # Check again right before deleting: the user may have logged on meanwhile
-    try {
-        $Fresh = Get-CimInstance -ClassName Win32_UserProfile -Filter "SID='$($R.Profile.SID)'"
-        if (-not $Fresh) { Write-Log "GONE    $($R.Name) - already removed"; continue }
-        if ($Fresh.Loaded) { Write-Log "SKIP    $($R.Name) - logged on meanwhile" 'WARN'; continue }
-    }
-    catch { }
+if ($Delete -and $ToDelete.Count) {
+    Write-Log ''
+    Write-Log '=== Deleting'
+    foreach ($R in $ToDelete) {
+        # Check again right before deleting: the user may have logged on meanwhile
+        try {
+            $Fresh = Get-CimInstance -ClassName Win32_UserProfile -Filter "SID='$($R.Profile.SID)'"
+            if (-not $Fresh) { Write-Log "GONE    $($R.Name) - already removed"; continue }
+            if ($Fresh.Loaded) { Write-Log "SKIP    $($R.Name) - logged on meanwhile" 'WARN'; continue }
+        }
+        catch { }
 
-    $Watch = [Diagnostics.Stopwatch]::StartNew()
-    try {
-        Remove-CimInstance -InputObject $R.Profile -ErrorAction Stop
-        $Left = $R.Path -and (Test-Path -LiteralPath $R.Path)
-        if ($Left) {
+        $Watch = [Diagnostics.Stopwatch]::StartNew()
+        try {
+            Remove-CimInstance -InputObject $R.Profile -ErrorAction Stop
+            $Left = $R.Path -and (Test-Path -LiteralPath $R.Path)
+            if ($Left) {
+                $Failed++
+                Write-Log "PARTLY  $($R.Name) - Windows reported it deleted, but the folder is still there: $($R.Path)" 'WARN'
+            }
+            else {
+                $Deleted++
+                Write-Log ("DELETED {0} ({1:N0} s)" -f $R.Name, $Watch.Elapsed.TotalSeconds)
+            }
+        }
+        catch {
             $Failed++
-            Write-Log "PARTLY  $($R.Name) - Windows reported it deleted, but the folder is still there: $($R.Path)" 'WARN'
+            Write-Log "FAILED  $($R.Name) - $($_.Exception.Message)" 'ERROR'
         }
-        else {
-            $Deleted++
-            Write-Log ("DELETED {0} ({1:N0} s)" -f $R.Name, $Watch.Elapsed.TotalSeconds)
-        }
-    }
-    catch {
-        $Failed++
-        Write-Log "FAILED  $($R.Name) - $($_.Exception.Message)" 'ERROR'
     }
 }
 
-$FreeAfter = Get-SystemDriveFreeGB
-Write-Log ''
-$Summary = "Deleted $Deleted of $($ToDelete.Count)"
-if ($Failed) { $Summary += ", $Failed failed" }
-if ($null -ne $FreeBefore -and $null -ne $FreeAfter) {
-    $Summary += (" | free space on {0} {1:N1} GB -> {2:N1} GB" -f $env:SystemDrive, $FreeBefore, $FreeAfter)
+# ---------------------------------------------------------------------------
+# Cleanup (-Cleanup). After the profiles, so the temp folders of profiles
+# deleted above (or that -Delete would delete) are not counted twice.
+# Files in use or folders that cannot be read never change the exit code.
+# ---------------------------------------------------------------------------
+$CleanupFound = [int64]0
+$CleanupFreed = [int64]0
+if ($Cleanup) {
+    $CleanBefore = (Get-Date).AddDays(-$CleanupDays)
+    $Kept = @($Results | Where-Object { $_.Reason -ne 'system profile' -and $_.Action -ne 'DELETE' -and $_.Path })
+    $Win = $env:windir
+    $Wer = Join-Path $env:ProgramData 'Microsoft\Windows\WER'
+    $WuSkip = ''
+    if (Test-RebootPending) { $WuSkip = 'restart pending - left alone' }
+    $Targets = @(
+        [pscustomobject]@{ Name = 'Windows temp'; Skip = ''; Path = @("$Win\Temp") }
+        [pscustomobject]@{ Name = "User temp ($($Kept.Count) profiles)"; Skip = ''
+                           Path = @($Kept | ForEach-Object { Join-Path $_.Path 'AppData\Local\Temp' }) }
+        [pscustomobject]@{ Name = 'Crash dumps, error reports'; Skip = ''
+                           Path = @("$Win\MEMORY.DMP", "$Win\Minidump", "$Win\LiveKernelReports",
+                                    "$Wer\ReportArchive", "$Wer\ReportQueue", "$Wer\Temp") +
+                                  @($Kept | ForEach-Object { Join-Path $_.Path 'AppData\Local\CrashDumps' }) }
+        [pscustomobject]@{ Name = 'Windows Update downloads'; Skip = $WuSkip; Path = @("$Win\SoftwareDistribution\Download") }
+    )
+
+    Write-Log ''
+    Write-Log "=== Cleanup: files not created or changed for $CleanupDays days"
+    foreach ($T in $Targets) {
+        if ($T.Skip) { Write-Log ('{0,-8}{1,-30}{2}' -f 'SKIP', $T.Name, $T.Skip); continue }
+        try { $C = Invoke-FolderCleanup -Path $T.Path -Before $CleanBefore -Remove:$Delete }
+        catch { Write-Log ('{0,-8}{1,-30}{2}' -f 'FAILED', $T.Name, $_.Exception.Message) 'WARN'; continue }
+        $CleanupFound += $C.Bytes
+        $CleanupFreed += $C.Freed
+        if (-not $C.Files) { $Text = 'nothing to clean' }
+        elseif (-not $Delete) { $Text = '{0} in {1:N0} files' -f (Format-Size $C.Bytes), $C.Files }
+        else {
+            $Text = '{0} freed' -f (Format-Size $C.Freed)
+            if ($C.Locked) { $Text += ", $($C.Locked) files in use (kept)" }
+        }
+        $Word = if ($Delete) { 'CLEANED' } else { 'CLEAN' }
+        Write-Log ('{0,-8}{1,-30}{2}' -f $Word, $T.Name, $Text)
+    }
 }
-Write-Log $Summary
+
+# ---------------------------------------------------------------------------
+# Summary
+# ---------------------------------------------------------------------------
+Write-Log ''
+if (-not $Delete) {
+    $Text = 'Report only - nothing was deleted.'
+    if ($Cleanup) { $Text += " Cleanup would free about $(Format-Size $CleanupFound)." }
+    Write-Log $Text
+    exit 0
+}
+if ($ToDelete.Count -eq 0 -and -not $Cleanup) {
+    Write-Log 'Nothing to delete.'
+    exit 0
+}
+$Parts = @()
+if ($ToDelete.Count) {
+    $Text = "Deleted $Deleted of $($ToDelete.Count) profiles"
+    if ($Failed) { $Text += ", $Failed failed" }
+    $Parts += $Text
+}
+else { $Parts += 'No profiles to delete' }
+if ($Cleanup) { $Parts += "cleanup freed $(Format-Size $CleanupFreed)" }
+$FreeAfter = Get-SystemDriveFreeGB
+if ($null -ne $FreeBefore -and $null -ne $FreeAfter) {
+    $Parts += ("free space on {0} {1:N1} GB -> {2:N1} GB" -f $env:SystemDrive, $FreeBefore, $FreeAfter)
+}
+Write-Log ($Parts -join ' | ')
 if ($Failed) { exit 1 }
 exit 0

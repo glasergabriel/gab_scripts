@@ -2,15 +2,20 @@
 .SYNOPSIS
   Read-only Secure Boot Platform Key report (Broadcom KB 423893). Changes no VM settings.
 .DESCRIPTION
-  The report holds no server names or IPs: VMs appear as VM001, hosts as HOST01.
-  The alias-to-name key is saved to a separate file. Keep that file internal.
+  VMs appear as VM001..., hosts as HOST01... (aliases stay the same between runs).
+  The alias key is SecureBootPK_KEY_INTERNAL.csv: keep it internal, never share or commit it.
+  The first run seeds aliases from the newest older SecureBootPK_*_KEY_INTERNAL.csv, if one exists.
+  -Action    Label for this run, e.g. 'before power cycle' or 'after Tools repair'.
+  -Detailed  Adds vCenter event history and deeper in-guest diagnostics (slower).
+  Every run appends the Secure Boot VMs to SecureBootPK_history.csv, to give a timeline.
 .EXAMPLE
-  .\Get-SecureBootPKReport.ps1
-  (prompts for vCenter and the guest account)
+  .\Get-SecureBootPKReport.ps1 -VMName <vm> -Detailed -Action 'before'
 #>
 param(
     [Parameter(Mandatory)][string]$VCenter,
     [string[]]$VMName,
+    [string]$Action = '',
+    [switch]$Detailed,
     [switch]$SkipGuest,
     [string]$OutFile = (".\SecureBootPK_{0:yyyyMMdd_HHmm}.csv" -f (Get-Date))
 )
@@ -18,8 +23,37 @@ param(
 Import-Module VMware.VimAutomation.Core -ErrorAction Stop
 $vc = Connect-VIServer -Server $VCenter -ErrorAction Stop
 if (-not $SkipGuest) { $cred = Get-Credential -Message 'Guest administrator account' }
+$runTime = Get-Date -Format 's'
 
-# Runs inside Windows guests. Kept short because of the Invoke-VMScript length limit.
+# ---- Stable aliases ----
+$keyPath = '.\SecureBootPK_KEY_INTERNAL.csv'
+$seed = $null
+if (Test-Path $keyPath) { $seed = $keyPath }
+else { $seed = Get-ChildItem '.\SecureBootPK_*_KEY_INTERNAL.csv' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1 -ExpandProperty FullName }
+$vmAlias = @{}
+$hostAlias = @{}
+if ($seed) {
+    foreach ($row in (Import-Csv $seed)) {
+        if ($row.Name -and $row.Alias) { $vmAlias[$row.Name] = $row.Alias }
+        if ($row.HostName -and $row.HostAlias) { $hostAlias[$row.HostName] = $row.HostAlias }
+    }
+}
+function Get-NextAlias($map, $prefix, $digits) {
+    $max = 0
+    foreach ($a in $map.Values) { if ($a -match ('^' + $prefix + '(\d+)$')) { $max = [Math]::Max($max, [int]$Matches[1]) } }
+    return ($prefix + ([string]($max + 1)).PadLeft($digits, '0'))
+}
+function Get-VMAlias($n) {
+    if (-not $vmAlias.ContainsKey($n)) { $vmAlias[$n] = Get-NextAlias $vmAlias 'VM' 3 }
+    return $vmAlias[$n]
+}
+function Get-HostAlias($n) {
+    if (-not $n) { return '' }
+    if (-not $hostAlias.ContainsKey($n)) { $hostAlias[$n] = Get-NextAlias $hostAlias 'HOST' 2 }
+    return $hostAlias[$n]
+}
+
+# ---- Scripts that run inside Windows guests ----
 $guest = @'
 $ErrorActionPreference='SilentlyContinue'
 $r=@{}
@@ -44,22 +78,48 @@ $r.BitLockerC="$((Get-BitLockerVolume -MountPoint $env:SystemDrive).ProtectionSt
 '##'+($r|ConvertTo-Json -Compress)
 '@
 
+$guest2 = @'
+$ErrorActionPreference='SilentlyContinue'
+$r=@{}
+$r.GuestLastBoot=(Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString('s')
+$r.NotOkDevices=((Get-PnpDevice -PresentOnly | Where-Object Status -ne 'OK' | ForEach-Object {"$($_.Class)|$($_.Status)|$($_.HardwareID | Select-Object -First 1)"}) -join ';')
+$r.FirmwareDevices=((Get-PnpDevice -Class Firmware | ForEach-Object {"$($_.FriendlyName)|$($_.Status)"}) -join ';')
+$r.PKDriverInStore=[bool]((pnputil /enum-drivers | Out-String) -match 'vmwplatformkeyfw')
+$r.SetupApi=((Select-String -Path "$env:windir\INF\setupapi.dev.log" -Pattern 'vmwplatformkeyfw' | Select-Object -Last 3 | ForEach-Object {$_.Line.Trim()}) -join ' || ')
+$r.ToolsLog=((Select-String -Path "$env:windir\Temp\vminst.log*","$env:TEMP\vminst.log*" -Pattern 'PlatformKey|vmwplatformkeyfw' | Select-Object -Last 3 | ForEach-Object {$_.Line.Trim()}) -join ' || ')
+$dg=Get-CimInstance -Namespace root\Microsoft\Windows\DeviceGuard Win32_DeviceGuard
+$r.DGConfigured=($dg.SecurityServicesConfigured -join ',')
+$r.DGRunning=($dg.SecurityServicesRunning -join ',')
+$r.CIEvents=((Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-CodeIntegrity/Operational';Id=3033,3077} -MaxEvents 50 | Where-Object Message -match 'vmw' | Select-Object -First 3 | ForEach-Object {"$($_.Id) $($_.TimeCreated.ToString('s'))"}) -join ';')
+$r.SBEvents=((Get-WinEvent -FilterHashtable @{LogName='System';ProviderName='Microsoft-Windows-TPM-WMI';Id=1769,1795,1796,1801,1808} -MaxEvents 6 | ForEach-Object {$m=($_.Message -replace '\s+',' '); "$($_.Id) $($_.TimeCreated.ToString('s')) $($m.Substring(0,[Math]::Min(180,$m.Length)))"}) -join ' || ')
+$j=($r|ConvertTo-Json -Compress)
+$j=$j -replace [regex]::Escape($env:COMPUTERNAME),'<name>'
+if($env:USERDNSDOMAIN){$j=$j -replace [regex]::Escape($env:USERDNSDOMAIN),'<domain>'}
+$j=$j -replace '\b\d{1,3}(\.\d{1,3}){3}\b','<ip>'
+'##'+$j
+'@
+
+function Invoke-GuestJson($vm, $text) {
+    $out = (Invoke-VMScript -VM $vm -GuestCredential $cred -ScriptType Powershell -ScriptText $text -ErrorAction Stop).ScriptOutput
+    $line = $out -split "`r?`n" | Where-Object { $_ -like '##*' } | Select-Object -Last 1
+    if ($line) { return ($line.Substring(2) | ConvertFrom-Json) }
+    return $null
+}
+
+$eventTypes = @('VmPoweredOnEvent','DrsVmPoweredOnEvent','VmPoweredOffEvent','VmGuestShutdownEvent','VmGuestRebootEvent',
+                'VmMigratedEvent','DrsVmMigratedEvent','VmReconfiguredEvent')
+
 $vms = if ($VMName) { Get-VM -Name $VMName } else { Get-VM }
 $i = 0
 $guestOff = $false
 $loginFails = 0
-$hostAlias = @{}
-$key = @()
 $report = foreach ($vm in $vms) {
     $i++
-    $alias = 'VM{0:D3}' -f $i
-    if (-not $hostAlias.ContainsKey($vm.VMHost.Name)) {
-        $hostAlias[$vm.VMHost.Name] = 'HOST{0:D2}' -f ($hostAlias.Count + 1)
-    }
-    $key += [pscustomobject]@{ Alias = $alias; Name = $vm.Name; HostAlias = $hostAlias[$vm.VMHost.Name]; HostName = $vm.VMHost.Name }
+    $alias = Get-VMAlias $vm.Name
     Write-Progress -Activity 'Collecting' -Status $alias -PercentComplete (100 * $i / @($vms).Count)
     $x = $vm.ExtensionData
     $esx = $vm.VMHost
+    $hostAliasName = Get-HostAlias $esx.Name
     $hw = [int]($x.Config.Version -replace '\D')
     $secureBoot = [bool]$x.Config.BootOptions.EfiSecureBootEnabled
     $vtpm = [bool]($x.Config.Hardware.Device | Where-Object { $_ -is [VMware.Vim.VirtualTPM] })
@@ -69,15 +129,34 @@ $report = foreach ($vm in $vms) {
     }
     $hostBoot = $esx.ExtensionData.Runtime.BootTime
     $vmBoot = $x.Runtime.BootTime
+    $afterBoot = $null
+    if ($vmBoot -and $hostBoot) { $afterBoot = ($vmBoot -gt $hostBoot) }
     $isWindows = "$($x.Config.GuestFullName) $($vm.Guest.OSFullName)" -match 'Windows'
 
+    # vCenter event history (aliases only)
+    $vcEvents = ''
+    if ($Detailed -and $secureBoot) {
+        try {
+            $evs = Get-VIEvent -Entity $vm -Start (Get-Date).AddDays(-30) -MaxSamples 2000 -ErrorAction Stop |
+                Where-Object { $eventTypes -contains $_.GetType().Name } |
+                Sort-Object CreatedTime | Select-Object -Last 12
+            $vcEvents = (@($evs) | ForEach-Object {
+                '{0} {1} {2}' -f $_.CreatedTime.ToString('s'), ($_.GetType().Name -replace 'Event$',''), (Get-HostAlias $_.Host.Name)
+            }) -join '; '
+        } catch { $vcEvents = 'Event query failed' }
+    }
+
     $g = $null
+    $g2 = $null
     $guestError = ''
     if (-not $SkipGuest -and -not $guestOff -and $secureBoot -and $isWindows -and $vm.PowerState -eq 'PoweredOn') {
         try {
-            $out = (Invoke-VMScript -VM $vm -GuestCredential $cred -ScriptType Powershell -ScriptText $guest -ErrorAction Stop).ScriptOutput
-            $line = $out -split "`r?`n" | Where-Object { $_ -like '##*' } | Select-Object -Last 1
-            if ($line) { $g = $line.Substring(2) | ConvertFrom-Json; $loginFails = 0 } else { $guestError = 'No data returned' }
+            $g = Invoke-GuestJson $vm $guest
+            if ($g) { $loginFails = 0 } else { $guestError = 'No data returned' }
+            if ($g -and $Detailed) {
+                try { $g2 = Invoke-GuestJson $vm $guest2 }
+                catch { $guestError = "Detailed check failed: $($_.Exception.GetType().Name)" }
+            }
         } catch {
             $guestError = "Guest check failed: $($_.Exception.GetType().Name)"
             if ($_.Exception.GetType().Name -match 'InvalidGuestLogin|GuestAuth') {
@@ -98,25 +177,29 @@ $report = foreach ($vm in $vms) {
         elseif ($g.PKBytes -gt 45) { 'PK already updated' }
         elseif ($hw -lt 14) { 'Upgrade VM hardware to 14+' }
         elseif (-not $isWindows) { 'Non-Windows: see KB 423893' }
+        elseif ($vm.PowerState -ne 'PoweredOn') { 'Powered off: check after power-on' }
         elseif (-not $g) { 'Guest not checked' }
         elseif (-not $g.PKBytes) { 'Could not read PK: check elevation' }
         elseif (-not $vtpm) { 'SilentPK: restart the VM' }
         elseif (-not $toolsOk) { 'Install CU (July 2026+), then upgrade Tools' }
-        elseif ($g.PKDevice -eq 'Missing') { 'Full shutdown and power on; if still missing, repair Tools' }
-        elseif ($g.PKDevice -ne 'OK') { 'Restart guest, then recheck' }
-        else { 'Review: check CU level and Tools version for this OS' }
+        elseif ($g.PKDevice -eq 'Missing' -and $afterBoot -eq $false) { 'Full shutdown and power on (not restart), then recheck' }
+        elseif ($g.PKDevice -eq 'Missing') { 'Repair VMware Tools, then reboot' }
+        elseif ($g.PKDevice -ne 'OK') { 'Device error: reboot, then repair Tools; see Detailed columns' }
+        else { 'Device OK: reboot once more, then recheck' }
 
     [pscustomobject]@{
+        RunTime          = $runTime
+        Action           = $Action
         VM               = $alias
         NextStep         = $next
         PowerState       = $vm.PowerState
         GuestOS          = $vm.Guest.OSFullName
         VCenter          = "$($vc.Version) build $($vc.Build)"
-        ESXiHost         = $hostAlias[$esx.Name]
+        ESXiHost         = $hostAliasName
         ESXi             = "$($esx.Version) build $($esx.Build)"
         HostBootTime     = $hostBoot
         VMPowerOnTime    = $vmBoot
-        PoweredOnAfterHostBoot = $(if ($vmBoot -and $hostBoot) { $vmBoot -gt $hostBoot })
+        PoweredOnAfterHostBoot = $afterBoot
         HWVersion        = $hw
         Firmware         = $x.Config.Firmware
         SecureBoot       = $secureBoot
@@ -139,14 +222,36 @@ $report = foreach ($vm in $vms) {
         VBSStatus        = $g.VBSStatus
         BitLockerC       = $g.BitLockerC
         Elevated         = $g.Elevated
+        VCEvents         = $vcEvents
+        GuestLastBoot    = $g2.GuestLastBoot
+        NotOkDevices     = $g2.NotOkDevices
+        FirmwareDevices  = $g2.FirmwareDevices
+        PKDriverInStore  = $g2.PKDriverInStore
+        SetupApi         = $g2.SetupApi
+        ToolsLog         = $g2.ToolsLog
+        DGConfigured     = $g2.DGConfigured
+        DGRunning        = $g2.DGRunning
+        CIEvents         = $g2.CIEvents
+        SBEvents         = $g2.SBEvents
         GuestError       = $guestError
     }
 }
 
 $report | Export-Csv -Path $OutFile -NoTypeInformation -Encoding UTF8
+$report | Where-Object { $_.SecureBoot -eq $true } |
+    Export-Csv -Path '.\SecureBootPK_history.csv' -Append -NoTypeInformation -Encoding UTF8
 $report | Group-Object NextStep | Sort-Object Count -Descending | Format-Table Count, Name -AutoSize
-$keyFile = $OutFile -replace '\.csv$', '_KEY_INTERNAL.csv'
-$key | Export-Csv -Path $keyFile -NoTypeInformation -Encoding UTF8
+
+$keyOut = @()
+foreach ($k in ($vmAlias.GetEnumerator() | Sort-Object Value)) {
+    $keyOut += [pscustomobject]@{ Alias = $k.Value; Name = $k.Key; HostAlias = ''; HostName = '' }
+}
+foreach ($k in ($hostAlias.GetEnumerator() | Sort-Object Value)) {
+    $keyOut += [pscustomobject]@{ Alias = ''; Name = ''; HostAlias = $k.Value; HostName = $k.Key }
+}
+$keyOut | Export-Csv -Path $keyPath -NoTypeInformation -Encoding UTF8
+
 Write-Host "Report (safe to share): $OutFile"
-Write-Host "Name key (keep internal): $keyFile"
+Write-Host "Timeline (safe to share): .\SecureBootPK_history.csv"
+Write-Host "Name key (keep internal): $keyPath"
 Disconnect-VIServer -Server $vc -Confirm:$false

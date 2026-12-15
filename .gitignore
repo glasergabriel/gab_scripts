@@ -1,2 +1,5 @@
 __pycache__/
 *.pyc
+# SecureBoot-PK-Report output: reports, history and the alias key (real names). Never commit.
+SecureBootPK_*.csv
+*_KEY_INTERNAL.csv

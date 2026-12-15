@@ -46,6 +46,8 @@ $r.BitLockerC="$((Get-BitLockerVolume -MountPoint $env:SystemDrive).ProtectionSt
 
 $vms = if ($VMName) { Get-VM -Name $VMName } else { Get-VM }
 $i = 0
+$guestOff = $false
+$loginFails = 0
 $hostAlias = @{}
 $key = @()
 $report = foreach ($vm in $vms) {
@@ -71,12 +73,21 @@ $report = foreach ($vm in $vms) {
 
     $g = $null
     $guestError = ''
-    if (-not $SkipGuest -and $secureBoot -and $isWindows -and $vm.PowerState -eq 'PoweredOn') {
+    if (-not $SkipGuest -and -not $guestOff -and $secureBoot -and $isWindows -and $vm.PowerState -eq 'PoweredOn') {
         try {
             $out = (Invoke-VMScript -VM $vm -GuestCredential $cred -ScriptType Powershell -ScriptText $guest -ErrorAction Stop).ScriptOutput
             $line = $out -split "`r?`n" | Where-Object { $_ -like '##*' } | Select-Object -Last 1
-            if ($line) { $g = $line.Substring(2) | ConvertFrom-Json } else { $guestError = 'No data returned' }
-        } catch { $guestError = "Guest check failed: $($_.Exception.GetType().Name)" }
+            if ($line) { $g = $line.Substring(2) | ConvertFrom-Json; $loginFails = 0 } else { $guestError = 'No data returned' }
+        } catch {
+            $guestError = "Guest check failed: $($_.Exception.GetType().Name)"
+            if ($_.Exception.GetType().Name -match 'InvalidGuestLogin|GuestAuth') {
+                $loginFails++
+                if ($loginFails -ge 2) {
+                    $guestOff = $true
+                    Write-Warning 'Guest login failed twice. Guest checks stopped to avoid locking the account. Use DOMAIN\user or .\localadmin and rerun with -VMName on one VM.'
+                }
+            }
+        }
     }
 
     $tools = $null

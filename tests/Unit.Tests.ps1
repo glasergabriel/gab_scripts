@@ -615,3 +615,19 @@ Write-Host '=== SQL fail back (the AG goes back to its original primary)'
         Assert-That ($E -match $Case.Want -and $script:Calls -notcontains 'ag-failover@sql-01.corp.example') "not safe ($($Case.Want -replace '\\', '')): no failover, says why" $E
     }
 }
+Write-Host '=== Power cycle (VMware): helpers'
+. ([scriptblock]::Create((Get-FunctionText 'Split-NameList', 'Resolve-PowerCycleList', 'Get-PowerCycleProblem', 'Get-ShortName')))
+$L = @(Split-NameList @('web-01,web-02', ' sql-01 ', 'WEB-01', ''))
+Assert-That (($L -join '|') -eq 'web-01|web-02|sql-01') 'Split-NameList: comma lists split, trimmed, duplicates (any case) and empties dropped' ($L -join '|')
+$P = Resolve-PowerCycleList -Requested @('WEB-01.corp.example', 'nope') -All $false -CsvServers @('web-01', 'web-02')
+Assert-That ((@($P.Servers) -join '|') -eq 'web-01' -and (@($P.Unknown) -join '|') -eq 'nope') 'Resolve-PowerCycleList: FQDN in other case matches the CSV short name; unknown names listed as typed' "servers $(@($P.Servers) -join '|'), unknown $(@($P.Unknown) -join '|')"
+$P = Resolve-PowerCycleList -Requested @() -All $true -CsvServers @('web-01', 'web-02.corp.example')
+Assert-That ((@($P.Servers) -join '|') -eq 'web-01|web-02.corp.example' -and @($P.Unknown).Count -eq 0) 'Resolve-PowerCycleList -All: every CSV server, as written in the CSV' (@($P.Servers) -join '|')
+$P = Resolve-PowerCycleList -Requested @() -All $false -CsvServers @('web-01')
+Assert-That (@($P.Servers).Count -eq 0 -and @($P.Unknown).Count -eq 0) 'Resolve-PowerCycleList: nothing asked, nothing picked'
+$Ok = [pscustomobject]@{ Count = 1; Name = 'web-01'; PowerState = 'PoweredOn'; ToolsRunning = $true }
+Assert-That ((Get-PowerCycleProblem $Ok) -eq '') 'Get-PowerCycleProblem: one VM, on, Tools running = no problem'
+Assert-That ((Get-PowerCycleProblem ([pscustomobject]@{ Count = 0; Name = ''; PowerState = ''; ToolsRunning = $false })) -eq 'VM not found in vCenter') 'Get-PowerCycleProblem: not found'
+Assert-That ((Get-PowerCycleProblem ([pscustomobject]@{ Count = 2; Name = 'web-01'; PowerState = 'PoweredOn'; ToolsRunning = $true })) -eq 'more than one VM matches (2)') 'Get-PowerCycleProblem: ambiguous'
+Assert-That ((Get-PowerCycleProblem ([pscustomobject]@{ Count = 1; Name = 'web-01'; PowerState = 'PoweredOff'; ToolsRunning = $false })) -eq 'VM is PoweredOff') 'Get-PowerCycleProblem: not powered on'
+Assert-That ((Get-PowerCycleProblem ([pscustomobject]@{ Count = 1; Name = 'web-01'; PowerState = 'PoweredOn'; ToolsRunning = $false })) -eq 'VMware Tools not running (a guest shutdown needs it)') 'Get-PowerCycleProblem: Tools not running'

@@ -256,7 +256,15 @@ param(
 
     # Install this month's update (files from SCCM, see Update-ExpectedBuilds.ps1)
     # on servers SCCM does not patch. No reboots. Dry run without -Live.
-    [switch]$InstallOnly
+    [switch]$InstallOnly,
+
+    # VMware: power-cycle these servers instead of restarting Windows - guest
+    # shutdown, wait for PoweredOff, power on (readme section 6e). Comma lists
+    # are fine (one string through powershell.exe -File).
+    [string[]]$PowerCycle,
+    [switch]$PowerCycleAll,
+    [string[]]$VCenter,                                            # vCenter server(s) of those VMs
+    [ValidateRange(5, 120)] [int]$PowerOffTimeoutMinutes = 30      # max wait for PoweredOff after the guest shutdown
 )
 
 # ==============================================================================
@@ -369,6 +377,12 @@ $SqlStopReason             = $null     # set when SQL_AG work is stopped: no fur
 $SqlDisabled               = $null     # set when the SQL account cannot be used at all: no SQL query is sent
 $ClusterLayoutProblems     = @()       # Test-SqlClusterLayout results (end of Stage 1)
 $ClusterSkip               = @{}       # Server -> reason: not rebooted in this run (SQL cluster check)
+$PowerCycleSet             = @{}       # Server -> $true: power-cycled through vCenter instead of rebooted (-PowerCycle)
+$PowerCycleSkip            = @{}       # Server -> reason: picked for a power cycle that cannot be done (not restarted at all)
+$VmBySrv                   = @{}       # Server -> VM of a picked server (Get-VmInfo)
+$VCenterList               = @()       # -VCenter, split
+$PowerOffTimeoutSeconds    = $PowerOffTimeoutMinutes * 60   # max wait for PoweredOff after the guest shutdown
+$VmPollSeconds             = 10
 $FailBacks                 = [ordered]@{}   # AG -> where it was primary before this run moved it (Add-FailBack)
 $LockRelPath               = 'C$\ProgramData\Staged-Reboot\run.lock'   # run lock marker, under \\<server>\
 $LockStaleHours            = 6         # a marker not refreshed for this long belongs to a dead run
@@ -3377,6 +3391,55 @@ function Wait-AppHealthy {
 }
 
 # ------------------------------------------------------------------------------
+# Power cycle (VMware) instead of a reboot
+# ------------------------------------------------------------------------------
+# Names from comma lists: powershell.exe -File passes "-PowerCycle a,b" as ONE
+# string. Trimmed, empties and duplicates (any case) dropped, order kept.
+function Split-NameList {
+    param([string[]]$Values)
+    $Seen = @{}
+    $Out  = New-Object System.Collections.Generic.List[string]
+    foreach ($V in @($Values)) {
+        foreach ($Part in ("$V" -split ',')) {
+            $N = $Part.Trim()
+            if (-not $N -or $Seen.ContainsKey($N)) { continue }
+            $Seen[$N] = $true
+            $Out.Add($N)
+        }
+    }
+    return $Out.ToArray()
+}
+
+# The CSV servers to power-cycle (as written in the CSV), matched on the short
+# name in any case; Unknown = asked-for names that are not in the CSV.
+function Resolve-PowerCycleList {
+    param([string[]]$Requested, [bool]$All, [string[]]$CsvServers)
+    $Servers = New-Object System.Collections.Generic.List[string]
+    $Unknown = New-Object System.Collections.Generic.List[string]
+    if ($All) {
+        foreach ($S in @($CsvServers)) { $Servers.Add($S) }
+    } else {
+        foreach ($R in @(Split-NameList $Requested)) {
+            $Want = if (Test-IsIpAddress $R) { $R } else { Get-ShortName $R }
+            $Hit  = @($CsvServers | Where-Object { $(if (Test-IsIpAddress $_) { $_ } else { Get-ShortName $_ }) -eq $Want }) | Select-Object -First 1
+            if (-not $Hit) { $Unknown.Add($R) }
+            elseif (-not $Servers.Contains($Hit)) { $Servers.Add($Hit) }
+        }
+    }
+    return [PSCustomObject]@{ Servers = $Servers.ToArray(); Unknown = $Unknown.ToArray() }
+}
+
+# Why a VM (Get-VmInfo) cannot be power-cycled; '' = it can.
+function Get-PowerCycleProblem {
+    param($Vm)
+    if ($Vm.Count -eq 0) { return 'VM not found in vCenter' }
+    if ($Vm.Count -gt 1) { return "more than one VM matches ($($Vm.Count))" }
+    if ("$($Vm.PowerState)" -ne 'PoweredOn') { return "VM is $($Vm.PowerState)" }
+    if (-not $Vm.ToolsRunning) { return 'VMware Tools not running (a guest shutdown needs it)' }
+    return ''
+}
+
+# ------------------------------------------------------------------------------
 # Reboot
 # ------------------------------------------------------------------------------
 function Invoke-RemoteReboot {
@@ -3935,6 +3998,12 @@ try {
     Disable-ConsoleQuickEdit
 
     if ($InstallOnly -and $RebootAll) { Stop-Run "-InstallOnly never reboots: leave out -RebootAll. Nothing was changed." }
+    $VCenterList     = @(Split-NameList $VCenter)
+    $PowerCycleNames = @(Split-NameList $PowerCycle)
+    $PowerCycleAsked = $PowerCycleAll -or $PowerCycleNames.Count -gt 0
+    if ($InstallOnly -and $PowerCycleAsked) { Stop-Run "-InstallOnly never reboots: leave out -PowerCycle / -PowerCycleAll. Nothing was changed." }
+    if ($PowerCycleAll -and $PowerCycleNames.Count -gt 0) { Stop-Run "Give -PowerCycle <servers> or -PowerCycleAll, not both. Nothing was changed." }
+    if ($PowerCycleAsked -and $VCenterList.Count -eq 0) { Stop-Run "-PowerCycle needs -VCenter (the vCenter server(s) of these VMs). Nothing was changed." }
     if ($DomainSuffixSource -eq 'none') {
         Write-Log "No -DomainSuffix and no DomainSuffix in $SettingsPath`: short names in the CSV are used as they are, and the AD domain is NOT masked in the debug bundle. Create that file (see Staged-Reboot.settings.example.psd1)." 'WARN' -Code 'run.domainsuffix.none'
     }
@@ -4032,6 +4101,17 @@ try {
     # Natural sort: Wave2 before Wave10
     $SortedWaves = @($WaveGroups.Keys | Sort-Object { [regex]::Replace($_, '\d+', { $args[0].Value.PadLeft(10, '0') }) })
     if ($State.Count -eq 0) { Stop-Run "CSV file $CsvPath contains no usable server rows. Nothing was changed." }
+
+    # --- Power cycle (VMware): which servers ---
+    if ($PowerCycleAsked) {
+        $Pc = Resolve-PowerCycleList -Requested $PowerCycleNames -All ([bool]$PowerCycleAll) -CsvServers @($State.Keys)
+        if (@($Pc.Unknown).Count -gt 0) {
+            foreach ($U in @($Pc.Unknown)) { if (-not (Test-IsIpAddress $U)) { $null = Register-HostAlias -Name $U } }
+            Stop-Run "-PowerCycle: not in the CSV: $(@($Pc.Unknown) -join ', '). Nothing was changed."
+        }
+        foreach ($S in @($Pc.Servers)) { $PowerCycleSet[$S] = $true }
+        Write-Log "Power cycle (VMware) instead of a reboot for $($PowerCycleSet.Count) server(s): $(@($Pc.Servers) -join ', ')" 'INFO' -Code 'powercycle.asked'
+    }
 
     # The host running this script must never be in the list: rebooting it kills the run halfway
     # COMPUTERNAME is the NetBIOS name (max 15 characters); GetHostName() is the full host name

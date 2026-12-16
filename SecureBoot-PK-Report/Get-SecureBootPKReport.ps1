@@ -17,6 +17,7 @@ param(
     [string]$Action = '',
     [switch]$Detailed,
     [switch]$SkipGuest,
+    [int]$EventDays = 30,
     [string]$OutFile = (".\SecureBootPK_{0:yyyyMMdd_HHmm}.csv" -f (Get-Date))
 )
 
@@ -121,6 +122,28 @@ function Format-UtcTime($t) {
     return $d.ToUniversalTime().ToString('s') + 'Z'
 }
 
+function ConvertTo-Utc($t) {
+    $d = [datetime]$t
+    if ($d.Kind -eq [DateTimeKind]::Unspecified) { return $d }
+    return $d.ToUniversalTime()
+}
+
+# The last real power-on in the event list, and whether it came after that host's last boot (so on its current build).
+# A guest restart or a vCenter reset keeps the old firmware and logs no power-on event, so it does not count.
+# vCenter's Runtime.BootTime is no proof: it also changes when the guest restarts.
+$powerOnTypes = @('VmPoweredOnEvent','DrsVmPoweredOnEvent','VmStartingEvent')
+function Get-LastPowerOn($events, $hostBootByName) {
+    $r = [pscustomobject]@{ Time = $null; HostName = ''; AfterHostBoot = $null }
+    $p = @($events | Where-Object { $powerOnTypes -contains $_.GetType().Name } | Sort-Object CreatedTime | Select-Object -Last 1)
+    if (-not $p.Count) { return $r }
+    $r.Time = $p[0].CreatedTime
+    if ($p[0].Host) { $r.HostName = $p[0].Host.Name }
+    $hb = $null
+    if ($r.HostName -and $hostBootByName.ContainsKey($r.HostName)) { $hb = $hostBootByName[$r.HostName] }
+    if ($hb) { $r.AfterHostBoot = ((ConvertTo-Utc $r.Time) -gt (ConvertTo-Utc $hb)) }
+    return $r
+}
+
 # One event as "time label host". Reconfigures list which ConfigSpec properties changed (names only, no values),
 # plus VbsEnabled when it was set. Tasks show as Task:<operation>. No user names or VM names.
 function Format-VCEvent($e) {
@@ -139,6 +162,9 @@ function Format-VCEvent($e) {
     if ($e.Host) { $hostName = Get-HostAlias $e.Host.Name }
     return ('{0} {1} {2}' -f (Format-UtcTime $e.CreatedTime), $label, $hostName).Trim()
 }
+
+$hostBootByName = @{}
+foreach ($h in Get-VMHost) { $hostBootByName[$h.Name] = $h.ExtensionData.Runtime.BootTime }
 
 $vms = if ($VMName) { Get-VM -Name $VMName } else { Get-VM }
 $i = 0
@@ -160,27 +186,28 @@ $report = foreach ($vm in $vms) {
     }
     $hostBoot = $esx.ExtensionData.Runtime.BootTime
     $vmBoot = $x.Runtime.BootTime
-    $afterBoot = $null
-    if ($vmBoot -and $hostBoot) { $afterBoot = ($vmBoot -gt $hostBoot) }
     $isWindows = "$($x.Config.GuestFullName) $($vm.Guest.OSFullName)" -match 'Windows'
 
-    # vCenter event history (aliases only)
+    # vCenter events (aliases only): always for Secure Boot VMs, to find the last real power-on
     $vcEvents = ''
     $vcEventTypes = ''
-    if ($Detailed -and $secureBoot) {
-        try {
-            $all = @(Get-VIEvent -Entity $vm -Start (Get-Date).AddDays(-30) -MaxSamples 2000 -ErrorAction Stop)
-            $evs = $all | Where-Object {
-                    ($eventTypes -contains $_.GetType().Name) -or
-                    ($_.GetType().Name -eq 'TaskEvent' -and $_.Info.DescriptionId -match $taskPattern)
-                } | Sort-Object CreatedTime | Select-Object -Last 20
-            $vcEvents = (@($evs) | ForEach-Object { Format-VCEvent $_ }) -join '; '
-            # Every event type vCenter logged in the window, with counts, to spot power events under other names
-            $vcEventTypes = (@($all) | Group-Object { $_.GetType().Name } | Sort-Object Count -Descending |
-                ForEach-Object { "$($_.Name)=$($_.Count)" }) -join ';'
-            if ($all.Count -ge 2000) { $vcEventTypes += ' (2000 cap hit: oldest events missing)' }
-        } catch { $vcEvents = 'Event query failed' }
+    $all = @()
+    if ($secureBoot) {
+        try { $all = @(Get-VIEvent -Entity $vm -Start (Get-Date).AddDays(-$EventDays) -MaxSamples 2000 -ErrorAction Stop) }
+        catch { $vcEvents = 'Event query failed' }
     }
+    $po = Get-LastPowerOn $all $hostBootByName
+    if ($Detailed -and $all.Count) {
+        $evs = $all | Where-Object {
+                ($eventTypes -contains $_.GetType().Name) -or
+                ($_.GetType().Name -eq 'TaskEvent' -and $_.Info.DescriptionId -match $taskPattern)
+            } | Sort-Object CreatedTime | Select-Object -Last 20
+        $vcEvents = (@($evs) | ForEach-Object { Format-VCEvent $_ }) -join '; '
+        # Every event type vCenter logged in the window, with counts, to spot power events under other names
+        $vcEventTypes = (@($all) | Group-Object { $_.GetType().Name } | Sort-Object Count -Descending |
+            ForEach-Object { "$($_.Name)=$($_.Count)" }) -join ';'
+    }
+    if ($all.Count -ge 2000) { $vcEventTypes += ' (2000 cap hit: oldest events missing)' }
 
     $g = $null
     $g2 = $null
@@ -218,8 +245,8 @@ $report = foreach ($vm in $vms) {
         elseif (-not $g.PKBytes) { 'Could not read PK: check elevation' }
         elseif (-not $vtpm) { 'SilentPK: restart the VM' }
         elseif (-not $toolsOk) { 'Install CU (July 2026+), then upgrade Tools' }
-        elseif ($g.PKDevice -eq 'Missing' -and $afterBoot -eq $false) { 'Full shutdown and power on (not restart), then recheck' }
-        elseif ($g.PKDevice -eq 'Missing') { 'Repair VMware Tools, then reboot' }
+        elseif ($g.PKDevice -eq 'Missing' -and $po.AfterHostBoot -ne $true) { 'Full shutdown and power on (not restart), then restart and recheck' }
+        elseif ($g.PKDevice -eq 'Missing') { 'Missing after a real power-on: repair Tools, reboot; if still missing, escalate' }
         elseif ($g.PKDevice -ne 'OK') { 'Device error: reboot, then repair Tools; see Detailed columns' }
         else { 'Device OK: reboot once more, then recheck' }
 
@@ -234,8 +261,10 @@ $report = foreach ($vm in $vms) {
         ESXiHost         = $hostAliasName
         ESXi             = "$($esx.Version) build $($esx.Build)"
         HostBootTime     = Format-UtcTime $hostBoot
-        VMPowerOnTime    = Format-UtcTime $vmBoot
-        PoweredOnAfterHostBoot = $afterBoot
+        VMBootTime       = Format-UtcTime $vmBoot
+        LastPowerOn      = Format-UtcTime $po.Time
+        LastPowerOnHost  = Get-HostAlias $po.HostName
+        PoweredOnAfterHostBoot = $po.AfterHostBoot
         HWVersion        = $hw
         Firmware         = $x.Config.Firmware
         SecureBoot       = $secureBoot

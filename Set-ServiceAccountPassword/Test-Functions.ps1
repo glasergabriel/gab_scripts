@@ -165,6 +165,15 @@ Assert 'version numbers and other words stay' ((Protect-Text 'PS 5.1.26100.1 on 
 Assert 'masked text passes the leak check' (@(Find-Leak $Out).Count -eq 0)
 Assert 'the leak check finds a real name' (@(Find-Leak 'error on srv01').Count -eq 1)
 
+# a long server name once ran into the next column and its domain got through
+Add-MaskServer 'APP9.ad.big.invalid'
+$Out = Protect-Text 'APP9.ad.big.invalidService Running; old.big.invalid; reset in AD'
+Assert 'a name glued to the next word is still masked' ($Out -notmatch 'big|invalid')
+Assert 'the label "ad" of a domain does not mask the word AD' ($Out -like '*reset in AD')
+Assert 'the leak check finds what is left of a domain name' (@(Find-Leak '<server-1>.corp.example').Count -eq 1)
+$Line = Format-UsageLine -Server 'a-very-long-server-name.contoso.invalid' -Width 20 -Kind 'Service' -Text 'x'
+Assert 'columns never run into each other' ($Line -like '*.invalid Service *')
+
 # --- HTML report ---
 $Run = @{
     Version = '9.9.9'; Started = Get-Date; Mode = 'CHANGE PASSWORDS'; ExitCode = 1; Servers = @('SRV01.contoso.invalid', 'WEB02')

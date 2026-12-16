@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Set-ServiceAccountPassword.ps1 1.2.0 - finds where domain accounts are used
+    Set-ServiceAccountPassword.ps1 1.2.1 - finds where domain accounts are used
     on a list of servers (services, IIS application pools, scheduled tasks),
     resets their passwords in Active Directory, updates the servers and keeps
     the new passwords in KeePass 2.x.
@@ -133,7 +133,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '1.2.0'
+$ScriptVersion = '1.2.1'
 $MailDebug = [bool]$PSBoundParameters['Debug']
 $DebugPreference = 'SilentlyContinue'
 
@@ -687,7 +687,13 @@ function Add-MaskName {
 
 function Add-MaskDomain {
     param([string]$Name)
-    if ($Name -and $Name -ne '.') { Add-MaskName 'domain' $Name, ($Name -split '\.')[0] }
+    if (-not $Name -or $Name -eq '.') { return }
+    $Labels = $Name -split '\.'
+    # the parent domains too: other hosts of the organisation end in them
+    $Forms = @($Name) + @(for ($i = 1; $i -lt $Labels.Count - 1; $i++) { $Labels[$i..($Labels.Count - 1)] -join '.' })
+    # "ad" alone would mask the word AD everywhere
+    if ($Labels[0] -ne 'ad') { $Forms += $Labels[0] }
+    Add-MaskName 'domain' $Forms
 }
 
 function Add-MaskServer {
@@ -713,8 +719,10 @@ function Add-MaskSecret {
 
 function Get-MaskRegex {
     if (-not $script:MaskRegex -and $script:Masks.Count) {
-        $Names = $script:Masks.Keys | Sort-Object { $_.Length } -Descending | ForEach-Object { [regex]::Escape($_) }
-        $script:MaskRegex = New-Object Text.RegularExpressions.Regex("(?<![A-Za-z0-9])(?:$($Names -join '|'))(?![A-Za-z0-9])", 'IgnoreCase')
+        # A dotted name (FQDN, domain) is masked even when a word is glued to it
+        $Names = $script:Masks.Keys | Sort-Object { $_.Length } -Descending |
+            ForEach-Object { [regex]::Escape($_) + $(if (-not $_.Contains('.')) { '(?![A-Za-z0-9])' }) }
+        $script:MaskRegex = New-Object Text.RegularExpressions.Regex("(?<![A-Za-z0-9])(?:$($Names -join '|'))", 'IgnoreCase')
     }
     return $script:MaskRegex
 }
@@ -743,6 +751,7 @@ function Protect-Text {
 # What is still there that must not be. Names are reported by alias only.
 function Find-Leak {
     param([string]$Text)
+    if ($Text -match '<(server|host|domain)(-\d+)?>\.[A-Za-z]') { 'part of a domain name' }
     $Text = $Text -replace '<[a-z]+(-\d+)?>', ' '
     $Regex = Get-MaskRegex
     if ($Regex) { foreach ($M in $Regex.Matches($Text)) { "name of $($script:Masks[$M.Value])" } }
@@ -903,6 +912,12 @@ function Send-DebugMail {
     catch { return "Debug mail FAILED: $($_.Exception.GetBaseException().Message)" }
 }
 
+# One console line: server, type, the rest. Always a space between them.
+function Format-UsageLine {
+    param([string]$Server, [int]$Width, [string]$Kind, [string]$Text)
+    return "  $($Server.PadRight($Width)) $($Kind.PadRight(8)) $Text"
+}
+
 if ($FunctionsOnly) { return }
 
 # ---------------------------------------------------------------------------
@@ -1052,6 +1067,7 @@ foreach ($U in $Scan.Usage) {
     $U | Add-Member -NotePropertyMembers @{ Result = $Result; Ok = $null } -Force
 }
 $Run.Items = @($Scan.Usage)
+$Width = ($ServerList | Measure-Object -Property Length -Maximum).Maximum
 foreach ($A in $Accounts) {
     Write-Log ''
     Write-Log "##### $($A.DomainUser)"
@@ -1059,7 +1075,7 @@ foreach ($A in $Accounts) {
     if (-not $Mine.Count) { Write-Log '  not found on any server' }
     foreach ($U in $Mine) {
         $Note = if ($U.CanUpdate) { '' } else { '  (no stored password - not changed)' }
-        Write-Log ('  {0,-20}{1,-9}{2,-10}{3}{4}{5}' -f $U.Server, $U.Kind, $U.State, $U.Path, $U.Name, $Note)
+        Write-Log (Format-UsageLine -Server $U.Server -Width $Width -Kind $U.Kind -Text ('{0,-9} {1}{2}{3}' -f $U.State, $U.Path, $U.Name, $Note))
     }
 }
 if ($Scan.Unreachable.Count) {
@@ -1166,7 +1182,7 @@ foreach ($A in $Todo) {
     }
 
     foreach ($R in @(Update-AccountUsage -Usage $Mine -UserName $A.DomainUser -Password $Password -Restart (-not $NoRestart) -Credential $Credential)) {
-        $Line = '  {0,-20}{1,-9}{2} - {3}' -f $R.Server, $R.Kind, $R.Name, $R.Message
+        $Line = Format-UsageLine -Server $R.Server -Width $Width -Kind $R.Kind -Text "$($R.Name) - $($R.Message)"
         foreach ($I in ($Mine | Where-Object { $_.Server -eq $R.Server -and $_.Kind -eq $R.Kind -and $_.Name -eq $R.Name -and $_.Path -eq $R.Path })) {
             $I.Result = $R.Message
             $I.Ok = $R.Ok

@@ -1,4 +1,4 @@
-# Staged-Reboot.ps1 - version 2.22.0   (keep in sync with $ScriptVersion below)
+# Staged-Reboot.ps1 - version 2.23.0   (keep in sync with $ScriptVersion below)
 
 <#
 .SYNOPSIS
@@ -348,7 +348,7 @@ $ConfirmPreference     = "None"
 # stops at this record, so only this run's errors reach the debug log.
 $ErrorMarker = if ($Error.Count -gt 0) { $Error[0] } else { $null }
 
-$ScriptVersion = '2.22.0'
+$ScriptVersion = '2.23.0'
 
 # >>> EXECUTION SETTINGS (from parameters - see Get-Help .\Staged-Reboot.ps1 -Full) <<<
 $DryRun         = -not $Live           # no -Live = simulate only, NOTHING is changed on servers
@@ -383,6 +383,9 @@ $DomainCore     = $DomainSuffix.TrimStart('.')
 # Fixed internal settings
 $ShutdownGraceSeconds      = 60        # wait after shutdown before the first poll
 $PollIntervalSeconds       = 15
+$PollTimeoutSeconds        = 30        # reboot wait: a check not answered by then is given up (the next one starts)
+$BootStableSeconds         = 60        # reboot wait: the new boot time must still be the same this long after it was first seen
+$WaitProgressSeconds       = 60        # reboot wait: a "still waiting" line per server this often (DEBUG)
 $ParallelChecks            = 10        # Stage 1 and Stage 3: servers checked at once (1 = one after another)
 $PostCheckWaitMinutes      = 10        # post-check: max wait for servers rebooted in this run to answer again
 $ClockSkewToleranceMinutes = 5         # allowed clock difference between this host and the targets
@@ -1217,14 +1220,16 @@ function Close-RemoteSystemLog {
 # Boot time: newest Event 6005 (Event Log service started) from the remote
 # System log. Fallback: pagefile.sys LastWriteTime over the admin share.
 # Returns Time ([datetime] or $null), Source, Detail (why a source failed).
+# -Progress (optional): its Step is set to the read that is running.
 # ------------------------------------------------------------------------------
 function Get-RemoteBootTime {
-    param([string]$ComputerName)
+    param([string]$ComputerName, [hashtable]$Progress)
 
     $Detail = New-Object System.Collections.Generic.List[string]
     $Log    = $null
     $Record = $null
     try {
+        if ($null -ne $Progress) { $Progress.Step = 'event log (boot time)' }
         $Log    = Open-RemoteSystemLog -ComputerName $ComputerName -XPath '*[System[EventID=6005]]'
         $Record = $Log.Reader.ReadEvent()
         if ($null -ne $Record -and $null -ne $Record.TimeCreated) {
@@ -1241,6 +1246,7 @@ function Get-RemoteBootTime {
     # pagefile.sys is locked: Test-Path / Get-Item report it as missing, but a
     # directory listing (Get-ChildItem -Filter) still returns its timestamps.
     try {
+        if ($null -ne $Progress) { $Progress.Step = 'pagefile listing (boot time)' }
         $PageFile = Get-ChildItem -LiteralPath "\\$ComputerName\C$\" -Filter 'pagefile.sys' -Force -ErrorAction Stop |
                     Select-Object -First 1
         if ($null -ne $PageFile) {
@@ -1521,15 +1527,19 @@ function ConvertTo-RemoteState {
 # pending-reboot fields are $null (the remote registry may not be up yet).
 # -NoBoot (check just before a reboot): no boot time read (BootTime $null);
 # the pre-check already has it, and on some servers it costs 20 s.
+# -Progress (optional, reboot wait): its Step is set to the step that is
+# running, so a check that hangs can say where (Invoke-BootPolls).
 # ------------------------------------------------------------------------------
 function Get-ServerStatus {
-    param([string]$ComputerName, [ValidateSet('TRACE', 'DEBUG')][string]$DiagLevel = 'DEBUG', [switch]$BootOnly, [switch]$NoBoot)
+    param([string]$ComputerName, [ValidateSet('TRACE', 'DEBUG')][string]$DiagLevel = 'DEBUG', [switch]$BootOnly, [switch]$NoBoot, [hashtable]$Progress)
 
     $Total = New-Stopwatch
     $Diag  = [ordered]@{}
+    if ($null -ne $Progress) { $Progress.Step = 'TCP 445' }
     $Diag.tcp445_ms = Test-TcpPort -ComputerName $ComputerName -Port 445
 
     # Kerberos SSO check
+    if ($null -ne $Progress) { $Progress.Step = 'net use' }
     $Sw      = New-Stopwatch
     $NetOut  = net use "\\$ComputerName\IPC$" 2>&1
     $NetCode = $LASTEXITCODE
@@ -1542,6 +1552,7 @@ function Get-ServerStatus {
         $Pending = [PSCustomObject]@{ NeedsReboot = $null; Reasons = $null; Source = $null; RegError = $null }
         if (-not $BootOnly) {
             # One remote registry connection for the OS build and the pending-reboot flags
+            if ($null -ne $Progress) { $Progress.Step = 'registry' }
             $Sw.Restart()
             $Hklm     = $null
             $RegError = $null
@@ -1592,7 +1603,7 @@ function Get-ServerStatus {
             $Boot = [PSCustomObject]@{ Time = $null; Source = 'NotRead'; Detail = '' }
         } else {
             $Sw.Restart()
-            $Boot = Get-RemoteBootTime -ComputerName $ComputerName
+            $Boot = Get-RemoteBootTime -ComputerName $ComputerName -Progress $Progress
             $Diag.boot_ms     = $Sw.ElapsedMilliseconds
             $Diag.boot_source = $Boot.Source
             if ($Boot.Detail) { $Diag.boot_detail = $Boot.Detail }
@@ -1620,6 +1631,7 @@ function Get-ServerStatus {
             Uptime         = Format-Uptime $Boot.Time
         }
     } finally {
+        if ($null -ne $Progress) { $Progress.Step = 'net use /delete' }
         $null = net use "\\$ComputerName\IPC$" /delete /y 2>&1
     }
 }
@@ -1638,62 +1650,211 @@ function Test-RebootCompleted {
     return $true
 }
 
+# ------------------------------------------------------------------------------
+# Reboot wait checks, each with a time limit. A check that is talking to a
+# server when it restarts can hang on the dead connection: net use and the
+# event log RPC call have no time limit of their own (seen: 11-12 min, while
+# the server was back up after an update's second restart within a minute).
+# Each check runs in a worker of a small runspace pool ($CheckWorker, as in
+# the parallel checks); one that has not answered after -TimeoutSeconds is
+# told to stop and left to end on its own (it only reads), and the wait goes
+# on with new checks. At most 2 hung checks per server: then no new one is
+# started for it until one of them ends. If the pool cannot start, the checks
+# run here, one after another, without a time limit (as before 2.23.0).
+# Result per server: Status (Get-ServerStatus -BootOnly) or Error, TimedOut,
+# Step (where a timed-out check was).
+# ------------------------------------------------------------------------------
+function New-BootPoller {
+    param([int]$Count, [string]$Command = 'Get-ServerStatus')   # -Command: tests only
+    $Poller = [PSCustomObject]@{ Pool = $null; Command = $Command; Hung = (New-Object System.Collections.Generic.List[object]) }
+    try {
+        # Per server up to 2 hung checks; at most $ParallelChecks running ones in all
+        $Poller.Pool = [runspacefactory]::CreateRunspacePool(1, [math]::Max(3, [math]::Min(3 * $Count, $ParallelChecks + 2 * $Count)), (New-CheckSessionState), $Host)
+        $Poller.Pool.Open()
+    } catch {
+        Write-Log "Reboot checks run without a time limit: worker pool not available ($(Get-InnermostMessage $_.Exception))." 'WARN' -Code 'wait.pool.error'
+        $Poller.Pool = $null
+    }
+    return $Poller
+}
+
+function Invoke-BootPolls {
+    param([string[]]$Servers, [int]$TimeoutSeconds, $Poller)
+    $Results = @{}
+    foreach ($H in $Poller.Hung.ToArray()) {   # hung checks that have ended meanwhile
+        if ($H.Handle.IsCompleted) { try { $H.Ps.Dispose() } catch {}; $null = $Poller.Hung.Remove($H) }
+    }
+
+    $Jobs = @{}
+    foreach ($S in $Servers) {
+        $Progress = [hashtable]::Synchronized(@{ Step = 'start' })
+        $Params   = @{ ComputerName = $S; DiagLevel = 'TRACE'; BootOnly = $true; Progress = $Progress }
+        if ($null -eq $Poller.Pool) {
+            $R = [PSCustomObject]@{ Status = $null; Error = $null; TimedOut = $false; Step = '' }
+            try { $R.Status = & $Poller.Command @Params } catch { $R.Error = $_.Exception.Message }
+            $Results[$S] = $R
+            continue
+        }
+        $Hung = @($Poller.Hung | Where-Object { $_.Server -eq $S })
+        if ($Hung.Count -ge 2) {
+            $Step = $Hung[-1].Progress.Step
+            $Results[$S] = [PSCustomObject]@{ Status = $null; Error = "the last $($Hung.Count) checks are still hung (during $Step)"; TimedOut = $true; Step = $Step }
+            continue
+        }
+        $Ps = [powershell]::Create()
+        $Ps.RunspacePool = $Poller.Pool
+        $Def = @{ Name = 'Status'; Command = $Poller.Command; Params = $Params }
+        $null = $Ps.AddScript($CheckWorker).AddArgument($S).AddArgument(@($Def)).AddArgument(@($EventLogFailures[$S], $WinRmFailures[$S], $WmiFailures[$S]))
+        $Jobs[$S] = [PSCustomObject]@{ Server = $S; Ps = $Ps; Handle = $Ps.BeginInvoke(); Progress = $Progress }
+    }
+
+    $Deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    foreach ($S in $Servers) {
+        $J = $Jobs[$S]
+        if ($null -eq $J) { continue }
+        while (-not $J.Handle.IsCompleted) {   # short waits: Ctrl+C still works
+            $Left = ($Deadline - (Get-Date)).TotalMilliseconds
+            if ($Left -le 0) { break }
+            $null = $J.Handle.AsyncWaitHandle.WaitOne([int][math]::Min(500, $Left))
+        }
+        if (-not $J.Handle.IsCompleted) {
+            try { $null = $J.Ps.BeginStop($null, $null) } catch {}
+            $Poller.Hung.Add($J)
+            $Step = $J.Progress.Step
+            $Results[$S] = [PSCustomObject]@{ Status = $null; Error = "no answer within $TimeoutSeconds s (during $Step)"; TimedOut = $true; Step = $Step }
+            continue
+        }
+        $R = [PSCustomObject]@{ Status = $null; Error = $null; TimedOut = $false; Step = '' }
+        try {
+            $Out    = @($J.Ps.EndInvoke($J.Handle))[0]
+            $Caches = @($EventLogFailures, $WinRmFailures, $WmiFailures)
+            for ($i = 0; $i -lt 3; $i++) {
+                if ($Out.Failures[$i]) { $Caches[$i][$S] = $Out.Failures[$i] } else { $Caches[$i].Remove($S) }
+            }
+            $D = $Out.Steps['Status']
+            foreach ($L in $D.Log) { Write-Log $L.Message $L.Level -Code $L.Code -Data $L.Data -At $L.At }
+            if ($null -ne $D.Error) { $R.Error = $D.Error.Exception.Message } else { $R.Status = $D.Result }
+        } catch {
+            $R.Error = "check failed: $(Get-InnermostMessage $_.Exception)"
+        } finally { $J.Ps.Dispose() }
+        $Results[$S] = $R
+    }
+    return $Results
+}
+
+# Ends the pool. Checks still hung are left to end on their own (they only read).
+function Close-BootPoller {
+    param($Poller)
+    if ($null -eq $Poller -or $null -eq $Poller.Pool) { return }
+    $Running = $false
+    foreach ($H in $Poller.Hung.ToArray()) { if ($H.Handle.IsCompleted) { try { $H.Ps.Dispose() } catch {} } else { $Running = $true } }
+    $Poller.Hung.Clear()
+    if (-not $Running) { try { $Poller.Pool.Close(); $Poller.Pool.Dispose() } catch {} }
+    $Poller.Pool = $null
+}
+
 # $Targets: hashtable Server -> state object (needs IssuedAt, PreBootTime, Verified)
-# Records per server: first failed poll (went down), first good poll after
-# that (came back), boot confirmed. Every poll is logged at TRACE.
+# Records per server: first failed check (went down), first good check after
+# that (came back), the new boot time first seen, and the reboot confirmed.
+# All servers are checked at once, each check with a $PollTimeoutSeconds limit
+# (Invoke-BootPolls). Every check is logged at TRACE, one that timed out at
+# DEBUG, and every $WaitProgressSeconds a "still waiting" line per server at
+# DEBUG with the last check's result.
+# A reboot is confirmed only when a later check, $BootStableSeconds or more
+# after the new boot time was first seen, still sees the same boot time from
+# the same source: an update can restart the server once more right after the
+# first boot (TrustedInstaller or an unexpected restart, seen 15-45 s after
+# it), and the next step (SQL resume, F5 restore, next wave) must not start
+# in between.
 function Wait-ServersRebooted {
     param([hashtable]$Targets, [int]$TimeoutMinutes)
     if ($Targets.Count -eq 0) { return }
 
     $PrevServer = $Ctx.Server
-    Write-Log "Waiting $ShutdownGraceSeconds s grace before polling $($Targets.Count) server(s); timeout $TimeoutMinutes min, poll every $PollIntervalSeconds s." 'DEBUG' -Code 'wait.start'
+    Write-Log "Waiting $ShutdownGraceSeconds s grace before polling $($Targets.Count) server(s); timeout $TimeoutMinutes min, poll every $PollIntervalSeconds s ($PollTimeoutSeconds s limit per check), new boot time must stay $BootStableSeconds s." 'DEBUG' -Code 'wait.start'
     Start-Sleep -Seconds $ShutdownGraceSeconds
     $Deadline = (Get-Date).AddMinutes($TimeoutMinutes)
     $Pending  = New-Object System.Collections.Generic.List[string]
     foreach ($Name in $Targets.Keys) { $Pending.Add($Name) }
     $Attempt  = 0
+    $Seen     = @{}   # server -> the new boot time first seen: BootTime, Source, At
+    $Reported = @{}   # server -> time of its last "still waiting" line
+    $Poller   = New-BootPoller -Count $Targets.Count
 
-    while ($Pending.Count -gt 0 -and (Get-Date) -lt $Deadline) {
-        $Attempt++
-        foreach ($S in @($Pending)) {
-            $Ctx.Server = $S
-            $St     = $Targets[$S]
-            $Status = $null
-            $Fail   = $null
-            try { $Status = Get-ServerStatus -ComputerName $S -DiagLevel 'TRACE' -BootOnly }
-            catch { $Fail = $_.Exception.Message }
+    try {
+        while ($Pending.Count -gt 0 -and (Get-Date) -lt $Deadline) {
+            $Attempt++
+            $Polls = Invoke-BootPolls -Servers @($Pending) -TimeoutSeconds $PollTimeoutSeconds -Poller $Poller
+            foreach ($S in @($Pending)) {
+                $Ctx.Server = $S
+                $St     = $Targets[$S]
+                $P      = $Polls[$S]
+                $Status = $P.Status
 
-            if ($null -eq $Status) {
-                $St.LastPoll = "poll #${Attempt}: unreachable - $Fail"
-                if ($null -eq $St.Timing['ObservedDownAt']) {
-                    $St.Timing['ObservedDownAt'] = Get-Date
-                    Add-Timeline $St 'went.down' "first failed poll #$Attempt ($Fail)"
+                if ($null -eq $Status) {
+                    $Fail = $P.Error
+                    if ($P.TimedOut) {
+                        $St.LastPoll = "poll #${Attempt}: $Fail"
+                        Write-Log "[Poll #$Attempt][$S] $Fail" 'DEBUG' -Code 'poll.timeout'
+                    } else {
+                        $St.LastPoll = "poll #${Attempt}: unreachable - $Fail"
+                        Write-Log "[Poll #$Attempt][$S] unreachable: $Fail" 'TRACE' -Code 'poll.down'
+                    }
+                    if ($null -eq $St.Timing['ObservedDownAt']) {
+                        $St.Timing['ObservedDownAt'] = Get-Date
+                        Add-Timeline $St 'went.down' "first failed poll #$Attempt ($Fail)"
+                    }
+                    if ($Seen.ContainsKey($S)) {
+                        Add-Timeline $St 'went.down.again' "new boot $(Format-Time $Seen[$S].BootTime) was seen, then no answer on poll #$Attempt ($Fail): restarting again"
+                        $Seen.Remove($S)
+                    }
+                } else {
+                    if ($null -ne $St.Timing['ObservedDownAt'] -and $null -eq $St.Timing['ObservedUpAt']) {
+                        $St.Timing['ObservedUpAt'] = Get-Date
+                        Add-Timeline $St 'came.up' "SMB answering again on poll #$Attempt"
+                    }
+                    if (Test-RebootCompleted -Status $Status -IssuedAt $St.IssuedAt -PreBootTime $St.PreBootTime) {
+                        $First = $Seen[$S]
+                        if ($null -eq $First -or [math]::Abs(($First.BootTime - $Status.BootTime).TotalSeconds) -gt 5 -or $First.Source -ne $Status.BootSource) {   # 5 s: a second restart comes 15 s or more later
+                            if ($null -eq $First) {
+                                Add-Timeline $St 'boot.seen' "booted $($Status.LastBoot) via $($Status.BootSource) (poll #$Attempt); confirmed when still the same in $BootStableSeconds s"
+                            } else {
+                                Add-Timeline $St 'boot.changed' "boot $(Format-Time $First.BootTime) ($($First.Source)) is now $($Status.LastBoot) ($($Status.BootSource)) on poll #${Attempt}: waiting $BootStableSeconds s again"
+                            }
+                            $Seen[$S] = [PSCustomObject]@{ BootTime = $Status.BootTime; Source = $Status.BootSource; At = Get-Date }
+                            $St.LastPoll = "poll #${Attempt}: new boot $($Status.LastBoot) ($($Status.BootSource)) seen, waiting $BootStableSeconds s to be sure it stays"
+                        } elseif (((Get-Date) - $First.At).TotalSeconds -ge $BootStableSeconds) {
+                            $St.Verified = $true
+                            Clear-ServerFailures $S
+                            $St.Timing['VerifiedAt']    = Get-Date
+                            $St.Timing['BootTimeAfter'] = $Status.BootTime
+                            $St.LastPoll = "poll #${Attempt}: reboot confirmed"
+                            Add-Timeline $St 'boot.verified' "booted $($Status.LastBoot) via $($Status.BootSource), $(Get-SecondsBetween $St.IssuedAt (Get-Date)) s after the reboot was issued; same boot time for $(Get-SecondsBetween $First.At (Get-Date)) s"
+                            Write-Log "[Verify-Up][$S] Reboot confirmed. Booted $($Status.LastBoot) (uptime $($Status.Uptime), source $($Status.BootSource))."
+                            $null = $Pending.Remove($S)
+                            continue
+                        } else {
+                            $St.LastPoll = "poll #${Attempt}: boot $($Status.LastBoot) unchanged for $(Get-SecondsBetween $First.At (Get-Date)) of $BootStableSeconds s"
+                        }
+                    } else {
+                        $St.LastPoll = "poll #${Attempt}: online, boot time $(Format-Time $Status.BootTime) ($($Status.BootSource)) not newer than the reboot request $(Format-Time $St.IssuedAt)"
+                        Write-Log "[Poll #$Attempt][$S] online but boot time $(Format-Time $Status.BootTime) ($($Status.BootSource)) is not after the reboot request $(Format-Time $St.IssuedAt) / previous boot $(Format-Time $St.PreBootTime)" 'TRACE' -Code 'poll.notyet'
+                    }
                 }
-                Write-Log "[Poll #$Attempt][$S] unreachable: $Fail" 'TRACE' -Code 'poll.down'
-                continue
-            }
 
-            if ($null -ne $St.Timing['ObservedDownAt'] -and $null -eq $St.Timing['ObservedUpAt']) {
-                $St.Timing['ObservedUpAt'] = Get-Date
-                Add-Timeline $St 'came.up' "SMB answering again on poll #$Attempt"
+                $Last = $Reported[$S]
+                if ($null -eq $Last) { $Last = $St.IssuedAt }
+                if ($null -eq $Last -or ((Get-Date) - $Last).TotalSeconds -ge $WaitProgressSeconds) {
+                    $Reported[$S] = Get-Date
+                    Write-Log "[Wait][$S] still waiting ($(Get-SecondsBetween $St.IssuedAt (Get-Date)) s since the reboot was issued). Last: $($St.LastPoll)" 'DEBUG' -Code 'wait.progress'
+                }
             }
-            if (Test-RebootCompleted -Status $Status -IssuedAt $St.IssuedAt -PreBootTime $St.PreBootTime) {
-                $St.Verified = $true
-                Clear-ServerFailures $S
-                $St.Timing['VerifiedAt']    = Get-Date
-                $St.Timing['BootTimeAfter'] = $Status.BootTime
-                $St.LastPoll = "poll #${Attempt}: reboot confirmed"
-                Add-Timeline $St 'boot.verified' "booted $($Status.LastBoot) via $($Status.BootSource), $(Get-SecondsBetween $St.IssuedAt (Get-Date)) s after the reboot was issued"
-                Write-Log "[Verify-Up][$S] Reboot confirmed. Booted $($Status.LastBoot) (uptime $($Status.Uptime), source $($Status.BootSource))."
-                $null = $Pending.Remove($S)
-            } else {
-                $St.LastPoll = "poll #${Attempt}: online, boot time $(Format-Time $Status.BootTime) ($($Status.BootSource)) not newer than the reboot request $(Format-Time $St.IssuedAt)"
-                Write-Log "[Poll #$Attempt][$S] online but boot time $(Format-Time $Status.BootTime) ($($Status.BootSource)) is not after the reboot request $(Format-Time $St.IssuedAt) / previous boot $(Format-Time $St.PreBootTime)" 'TRACE' -Code 'poll.notyet'
-            }
+            if ($Pending.Count -gt 0) { Start-Sleep -Seconds $PollIntervalSeconds }
         }
-        if ($Pending.Count -gt 0) { Start-Sleep -Seconds $PollIntervalSeconds }
+    } finally {
+        Close-BootPoller $Poller
+        $Ctx.Server = $PrevServer
     }
-    $Ctx.Server = $PrevServer
 
     if ($Pending.Count -gt 0) {
         foreach ($S in $Pending) {
@@ -2964,6 +3125,20 @@ foreach ($S in $Steps) {
 [PSCustomObject]@{ Steps = $Done; Failures = @($EventLogFailures[$Server], $WinRmFailures[$Server], $WmiFailures[$Server]) }
 '@
 
+# Session state of a check worker: the check functions and settings, and a
+# Write-Log that keeps the lines (also used by the reboot wait, New-BootPoller).
+function New-CheckSessionState {
+    $Iss = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
+    foreach ($N in $CheckFunctions) {
+        $Iss.Commands.Add((New-Object System.Management.Automation.Runspaces.SessionStateFunctionEntry($N, (Get-Item -LiteralPath "function:$N").ScriptBlock.ToString())))
+    }
+    $Iss.Commands.Add((New-Object System.Management.Automation.Runspaces.SessionStateFunctionEntry('Write-Log', $CheckLogFunction)))
+    foreach ($V in $CheckVariables) {
+        $Iss.Variables.Add((New-Object System.Management.Automation.Runspaces.SessionStateVariableEntry($V, (Get-Variable -Name $V -ValueOnly), '')))
+    }
+    return $Iss
+}
+
 # $Steps: server -> list of @{ Name; Command; Params }. With $ParallelChecks 1
 # or a single server only the steps are stored (they run in the main loop).
 function Start-ServerChecks {
@@ -2972,15 +3147,7 @@ function Start-ServerChecks {
     $script:CheckSteps = $Steps
     if ($ParallelChecks -le 1 -or $Steps.Count -lt 2) { return }
     try {
-        $Iss = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
-        foreach ($N in $CheckFunctions) {
-            $Iss.Commands.Add((New-Object System.Management.Automation.Runspaces.SessionStateFunctionEntry($N, (Get-Item -LiteralPath "function:$N").ScriptBlock.ToString())))
-        }
-        $Iss.Commands.Add((New-Object System.Management.Automation.Runspaces.SessionStateFunctionEntry('Write-Log', $CheckLogFunction)))
-        foreach ($V in $CheckVariables) {
-            $Iss.Variables.Add((New-Object System.Management.Automation.Runspaces.SessionStateVariableEntry($V, (Get-Variable -Name $V -ValueOnly), '')))
-        }
-        $script:CheckPool = [runspacefactory]::CreateRunspacePool(1, $ParallelChecks, $Iss, $Host)
+        $script:CheckPool = [runspacefactory]::CreateRunspacePool(1, $ParallelChecks, (New-CheckSessionState), $Host)
         $script:CheckPool.Open()
         foreach ($Server in $Steps.Keys) {
             $Ps = [powershell]::Create()
@@ -4147,6 +4314,7 @@ try {
         ClusterDrainTimeoutMinutes = $ClusterDrainTimeoutMinutes
         ExpectedBuildsPath = $ExpectedBuildsPath
         LogLevel = $LogLevel; ShutdownGraceSeconds = $ShutdownGraceSeconds; PollIntervalSeconds = $PollIntervalSeconds; ParallelChecks = $ParallelChecks
+        PollTimeoutSeconds = $PollTimeoutSeconds; BootStableSeconds = $BootStableSeconds
         ClockSkewToleranceMinutes = $ClockSkewToleranceMinutes; ShutdownReason = $ShutdownReason
         MailDebug = $MailDebug; SettingsFileKeys = @($LocalSettings.Keys | Sort-Object); InstallOnly = [bool]$InstallOnly
         BoundParameters = @($PSBoundParameters.Keys)

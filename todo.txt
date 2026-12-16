@@ -1,9 +1,9 @@
 ==============================================================================
  TODO - open tasks, started after the dry runs of 2026-12-03
  (Staged-Reboot 2.13.0, Update-ExpectedBuilds 1.6.0)
- Last updated 2026-12-16 (Staged-Reboot 2.22.0, Update-ExpectedBuilds
+ Last updated 2026-12-16 (Staged-Reboot 2.23.0, Update-ExpectedBuilds
  1.10.0): InfraPortal UI (tasks 12, 13), first live SQL_AG run (14),
- power cycle for VMware changes (15).
+ power cycle for VMware changes (15), reboot wait (16).
 ==============================================================================
 Server names below are the aliases from the debug log (SRV-xx). The real
 names are in the local report of that run:
@@ -375,6 +375,18 @@ For VM hardware compatibility, Broadcom KB 423893 and EVC changes.
   [ ] PowerCLI for Windows PowerShell 5.1 on the admin host (AllUsers)
   [ ] vCenter: AD sign-in + power on/off role for the admins and the gMSA
   [ ] test-plan J1-J4
+
+
+------------------------------------------------------------------------------
+16. Reboot wait: stalled checks, confirmed too early (2.23.0)       [NEW]
+------------------------------------------------------------------------------
+Live run 2026-12-16 (msite_waves.back, 20 servers, 1 h 36 min): every
+server restarted twice. SRV-07, 09, 10, 11 and 19 took ~14 min each (a
+check hung 11-12 min at the second restart); SRV-06, 08 and 14-18 and 20
+were confirmed on the first boot, seconds before the second restart.
+  [ ] next live run with 2.23.0 and -Debug: test-plan F5
+  [ ] from its poll.timeout lines: which step hung (net use or the event
+      log) - if always the same, look at a shorter limit for that call
 
 
 ------------------------------------------------------------------------------

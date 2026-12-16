@@ -349,7 +349,7 @@ Assert-That ((Get-RecentFailure $EventLogFailures 'blocked-host.invalid').Hung) 
 Remove-Item Function:\Get-RpcPortBlock
 
 Write-Host '=== Parallel checks'
-. ([scriptblock]::Create((Get-FunctionText 'Start-ServerChecks', 'Get-ServerCheck', 'Stop-ServerChecks')))
+. ([scriptblock]::Create((Get-FunctionText 'New-CheckSessionState', 'Start-ServerChecks', 'Get-ServerCheck', 'Stop-ServerChecks')))
 . ([scriptblock]::Create((Get-AssignmentText 'CheckLogFunction')))
 . ([scriptblock]::Create((Get-AssignmentText 'CheckWorker')))
 $CheckJobs = @{}; $CheckSteps = @{}; $CheckPool = $null
@@ -631,3 +631,99 @@ Assert-That ((Get-PowerCycleProblem ([pscustomobject]@{ Count = 0; Name = ''; Po
 Assert-That ((Get-PowerCycleProblem ([pscustomobject]@{ Count = 2; Name = 'web-01'; PowerState = 'PoweredOn'; ToolsRunning = $true })) -eq 'more than one VM matches (2)') 'Get-PowerCycleProblem: ambiguous'
 Assert-That ((Get-PowerCycleProblem ([pscustomobject]@{ Count = 1; Name = 'web-01'; PowerState = 'PoweredOff'; ToolsRunning = $false })) -eq 'VM is PoweredOff') 'Get-PowerCycleProblem: not powered on'
 Assert-That ((Get-PowerCycleProblem ([pscustomobject]@{ Count = 1; Name = 'web-01'; PowerState = 'PoweredOn'; ToolsRunning = $false })) -eq 'VMware Tools not running (a guest shutdown needs it)') 'Get-PowerCycleProblem: Tools not running'
+Write-Host '=== Reboot wait: the status check says which step it is in'
+. ([scriptblock]::Create((Get-FunctionText 'Get-ServerStatus', 'Get-RemoteBootTime', 'New-Stopwatch', 'Format-Time', 'Format-Uptime', 'Format-Flag', 'Get-InnermostMessage')))
+$script:Steps = New-Object System.Collections.Generic.List[string]
+function Write-Log { param([string]$Message, [string]$Level = 'INFO', [string]$Code = '', $Data = $null, $At = $null) }
+function Test-TcpPort { param($ComputerName, $Port) $script:Steps.Add("tcp:$($Progress.Step)"); 1 }
+function net { $script:Steps.Add("net:$($Progress.Step)"); $global:LASTEXITCODE = 0 }
+function Open-RemoteSystemLog { param($ComputerName, $XPath) $script:Steps.Add("log:$($Progress.Step)"); throw 'RPC server unavailable' }
+function Close-RemoteSystemLog { param($Log) }
+function Get-ChildItem { $script:Steps.Add("dir:$($Progress.Step)"); [pscustomobject]@{ LastWriteTime = (Get-Date) } }
+$P = [hashtable]::Synchronized(@{})
+$S = Get-ServerStatus -ComputerName 'web-01' -DiagLevel 'TRACE' -BootOnly -Progress $P
+Remove-Item Function:\Get-ChildItem, Function:\net, Function:\Test-TcpPort, Function:\Open-RemoteSystemLog, Function:\Close-RemoteSystemLog
+$Want = 'tcp:TCP 445|net:net use|log:event log (boot time)|dir:pagefile listing (boot time)|net:net use /delete'
+Assert-That (($script:Steps -join '|') -eq $Want -and $S.BootSource -eq 'PagefileHeuristic') 'Get-ServerStatus -Progress: each step names itself before it starts' ($script:Steps -join '|')
+
+Write-Host '=== Reboot wait: checks with a time limit'
+. ([scriptblock]::Create((Get-FunctionText 'New-CheckSessionState', 'New-BootPoller', 'Invoke-BootPolls', 'Close-BootPoller', 'Set-RecentFailure', 'Get-RecentFailure')))
+. ([scriptblock]::Create((Get-AssignmentText 'CheckLogFunction')))
+. ([scriptblock]::Create((Get-AssignmentText 'CheckWorker')))
+$EventLogFailures = @{}; $WinRmFailures = @{}; $WmiFailures = @{}
+$FailureRetryMinutes = 5; $HungFailureMs = 10000
+$Logged = New-Object System.Collections.Generic.List[string]
+function Write-Log { param([string]$Message, [string]$Level = 'INFO', [string]$Code = '', $Data = $null, $At = $null) $Logged.Add("$Level $Message") }
+function Test-FakeBootStatus {
+    param([string]$ComputerName, [string]$DiagLevel = 'DEBUG', [switch]$BootOnly, [hashtable]$Progress)
+    if ($Progress) { $Progress.Step = 'net use' }
+    if ($ComputerName -eq 'slow') { [System.Threading.Thread]::Sleep(4000) }   # like a hung net use / RPC call: a stop does not end it
+    if ($ComputerName -eq 'down') { throw 'Port 445 unreachable (timeout 2000 ms)' }
+    Write-Log "status $ComputerName" $DiagLevel
+    [pscustomobject]@{ BootTime = [datetime]'2026-12-16 10:00:00'; BootSource = 'Event6005' }
+}
+$CheckFunctions = @('Test-FakeBootStatus'); $CheckVariables = @()
+$Poller = New-BootPoller -Count 3 -Command 'Test-FakeBootStatus'
+$Sw = [System.Diagnostics.Stopwatch]::StartNew()
+$R = Invoke-BootPolls -Servers @('fast', 'slow', 'down') -TimeoutSeconds 1 -Poller $Poller
+$Ms = $Sw.ElapsedMilliseconds
+Assert-That ($Ms -lt 3000) 'a check that hangs is given up at the time limit' "$Ms ms"
+Assert-That ($R['fast'].Status.BootSource -eq 'Event6005' -and -not $R['fast'].TimedOut) 'answering server: its status' "$($R['fast'] | Out-String)"
+Assert-That ($null -eq $R['down'].Status -and $R['down'].Error -like 'Port 445 unreachable*' -and -not $R['down'].TimedOut) 'unreachable server: its error' "$($R['down'].Error)"
+Assert-That ($R['slow'].TimedOut -and $R['slow'].Step -eq 'net use' -and $R['slow'].Error -eq 'no answer within 1 s (during net use)') 'hung check: timed out, says during which step' "$($R['slow'].Error)"
+Assert-That ($Logged -contains 'TRACE status fast') 'log lines of a finished check are written'
+$null = Invoke-BootPolls -Servers @('slow') -TimeoutSeconds 1 -Poller $Poller
+$Sw.Restart()
+$R = Invoke-BootPolls -Servers @('slow') -TimeoutSeconds 1 -Poller $Poller
+Assert-That ($R['slow'].TimedOut -and $R['slow'].Error -like '*still hung*' -and $Sw.ElapsedMilliseconds -lt 900) 'two checks of a server still hung: no third one is started' "$($R['slow'].Error), $($Sw.ElapsedMilliseconds) ms"
+Close-BootPoller $Poller
+
+Write-Host '=== Reboot wait: a reboot counts only when the new boot time stays'
+. ([scriptblock]::Create((Get-FunctionText 'Wait-ServersRebooted', 'Test-RebootCompleted', 'Add-Timeline', 'Get-SecondsBetween')))
+$ShutdownGraceSeconds = 0; $PollIntervalSeconds = 0; $PollTimeoutSeconds = 30; $BootStableSeconds = 1; $WaitProgressSeconds = 0; $ClockSkewToleranceMinutes = 5
+$Ctx = [pscustomobject]@{ Server = '' }
+function Clear-ServerFailures { param($Name) }
+function New-BootPoller { param($Count, $Command) [pscustomobject]@{ Fake = $true } }
+function Close-BootPoller { param($Poller) }
+function Invoke-BootPolls {
+    param([string[]]$Servers, [int]$TimeoutSeconds, $Poller)
+    Start-Sleep -Milliseconds 300
+    $Out = @{}
+    foreach ($S in $Servers) {
+        $Q = $script:Seq[$S]
+        $Out[$S] = $Q[[math]::Min($script:Calls, $Q.Count - 1)]
+    }
+    $script:Calls++
+    return $Out
+}
+function New-UpPoll { param($Boot) [pscustomobject]@{ Status = [pscustomobject]@{ BootTime = $Boot; BootSource = 'Event6005'; LastBoot = (Format-Time $Boot); Uptime = '0d 0h 0m' }; Error = $null; TimedOut = $false; Step = '' } }
+function New-DownPoll { param([string]$Err, [bool]$TimedOut = $false, [string]$Step = '') [pscustomobject]@{ Status = $null; Error = $Err; TimedOut = $TimedOut; Step = $Step } }
+function Invoke-FakeWait {
+    param([object[]]$Polls)
+    $St = [pscustomobject]@{ Server = 'web-01'; IssuedAt = (Get-Date); PreBootTime = (Get-Date).AddDays(-3); Verified = $false
+        Timing = [ordered]@{}; Timeline = (New-Object System.Collections.Generic.List[object]); LastPoll = '' }
+    $script:Seq = @{ 'web-01' = $Polls }; $script:Calls = 0; $Logged.Clear()
+    Wait-ServersRebooted -Targets @{ 'web-01' = $St } -TimeoutMinutes 1
+    return $St
+}
+$B1 = (Get-Date).AddSeconds(5); $B2 = (Get-Date).AddSeconds(45)
+
+$St = Invoke-FakeWait @((New-UpPoll $B1))
+$Seen = @($St.Timeline | Where-Object { $_.step -eq 'boot.seen' })[0]
+$Ver  = @($St.Timeline | Where-Object { $_.step -eq 'boot.verified' })[0]
+Assert-That ($St.Verified -and $St.Timing['BootTimeAfter'] -eq $B1 -and $script:Calls -ge 2) 'same boot time on a later check: confirmed' "verified $($St.Verified), $script:Calls check(s)"
+Assert-That ($null -ne $Seen -and $null -ne $Ver -and ($Ver.at - $Seen.at).TotalSeconds -ge 1) 'not confirmed before the boot time stayed for BootStableSeconds' "$(if ($Seen -and $Ver) { ($Ver.at - $Seen.at).TotalSeconds })"
+
+$St = Invoke-FakeWait @((New-UpPoll $B1), (New-DownPoll 'Port 445 unreachable (timeout 2000 ms)'), (New-UpPoll $B2))
+Assert-That ($St.Verified -and $St.Timing['BootTimeAfter'] -eq $B2) 'second restart right after the first boot: the second boot is the one confirmed' "boot after $(Format-Time $St.Timing['BootTimeAfter'])"
+Assert-That (@($St.Timeline | Where-Object { $_.step -eq 'went.down.again' }).Count -eq 1) 'second restart: went.down.again on the timeline'
+
+$St = Invoke-FakeWait @((New-UpPoll $B1), (New-UpPoll $B2))
+Assert-That ($St.Verified -and $St.Timing['BootTimeAfter'] -eq $B2 -and @($St.Timeline | Where-Object { $_.step -eq 'boot.changed' }).Count -eq 1) 'boot time changed between two checks: the newer one is confirmed, boot.changed on the timeline'
+
+$St = Invoke-FakeWait @((New-UpPoll $B1), (New-UpPoll $B1.AddSeconds(2)))
+Assert-That ($St.Verified -and $St.Timing['BootTimeAfter'] -eq $B1.AddSeconds(2) -and @($St.Timeline | Where-Object { $_.step -eq 'boot.changed' }).Count -eq 0) 'boot time 2 s off (a timestamp read again): still the same boot'
+
+$St = Invoke-FakeWait @((New-DownPoll 'no answer within 30 s (during net use)' $true 'net use'), (New-UpPoll $B1))
+Assert-That ($St.Verified -and @($Logged | Where-Object { $_ -eq 'DEBUG [Poll #1][web-01] no answer within 30 s (during net use)' }).Count -eq 1) 'timed-out check: logged at DEBUG with its step, waiting goes on' (($Logged | Select-Object -First 4) -join ' | ')
+Assert-That (@($Logged | Where-Object { $_ -like 'DEBUG `[Wait`]`[web-01`] still waiting *Last: poll #1: no answer within 30 s (during net use)*' }).Count -ge 1) 'still-waiting line at DEBUG names the last check' (($Logged | Where-Object { $_ -like '*Wait*' }) -join ' | ')

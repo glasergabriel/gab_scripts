@@ -1,5 +1,5 @@
 ==============================================================================
- Staged-Reboot.ps1  -  version 2.22.0
+ Staged-Reboot.ps1  -  version 2.23.0
  Monthly Windows Update automation: staged, verified reboot of servers in
  waves, with F5 drain, SQL Server Always On maintenance, a check that the
  latest build is installed, and sanitized debug logging.
@@ -727,7 +727,9 @@ Before every server: a fresh status check. If it does not need a reboot
 
 Normal wave (parallel)
   1. Reboot command to every server of the wave.
-  2. Wait until every one of them has a new boot time.
+  2. Wait until every one of them has a new boot time that stays the same
+     for 60 s (an update can restart the server once more right after
+     the first boot).
   2b. App check for servers that have one (section 7b); a failure is
      ATTENTION, the run goes on.
   3. Next wave. If one server fails to get the reboot command, the others
@@ -1006,7 +1008,18 @@ check that already fails is a pre-flight blocker.
   * A reboot only counts when the new boot time (event 6005 in the System
     event log, or else the pagefile.sys timestamp) is later than the moment
     the reboot was issued (minus 5 min clock difference) and later than the
-    previous boot time.
+    previous boot time - and only when a check 60 s or more later still
+    sees that same boot time. Some updates restart the server a second
+    time 15-45 s after the first boot (TrustedInstaller, or an
+    "unexpected shutdown", event 6008); the next step (F5 restore, SQL
+    resume, next wave) never starts between the two.
+  * During the wait every check has a 30 s limit. A check that was talking
+    to the server when it restarted can hang on the dead connection; it
+    is given up and the next one starts (before 2.23.0 one such check
+    stopped the wait for 11-12 min). The debug log has a "still waiting"
+    line per server every minute with the last check's result, and every
+    check that ran out of time with the step it was in (TCP 445, net use,
+    event log, pagefile listing).
   * Waits are limited: a server that does not come back stops the run, so
     the next wave never starts on top of a problem.
   * Stage 3 (post-check and report) and the final step always run.
@@ -1271,6 +1284,20 @@ Server "Skipped (SCCM busy)" or "Deferred (SCCM busy)"
 ------------------------------------------------------------------------------
 14. CHANGE HISTORY
 ------------------------------------------------------------------------------
+  2.23.0 Reboot wait (live run 2026-12-16: 20 servers, 1 h 36 min).
+         The update restarted every server twice: the reboot, then a
+         second restart 15-45 s after the first boot. (1) A check that
+         was talking to a server at its second restart hung 11-12 min
+         (5 servers, about 55 min of the run). Every check of the wait
+         now runs with a 30 s limit (net use and the event log read have
+         none of their own) and all servers of a wave are checked at
+         once; DEBUG: a "still waiting" line per server every minute,
+         and the step of a check that ran out of time. (2) On the other
+         servers the reboot was confirmed on the first boot, just before
+         the second restart. A reboot is now confirmed only when a check
+         60 s or more later still sees the same boot time (same source);
+         timeline boot.seen / boot.changed / went.down.again. About 1 min
+         more per wave.
   2.22.0 Power cycle instead of reboot for VMware VMs (section 6e):
          -PowerCycle <servers> / -PowerCycleAll, -VCenter,
          -PowerOffTimeoutMinutes. Guest shutdown, wait for PoweredOff,

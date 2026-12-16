@@ -1,5 +1,5 @@
 ==============================================================================
- TEST PLAN - Staged-Reboot 2.22.0 / Update-ExpectedBuilds 1.10.0
+ TEST PLAN - Staged-Reboot 2.23.0 / Update-ExpectedBuilds 1.10.0
  What to test on the real servers, in this order, with examples.
 ==============================================================================
 How to use it
@@ -346,6 +346,18 @@ F4. The full monthly run
   EXPECT  Exit code 0, every server "Latest build installed (OK)".
           SCCM busy on a server: "Deferred (SCCM busy)", rebooted after the
           last wave (or skipped after 30 min).
+
+F5. Reboot wait with an update that restarts twice (2.23.0)
+  DO      Any live run with -Debug (F1 or F4) in a month whose update
+          restarts the servers twice.
+  EXPECT  Debug log, per server: "[Wait][server] still waiting" at least
+          once a minute until "Reboot confirmed" - no gap of minutes.
+          Timeline: boot.seen, then boot.verified "same boot time for
+          6x s". A server that restarted again: went.down.again (or
+          boot.changed), then boot.seen with the later boot time. A check
+          that ran out of time: "[Poll #n][server] no answer within 30 s
+          (during <step>)". No server takes 14 min any more.
+  IF NOT  Send the debug bundle: the poll lines say which step hung.
 
 
 ------------------------------------------------------------------------------

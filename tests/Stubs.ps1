@@ -127,3 +127,11 @@ function Get-VmInfo { param([string]$Server)
 function Disconnect-VCenter { Write-Log 'TEST: disconnect' 'WARN' }
 $PowerOffTimeoutSeconds = 3
 $VmPollSeconds          = 1
+# T_VMNEVEROFF: the VM never reports PoweredOff; T_VMSTARTFAIL: power-on fails
+function Send-VmGuestShutdown { param([string]$Server) Write-Log "TEST: SHUTDOWN $Server" 'WARN' }
+function Get-VmPowerState { param([string]$Server)
+    if ($env:T_VMNEVEROFF -and $Server -like "$($env:T_VMNEVEROFF)*") { return 'PoweredOn' }
+    'PoweredOff' }
+function Start-VmPower { param([string]$Server)
+    if ($env:T_VMSTARTFAIL -and $Server -like "$($env:T_VMSTARTFAIL)*") { throw 'TEST: start refused' }
+    Write-Log "TEST: POWERON $Server" 'WARN' }

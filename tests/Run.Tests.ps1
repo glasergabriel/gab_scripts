@@ -222,5 +222,32 @@ Assert-That ($R.Code -ne 0 -and $R.Console -match 'not both') '-PowerCycle with 
 $R = Invoke-TestRun 'pc-install' -Extra "-InstallOnly -PowerCycleAll $VcArg"
 Assert-That ($R.Code -ne 0 -and $R.Console -match 'never reboots') '-InstallOnly with a power cycle: refused'
 
+Write-Host '=== Power cycle in the waves'
+$R = Invoke-TestRun 'pc-live' @{ T_NOPENDING = '1' } -Extra "-Live -Force -PowerCycle web-01,sql-01 $VcArg"
+Assert-That ($R.Rows['web-01'].Action -eq 'Power-cycled' -and $R.Rows['sql-01'].Action -eq 'Power-cycled') 'picked servers power-cycled although no reboot was pending' (Get-Actions $R)
+Assert-That ($R.Rows['web-01'].RebootMethod -eq 'PowerCycle' -and $R.Rows['web-01'].Status -eq 'Rebooted') 'report: RebootMethod PowerCycle, boot verified' "$($R.Rows['web-01'].RebootMethod) / $($R.Rows['web-01'].Status)"
+Assert-That ($R.Rows['web-02'].Action -eq 'Skipped (no reboot required)' -and $R.Rows['sql-02'].Action -eq 'Skipped (no reboot required)') 'servers not picked: the usual rule'
+Assert-That ($R.Console -match 'TEST: SHUTDOWN web-01' -and $R.Console -match 'TEST: POWERON web-01' -and $R.Console -notmatch 'TEST: REBOOT web-01') 'guest shutdown + power on, no shutdown /r'
+Assert-That ($R.Console -match '(?s)TEST: Enter-SqlMaintenance sql-01.*TEST: SHUTDOWN sql-01.*TEST: POWERON sql-01') 'SQL node: maintenance first, then the power cycle'
+Assert-That ($R.Code -eq 0) 'exit 0' "exit $($R.Code)"
+$R = Invoke-TestRun 'pc-all' -Extra "-Live -Force -PowerCycleAll $VcArg"
+Assert-That (@($R.Rows.Values | Where-Object { $_.Action -eq 'Power-cycled' }).Count -eq 4) '-PowerCycleAll: all 4 power-cycled' (Get-Actions $R)
+$R = Invoke-TestRun 'pc-neveroff' @{ T_VMNEVEROFF = 'sql-01' } -Extra "-Live -Force -PowerCycleAll $VcArg"
+Assert-That ($R.Rows['sql-01'].Action -eq 'Error' -and $R.Rows['sql-01'].Error -match 'NOT powered off hard') 'VM never off: error, no hard power-off' "$($R.Rows['sql-01'].Action) / $($R.Rows['sql-01'].Error)"
+Assert-That ($R.Console -notmatch 'TEST: POWERON sql-01') 'VM never off: not powered on either'
+Assert-That ($R.Rows['sql-02'].Action -eq 'Skipped (SQL_AG stopped)') 'VM never off in a SQL_AG wave: no further SQL node touched' $R.Rows['sql-02'].Action
+Assert-That ($R.Code -eq 3) 'exit 3' "exit $($R.Code)"
+$ParCsv = Join-Path $Work 'pc_parallel.csv'
+@('servername,wave', 'web-01,Wave1_App', 'web-02,Wave1_App') | Set-Content -LiteralPath $ParCsv -Encoding Ascii
+$R = Invoke-TestRun 'pc-parallel' @{ T_VMNEVEROFF = 'web-02' } -Extra "-Live -Force -PowerCycleAll $VcArg" -CsvFile $ParCsv
+Assert-That ($R.Rows['web-01'].Action -eq 'Power-cycled' -and $R.Rows['web-02'].Action -eq 'Error') 'parallel wave: one VM never off, the other one still power-cycled' (Get-Actions $R @('web-01', 'web-02'))
+Assert-That ($R.Console -match '(?s)TEST: SHUTDOWN web-01.*TEST: SHUTDOWN web-02.*TEST: POWERON web-01') 'parallel wave: both shut down before the first power-on'
+$R = Invoke-TestRun 'pc-startfail' @{ T_VMSTARTFAIL = 'web-01' } -Extra "-Live -Force -PowerCycle web-01 $VcArg"
+Assert-That ($R.Rows['web-01'].Action -eq 'Error' -and $R.Rows['web-01'].Error -match 'powered OFF') 'power-on fails: error says the VM is powered off' $R.Rows['web-01'].Error
+$R = Invoke-TestRun 'pc-dryrun' -Extra "-PowerCycle web-01 $VcArg"
+Assert-That ($R.Rows['web-01'].Action -eq 'DryRun (simulated)' -and $R.Log -match '\[DRY-RUN\]\[PowerCycle\]' -and $R.Console -notmatch 'TEST: SHUTDOWN') 'dry run: power cycle only announced' $R.Rows['web-01'].Action
+$R = Invoke-TestRun 'pc-basic'
+Assert-That (@($R.Rows.Values | Where-Object { $_.RebootMethod -eq 'Reboot' }).Count -eq 4) 'no power cycle asked: RebootMethod Reboot for all' (($R.Rows.Values | ForEach-Object { $_.RebootMethod }) -join ',')
+
 if ($global:TestResults.Failed -eq 0) { Remove-Item -LiteralPath $Work -Recurse -Force -ErrorAction SilentlyContinue }
 else { Write-Host "  Test files kept for review: $Work" -ForegroundColor Yellow }

@@ -3472,6 +3472,83 @@ function Disconnect-VCenter {
     catch { Write-Log "vCenter disconnect: $(Get-InnermostMessage $_.Exception)" 'DEBUG' -Code 'powercycle.disconnect.error' }
 }
 
+function Send-VmGuestShutdown {
+    param([string]$Server)
+    $null = Shutdown-VMGuest -VM $VmBySrv[$Server] -Confirm:$false -ErrorAction Stop
+}
+
+# PoweredOn / PoweredOff / Suspended, read fresh from vCenter.
+function Get-VmPowerState {
+    param([string]$Server)
+    $View = $VmBySrv[$Server].ExtensionData
+    $View.UpdateViewData('Runtime.PowerState')
+    switch ("$($View.Runtime.PowerState)") {
+        'poweredOff' { return 'PoweredOff' }
+        'poweredOn'  { return 'PoweredOn' }
+        'suspended'  { return 'Suspended' }
+        default      { return "$($View.Runtime.PowerState)" }
+    }
+}
+
+function Start-VmPower {
+    param([string]$Server)
+    $null = Start-VM -VM $VmBySrv[$Server] -Confirm:$false -ErrorAction Stop
+}
+
+# Guest shutdown of a picked server through VMware Tools (dry run: announced only).
+function Invoke-VmShutdown {
+    param([string]$Server)
+    if ($DryRun) {
+        Write-Log "[DRY-RUN][PowerCycle][$Server] Would shut down the guest (VMware Tools), wait for PoweredOff (up to $([math]::Round($PowerOffTimeoutSeconds / 60, 1)) min) and power the VM on - instead of shutdown /r."
+        return
+    }
+    Write-Log "[PowerCycle][$Server] Guest shutdown through VMware Tools..." 'INFO' -Code 'powercycle.shutdown'
+    Clear-ServerFailures $Server
+    Send-VmGuestShutdown -Server $Server
+}
+
+# Waits until each VM is PoweredOff and powers it on at once. Never a hard
+# power-off: Windows may still be installing the update during the shutdown.
+# Returns the servers that failed; $State[<server>].Error says why.
+function Complete-VmPowerCycle {
+    param([string[]]$Servers)
+    $Left = New-Object System.Collections.Generic.List[string]
+    foreach ($S in @($Servers)) { $Left.Add($S) }
+    $Failed = New-Object System.Collections.Generic.List[string]
+    $Sw = New-Stopwatch
+    while ($Left.Count -gt 0) {
+        foreach ($S in @($Left)) {
+            $Ps = ''
+            try { $Ps = Get-VmPowerState -Server $S }
+            catch { Write-Log "[PowerCycle][$S] power state not readable: $(Get-InnermostMessage $_.Exception)" 'DEBUG' -Code 'powercycle.state.error' }
+            if ($Ps -ne 'PoweredOff') { continue }
+            $null = $Left.Remove($S)
+            Write-Log "[PowerCycle][$S] PoweredOff after $([math]::Round($Sw.Elapsed.TotalSeconds)) s - powering on." 'INFO' -Code 'powercycle.off'
+            Add-Timeline $State[$S] 'powercycle.off'
+            try {
+                Start-VmPower -Server $S
+                Write-Log "[PowerCycle][$S] Power-on issued." 'INFO' -Code 'powercycle.on'
+                Add-Timeline $State[$S] 'powercycle.on'
+            } catch {
+                $State[$S].Error = "VM is powered OFF: power-on failed: $(Get-InnermostMessage $_.Exception). Power it on in vCenter."
+                Write-Log "[PowerCycle][$S] $($State[$S].Error)" 'ERROR' -Code 'powercycle.on.error'
+                $Failed.Add($S)
+            }
+        }
+        if ($Left.Count -eq 0) { break }
+        if ($Sw.Elapsed.TotalSeconds -ge $PowerOffTimeoutSeconds) {
+            foreach ($S in @($Left)) {
+                $State[$S].Error = "VM did not power off within $([math]::Round($PowerOffTimeoutSeconds / 60, 1)) min after the guest shutdown (it may still be installing updates). NOT powered off hard - check it in vCenter: it may end up powered off."
+                Write-Log "[PowerCycle][$S] $($State[$S].Error)" 'ERROR' -Code 'powercycle.timeout'
+                $Failed.Add($S)
+            }
+            break
+        }
+        Start-Sleep -Seconds $VmPollSeconds
+    }
+    return $Failed.ToArray()
+}
+
 # ------------------------------------------------------------------------------
 # Reboot
 # ------------------------------------------------------------------------------
@@ -3546,7 +3623,9 @@ function Invoke-Wave {
             # booted after it was issued (Test-RebootCompleted), so an older
             # value here cannot confirm a reboot that did not happen.
             $Info = Get-ServerStatus -ComputerName $Server -NoBoot
-            if (-not ($ForceRebootAll -or $Info.NeedsReboot -eq $true)) {
+            # A server picked for a power cycle gets it even without a pending
+            # reboot: the change it is for is in VMware, not in Windows.
+            if (-not ($ForceRebootAll -or $PowerCycleSet.ContainsKey($Server) -or $Info.NeedsReboot -eq $true)) {
                 if ($null -eq $Info.NeedsReboot) {
                     # Not rebooted because the script could not tell - that is not "nothing to do"
                     $St.Action = 'Skipped (reboot state unknown)'
@@ -3585,7 +3664,16 @@ function Invoke-Wave {
 
             $St.PreBootTime = if ($PreData[$Server]) { $PreData[$Server].BootTime } else { $null }
             $St.IssuedAt    = Get-Date
-            Invoke-RemoteReboot -Server $Server
+            if ($PowerCycleSet.ContainsKey($Server)) {
+                $St.RebootMethod = 'PowerCycle'
+                Invoke-VmShutdown -Server $Server
+                $St.RebootIssued = -not $DryRun
+                # One at a time: power it on here, so an error is handled below like a failed reboot
+                if ($Serial -and -not $DryRun -and @(Complete-VmPowerCycle -Servers @($Server)).Count -gt 0) { throw $St.Error }
+            } else {
+                $St.RebootMethod = 'Reboot'
+                Invoke-RemoteReboot -Server $Server
+            }
             $St.RebootIssued = -not $DryRun
             $St.Action       = if ($DryRun) { 'DryRun (simulated)' } else { 'Reboot issued' }
             if (-not $DryRun) {
@@ -3631,7 +3719,7 @@ function Invoke-Wave {
             # A timeout throws and aborts the run (the node stays drained/paused - it is down anyway).
             Write-Log "[$Server] Waiting for confirmed reboot before the next node..."
             Wait-ServersRebooted -Targets @{ $Server = $St } -TimeoutMinutes $RebootTimeoutMinutes
-            $St.Action = 'Rebooted'
+            $St.Action = if ($St.RebootMethod -eq 'PowerCycle') { 'Power-cycled' } else { 'Rebooted' }
 
             if ($IsSql) {
                 try { Exit-SqlMaintenance -Server $Server -St $St }
@@ -3670,10 +3758,19 @@ function Invoke-Wave {
     }
     $Ctx.Server = ''
 
+    # Power cycles of this wave: all were shut down above; each VM is powered
+    # on as soon as it is off. A failed one is an error, the others go on.
+    $PcBatch = @($Batch.Keys | Where-Object { $Batch[$_].RebootMethod -eq 'PowerCycle' })
+    if ($PcBatch.Count -gt 0) {
+        foreach ($S in @(Complete-VmPowerCycle -Servers $PcBatch)) {
+            $Batch[$S].Action = 'Error'
+            $Batch.Remove($S)
+        }
+    }
     if ($Batch.Count -gt 0) {
         Write-Log "Waiting for confirmed reboot of $($Batch.Count) server(s) in wave '$WaveName'..."
         Wait-ServersRebooted -Targets $Batch -TimeoutMinutes $RebootTimeoutMinutes
-        foreach ($St in $Batch.Values) { $St.Action = 'Rebooted' }
+        foreach ($St in $Batch.Values) { $St.Action = if ($St.RebootMethod -eq 'PowerCycle') { 'Power-cycled' } else { 'Rebooted' } }
         $null = Wait-AppHealthy -Servers @($Batch.Keys)   # failures: ATTENTION, the run goes on
     } elseif (-not $Serial -and -not $DryRun) {
         Write-Log "No servers were rebooted in wave '$WaveName'."
@@ -4129,6 +4226,7 @@ try {
             Timing       = [ordered]@{}
             Timeline     = New-Object System.Collections.Generic.List[object]
             LastPoll     = ''
+            RebootMethod = ''       # Reboot / PowerCycle, once a restart was started
         }
         if (-not $WaveGroups.ContainsKey($WaveName)) {
             $WaveGroups[$WaveName] = New-Object System.Collections.Generic.List[string]
@@ -4694,6 +4792,7 @@ try {
             Alias                  = $St.Alias
             Status                 = $Status
             Action                 = $St.Action
+            RebootMethod           = $St.RebootMethod
             F5State                = $F5State
             ClusterNodeState       = $ClusterState
             SqlBefore              = if ($PreSql.ContainsKey($Server)) { $PreSql[$Server].Text } else { '' }

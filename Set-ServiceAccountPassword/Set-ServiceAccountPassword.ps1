@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Set-ServiceAccountPassword.ps1 1.1.0 - finds where domain accounts are used
+    Set-ServiceAccountPassword.ps1 1.2.0 - finds where domain accounts are used
     on a list of servers (services, IIS application pools, scheduled tasks),
     resets their passwords in Active Directory, updates the servers and keeps
     the new passwords in KeePass 2.x.
@@ -72,6 +72,19 @@
     Account for the servers and AD. Default: the current user. It must not be
     one of the accounts being changed.
 
+.PARAMETER ReportDir
+    Every run gets its own folder here: LOCAL_ONLY_real_names (HTML report,
+    log, alias map) and debug_bundle (the same report and log with server,
+    user and item names replaced), plus a zip of the bundle to share.
+    Default C:\ProgramData\ServiceAccountPassword\Runs
+
+.PARAMETER NoOpenReport
+    Do not open the HTML report at the end of the run.
+
+    -Debug (common parameter): mail the debug bundle files at the end, only
+    when the leak check is clean. Mail settings: see
+    Set-ServiceAccountPassword.settings.example.psd1.
+
 .PARAMETER LogPath
     Log file, without passwords.
     Default C:\ProgramData\ServiceAccountPassword\ServiceAccountPassword.log
@@ -113,12 +126,16 @@ param(
     [string]$CsvPath,
     [pscredential]$Credential,
     [string]$LogPath = (Join-Path $env:ProgramData 'ServiceAccountPassword\ServiceAccountPassword.log'),
+    [string]$ReportDir = (Join-Path $env:ProgramData 'ServiceAccountPassword\Runs'),
+    [switch]$NoOpenReport,
     # For Test-Functions.ps1: only load the functions
     [switch]$FunctionsOnly
 )
 
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '1.1.0'
+$ScriptVersion = '1.2.0'
+$MailDebug = [bool]$PSBoundParameters['Debug']
+$DebugPreference = 'SilentlyContinue'
 
 # ---------------------------------------------------------------------------
 # Input, names, passwords
@@ -529,7 +546,7 @@ $UpdateScript = {
     $ErrorActionPreference = 'Stop'
     $Plain = (New-Object Net.NetworkCredential('', $Password)).Password
     function New-Result($I, $Ok, $Message) {
-        [pscustomobject]@{ Kind = $I.Kind; Name = $I.Name; Ok = [bool]$Ok; Message = "$Message".Replace($Plain, '***') }
+        [pscustomobject]@{ Kind = $I.Kind; Name = $I.Name; Path = $I.Path; Ok = [bool]$Ok; Message = "$Message".Replace($Plain, '***') }
     }
     if (@($Item | Where-Object { $_.Kind -eq 'AppPool' }).Count) { Import-Module WebAdministration }
 
@@ -633,15 +650,257 @@ function Update-AccountUsage {
         if ($Credential) { $Invoke['Credential'] = $Credential }
         try {
             foreach ($R in @(Invoke-Command @Invoke)) {
-                [pscustomobject]@{ Server = $Server; Kind = $R.Kind; Name = $R.Name; Ok = $R.Ok; Message = $R.Message }
+                [pscustomobject]@{ Server = $Server; Kind = $R.Kind; Name = $R.Name; Path = $R.Path; Ok = $R.Ok; Message = $R.Message }
             }
         }
         catch {
             foreach ($I in $Group.Group) {
-                [pscustomobject]@{ Server = $Server; Kind = $I.Kind; Name = $I.Name; Ok = $false; Message = "server not updated: $($_.Exception.Message)" }
+                [pscustomobject]@{ Server = $Server; Kind = $I.Kind; Name = $I.Name; Path = $I.Path; Ok = $false; Message = "server not updated: $($_.Exception.Message)" }
             }
         }
     }
+}
+
+# ---------------------------------------------------------------------------
+# Masking: real names never reach the debug bundle
+# ---------------------------------------------------------------------------
+$script:Masks = @{}          # real name (any case) -> alias
+$script:MaskNumber = @{}     # kind -> last number used
+$script:MaskSecrets = @()    # passwords
+$script:MaskRegex = $null
+
+# One alias for all the forms of one thing
+function Add-MaskName {
+    param([string]$Kind, [string[]]$Form)
+    $Form = @($Form | Where-Object { $_ -and $_.Trim().Length -ge 2 -and $_ -notin 'localhost', 'Microsoft', 'Windows' } | ForEach-Object { $_.Trim() })
+    if (-not $Form.Count) { return }
+    $Alias = $Form | ForEach-Object { $script:Masks[$_] } | Where-Object { $_ } | Select-Object -First 1
+    if (-not $Alias) {
+        if ($Kind -eq 'domain') { $Alias = '<domain>' }
+        else {
+            $script:MaskNumber[$Kind] = 1 + $script:MaskNumber[$Kind]
+            $Alias = "<$Kind-$($script:MaskNumber[$Kind])>"
+        }
+    }
+    foreach ($F in $Form) { if (-not $script:Masks.ContainsKey($F)) { $script:Masks[$F] = $Alias; $script:MaskRegex = $null } }
+}
+
+function Add-MaskDomain {
+    param([string]$Name)
+    if ($Name -and $Name -ne '.') { Add-MaskName 'domain' $Name, ($Name -split '\.')[0] }
+}
+
+function Add-MaskServer {
+    param([string]$Name)
+    if (-not $Name -or $Name -match '^[\d.]+$' -or $Name -match ':') { return }   # addresses are masked anyway
+    $Short, $Domain = $Name -split '\.', 2
+    Add-MaskName 'server' $Name, $Short
+    if ($Domain) { Add-MaskDomain $Domain }
+}
+
+# DOMAIN\user, user@domain or user
+function Add-MaskUser {
+    param([string]$Name)
+    if ($Name -match '^([^\\]+)\\(.+)$') { Add-MaskDomain $Matches[1]; Add-MaskName 'user' $Matches[2], $Name }
+    elseif ($Name -match '^([^@]+)@(.+)$') { $User = $Matches[1]; Add-MaskDomain $Matches[2]; Add-MaskName 'user' $Name, $User }
+    else { Add-MaskName 'user' $Name }
+}
+
+function Add-MaskSecret {
+    param([string]$Text)
+    if ($Text) { $script:MaskSecrets += $Text }
+}
+
+function Get-MaskRegex {
+    if (-not $script:MaskRegex -and $script:Masks.Count) {
+        $Names = $script:Masks.Keys | Sort-Object { $_.Length } -Descending | ForEach-Object { [regex]::Escape($_) }
+        $script:MaskRegex = New-Object Text.RegularExpressions.Regex("(?<![A-Za-z0-9])(?:$($Names -join '|'))(?![A-Za-z0-9])", 'IgnoreCase')
+    }
+    return $script:MaskRegex
+}
+
+$SidPattern = 'S-1-\d+(?:-\d+)+'
+$Octet = '(?:25[0-5]|2[0-4]\d|1?\d?\d)'
+$IpPattern = "(?<![\d.])(?:$Octet\.){3}$Octet(?!\.?\d)|(?i:\b(?:[0-9a-f]{1,4}:){4,7}[0-9a-f]{1,4}\b|\bfe80::[0-9a-f:%]+)"
+
+function Protect-Text {
+    param([string]$Text)
+    if (-not $Text) { return $Text }
+    foreach ($S in $script:MaskSecrets) { $Text = $Text.Replace($S, '<password>') }
+    # Distinguished names hold display names of people and OUs
+    $Text = $Text -replace '\b(?:CN|OU|DC)=[^;''"\r\n]+', '<dn>'
+    $Regex = Get-MaskRegex
+    if ($Regex) { $Text = $Regex.Replace($Text, [Text.RegularExpressions.MatchEvaluator] { param($M) $script:Masks[$M.Value] }) }
+    # Names the script never learned: hosts and accounts of the domain, shares
+    $Text = $Text -replace '[\w-]+(?=\.<domain>)', '<host>'
+    $Text = $Text -replace '<domain>\\[\w.$-]+', '<domain>\<user>'
+    $Text = $Text -replace '\\\\[\w.-]+(?=\\)', '\\<host>'
+    $Text = $Text -replace '[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}', '<email>'
+    $Text = $Text -replace $SidPattern, '<sid>'
+    return $Text -replace $IpPattern, '<ip>'
+}
+
+# What is still there that must not be. Names are reported by alias only.
+function Find-Leak {
+    param([string]$Text)
+    $Text = $Text -replace '<[a-z]+(-\d+)?>', ' '
+    $Regex = Get-MaskRegex
+    if ($Regex) { foreach ($M in $Regex.Matches($Text)) { "name of $($script:Masks[$M.Value])" } }
+    foreach ($S in $script:MaskSecrets) { if ($Text.Contains($S)) { 'a password' } }
+    if ($Text -match $SidPattern) { 'a SID' }
+    if ($Text -match $IpPattern) { 'an IP address' }
+}
+
+# ---------------------------------------------------------------------------
+# HTML report: one page, no scripts, nothing from the internet
+# ---------------------------------------------------------------------------
+function New-HtmlReport {
+    param($Run, [switch]$Sanitize)
+    $Enc = {
+        param($Value)
+        $Text = "$Value"
+        if ($Sanitize) { $Text = Protect-Text $Text }
+        [Net.WebUtility]::HtmlEncode($Text)
+    }
+    $Items = @($Run.Items)
+    $Failed = @($Items | Where-Object { $_.Ok -eq $false }).Count
+    $Banner, $Class = if ($Run.ExitCode -eq 2) { 'STOPPED - see Needs attention', 'bad' }
+        elseif ($Run.ExitCode -ne 0) { 'ATTENTION REQUIRED', 'bad' }
+        elseif ($Run.Mode -like 'REPORT*') { 'REPORT ONLY - nothing was changed', 'info' }
+        else { 'SUCCESS', 'good' }
+    $Cards = [ordered]@{
+        'Users'          = @($Run.Users).Count
+        'Servers'        = @($Run.Servers).Count
+        'Places found'   = $Items.Count
+        'Updated'        = @($Items | Where-Object { $_.Ok -eq $true }).Count
+        'Failed'         = $Failed
+    }
+
+    $H = New-Object Text.StringBuilder
+    [void]$H.Append(@"
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Service account passwords $($Run.Started.ToString('yyyy-MM-dd HH:mm'))</title>
+<style>
+ body { font: 14px/1.45 "Segoe UI", Arial, sans-serif; color: #1f2328; background: #f6f8fa; margin: 0; padding: 24px; }
+ h1 { font-size: 22px; margin: 0 0 4px; }
+ .meta, .small { color: #57606a; } .small { font-size: 12px; } .meta { margin-bottom: 16px; }
+ .banner { padding: 12px 16px; border-radius: 6px; font-weight: 600; font-size: 16px; margin-bottom: 16px; border: 1px solid; }
+ .banner.good { background: #dafbe1; color: #116329; border-color: #4ac26b; }
+ .banner.bad  { background: #ffebe9; color: #a40e26; border-color: #ff8182; }
+ .banner.info { background: #ddf4ff; color: #0969da; border-color: #54aeff; }
+ .cards { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
+ .card { background: #fff; border: 1px solid #d0d7de; border-radius: 6px; padding: 8px 12px; min-width: 110px; }
+ .card .n { font-size: 20px; font-weight: 600; } .card .l { color: #57606a; font-size: 12px; }
+ .card.warn { border-color: #ff8182; background: #fff5f5; }
+ .attention { background: #fff; border: 1px solid #ff8182; border-radius: 6px; padding: 8px 16px; margin-bottom: 16px; }
+ .attention h2 { font-size: 15px; margin: 4px 0; color: #a40e26; } .attention li { margin: 3px 0; }
+ .scroll { overflow-x: auto; }
+ table { border-collapse: collapse; width: 100%; background: #fff; border: 1px solid #d0d7de; }
+ th { background: #eaeef2; text-align: left; padding: 6px 8px; font-size: 12px; border-bottom: 1px solid #d0d7de; }
+ td { padding: 5px 8px; border-bottom: 1px solid #eaeef2; vertical-align: top; }
+ tr.user td { background: #f0f3f6; font-weight: 600; border-top: 2px solid #d0d7de; }
+ tr.bad td { background: #fff5f5; } tr.good td { background: #f4fdf6; }
+</style></head><body>
+<h1>Service account passwords</h1>
+<div class="meta">$(& $Enc $Run.Mode) &middot; $($Run.Started.ToString('yyyy-MM-dd HH:mm:ss')) &middot; script $(& $Enc $Run.Version)$(if ($Sanitize) { ' &middot; names replaced' })</div>
+<div class="banner $Class">$Banner</div>
+<div class="cards">
+
+"@)
+    foreach ($C in $Cards.GetEnumerator()) {
+        $Warn = if ($C.Key -eq 'Failed' -and $C.Value) { ' warn' }
+        [void]$H.Append("<div class=`"card$Warn`"><div class=n>$($C.Value)</div><div class=l>$($C.Key)</div></div>`n")
+    }
+    [void]$H.Append("</div>`n")
+
+    if (@($Run.Attention).Count) {
+        [void]$H.Append("<div class=attention><h2>Needs attention</h2><ul>`n")
+        foreach ($A in $Run.Attention) { [void]$H.Append("<li>$(& $Enc $A)</li>`n") }
+        [void]$H.Append("</ul></div>`n")
+    }
+
+    [void]$H.Append("<div class=scroll><table><thead><tr><th>Server</th><th>Type</th><th>Name</th><th>State</th><th>Result</th></tr></thead><tbody>`n")
+    foreach ($U in $Run.Users) {
+        [void]$H.Append("<tr class=user><td colspan=5>$(& $Enc $U.Name) <span class=small>password: $(& $Enc $U.Password)</span></td></tr>`n")
+        $Mine = @($Items | Where-Object { $_.User -eq $U.Name } | Sort-Object Server, Kind, Name)
+        if (-not $Mine.Count) { [void]$H.Append("<tr><td colspan=5 class=small>not found on any server</td></tr>`n") }
+        foreach ($I in $Mine) {
+            $Row = if ($I.Ok -eq $true) { 'good' } elseif ($I.Ok -eq $false) { 'bad' }
+            $Cells = $I.Server, $I.Kind, "$($I.Path)$($I.Name)", $I.State, $I.Result | ForEach-Object { "<td>$(& $Enc $_)</td>" }
+            [void]$H.Append("<tr class=`"$Row`">$($Cells -join '')</tr>`n")
+        }
+    }
+    [void]$H.Append("</tbody></table></div>`n<p class=small>Servers checked: $(& $Enc (@($Run.Servers) -join ', '))</p>`n</body></html>`n")
+    return $H.ToString()
+}
+
+# ---------------------------------------------------------------------------
+# Run folder, debug bundle, mail
+# ---------------------------------------------------------------------------
+
+# LOCAL_ONLY_real_names and debug_bundle; the bundle is zipped only when the
+# leak check is clean.
+function Write-RunOutput {
+    param([string]$Folder, $Run, [string[]]$Line)
+    $Local = Join-Path $Folder 'LOCAL_ONLY_real_names'
+    $Bundle = Join-Path $Folder 'debug_bundle'
+    foreach ($D in $Local, $Bundle) { New-Item -ItemType Directory -Path $D -Force -WhatIf:$false -Confirm:$false | Out-Null }
+    $Utf8 = New-Object Text.UTF8Encoding($false)
+    $Write = { param($Path, $Text) [IO.File]::WriteAllText($Path, $Text, $Utf8) }
+
+    $Report = Join-Path $Local 'report.html'
+    & $Write $Report (New-HtmlReport -Run $Run)
+    & $Write (Join-Path $Local 'run.log') (($Line -join "`r`n") + "`r`n")
+    & $Write (Join-Path $Bundle 'report.html') (New-HtmlReport -Run $Run -Sanitize)
+    & $Write (Join-Path $Bundle 'run.log') ((@($Line | ForEach-Object { Protect-Text $_ }) -join "`r`n") + "`r`n")
+    $script:Masks.GetEnumerator() | ForEach-Object { [pscustomobject]@{ Alias = $_.Value; RealName = $_.Key } } |
+        Sort-Object Alias, RealName | Export-Csv -LiteralPath (Join-Path $Local 'alias_map.csv') -NoTypeInformation -Encoding UTF8 -WhatIf:$false -Confirm:$false
+
+    # In HTML only the text counts, not the tags and the style sheet
+    $Found = @(foreach ($File in Get-ChildItem -LiteralPath $Bundle -File) {
+        $Text = [IO.File]::ReadAllText($File.FullName)
+        if ($File.Extension -eq '.html') {
+            $Text = [Net.WebUtility]::HtmlDecode(($Text -replace '(?s)<style>.*?</style>', ' ' -replace '</?(!doctype|html|head|body|meta|title|style|h1|h2|div|span|ul|li|p|table|thead|tbody|tr|th|td)\b[^>]*>', ' '))
+            # fixed words of the report itself
+            $Text = $Text -replace 'Service account passwords|Needs attention|Places found|Servers checked', ' '
+        }
+        Find-Leak $Text | ForEach-Object { "$($File.Name): $_" }
+    }) | Sort-Object -Unique
+    $Clean = -not $Found.Count
+    $Check = if ($Clean) { 'CLEAN - no known names, IP addresses, SIDs or passwords found.' } else { "FINDINGS - not zipped:`r`n  " + ($Found -join "`r`n  ") }
+    & $Write (Join-Path $Bundle 'sanitizer_check.txt') "$Check`r`n"
+
+    $Zip = "$($Folder)_debug_bundle.zip"
+    if ($Clean) {
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        [IO.Compression.ZipFile]::CreateFromDirectory($Bundle, $Zip)
+    }
+    return [pscustomobject]@{ Report = $Report; Local = $Local; Bundle = $Bundle; Zip = $(if ($Clean) { $Zip }); Clean = $Clean }
+}
+
+# Mails the bundle files. Returns what happened; never throws.
+function Send-DebugMail {
+    param([hashtable]$Settings, $Output)
+    $Missing = @('MailSmtpServer', 'MailFrom', 'MailTo' | Where-Object { -not $Settings[$_] })
+    if ($Missing.Count) { return "Debug mail NOT sent: $($Missing -join ', ') missing in Set-ServiceAccountPassword.settings.psd1" }
+    if (-not $Output.Clean) { return "Debug mail NOT sent: the leak check found something, see $(Join-Path $Output.Bundle 'sanitizer_check.txt')" }
+    try {
+        $Mail = @{
+            SmtpServer  = "$($Settings.MailSmtpServer)"
+            Port        = if ($Settings.MailPort) { [int]$Settings.MailPort } else { 25 }
+            From        = "$($Settings.MailFrom)"
+            To          = @($Settings.MailTo)
+            Subject     = "Set-ServiceAccountPassword debug $(Split-Path -Leaf (Split-Path -Parent $Output.Bundle))"
+            Body        = 'Report and log with server, user and item names replaced.'
+            Attachments = @(Get-ChildItem -LiteralPath $Output.Bundle -File | ForEach-Object { $_.FullName })
+            ErrorAction = 'Stop'
+        }
+        if ($Settings.MailUseSsl) { $Mail.UseSsl = $true }
+        Send-MailMessage @Mail
+        return "Debug files mailed to $($Mail.To -join ', ') (accepted by $($Mail.SmtpServer))."
+    }
+    catch { return "Debug mail FAILED: $($_.Exception.GetBaseException().Message)" }
 }
 
 if ($FunctionsOnly) { return }
@@ -658,20 +917,59 @@ try {
 }
 catch { Write-Host "WARN  Log file not available ($LogPath): $($_.Exception.Message)" -ForegroundColor Yellow }
 
+$LogLines = New-Object Collections.Generic.List[string]
+$Attention = New-Object Collections.Generic.List[string]
+
+# DEBUG goes to the log files only
 function Write-Log {
-    param([string]$Message, [ValidateSet('INFO', 'WARN', 'ERROR')][string]$Level = 'INFO')
+    param([string]$Message, [ValidateSet('DEBUG', 'INFO', 'WARN', 'ERROR')][string]$Level = 'INFO')
     if ($Level -eq 'INFO') { Write-Host $Message }
-    else { Write-Host "$Level  $Message" -ForegroundColor $(if ($Level -eq 'WARN') { 'Yellow' } else { 'Red' }) }
+    elseif ($Level -ne 'DEBUG') {
+        Write-Host "$Level  $Message" -ForegroundColor $(if ($Level -eq 'WARN') { 'Yellow' } else { 'Red' })
+        $script:Attention.Add($Message)
+    }
+    $Line = '{0}  {1,-5}  {2}' -f (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'), $Level, $Message
+    $script:LogLines.Add($Line)
     if ($script:LogReady) {
-        $Line = '{0}  {1,-5}  {2}' -f (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'), $Level, $Message
         try { Add-Content -LiteralPath $script:LogPath -Value $Line -Encoding UTF8 -WhatIf:$false -Confirm:$false } catch { }
     }
+}
+
+# What the report shows; filled while the script runs
+$Run = @{ Version = $ScriptVersion; Started = Get-Date; Mode = 'START'; ExitCode = 0; Servers = @(); Users = @(); Items = @(); Attention = @() }
+
+# Every end of the script goes through here: report, debug bundle, mail
+function Complete-Run {
+    param([int]$Code)
+    try {
+        $Run.ExitCode = $Code
+        $Run.Attention = @($script:Attention)
+        Write-Log "Exit code $Code" 'DEBUG'
+        $Kind = if ($Run.Mode -like 'REPORT*') { 'REPORT' } elseif ($Run.Mode -like 'UPDATE*') { 'UPDATE' } else { 'CHANGE' }
+        $Folder = Join-Path $ReportDir ('{0:yyyy-MM-dd_HHmmss}_{1}' -f $Run.Started, $Kind)
+        $Output = Write-RunOutput -Folder $Folder -Run $Run -Line $script:LogLines.ToArray()
+        Write-Host ''
+        Write-Host "Report (real names):  $($Output.Report)"
+        if ($Output.Clean) { Write-Host "To share (names replaced):  $($Output.Zip)" -ForegroundColor Green }
+        else { Write-Host "Debug bundle NOT zipped, a name was left in it: $(Join-Path $Output.Bundle 'sanitizer_check.txt')" -ForegroundColor Red }
+        if ($MailDebug) {
+            $Settings = @{}
+            $SettingsPath = Join-Path $PSScriptRoot 'Set-ServiceAccountPassword.settings.psd1'
+            if (Test-Path -LiteralPath $SettingsPath) { $Settings = Import-PowerShellDataFile -LiteralPath $SettingsPath }
+            $Result = Send-DebugMail -Settings $Settings -Output $Output
+            Write-Host $Result
+            [IO.File]::AppendAllText((Join-Path $Output.Local 'debug_mail_result.txt'), "$Result`r`n")
+        }
+        if (-not $NoOpenReport -and [Environment]::UserInteractive) { Invoke-Item -LiteralPath $Output.Report -WhatIf:$false -Confirm:$false }
+    }
+    catch { Write-Host "WARN  Report not written: $($_.Exception.Message)" -ForegroundColor Yellow }
+    exit $Code
 }
 
 function Stop-Script {
     param([string]$Message)
     Write-Log $Message 'ERROR'
-    exit 2
+    Complete-Run 2
 }
 
 # ---------------------------------------------------------------------------
@@ -679,18 +977,34 @@ function Stop-Script {
 # ---------------------------------------------------------------------------
 trap {
     Write-Log "Script error (line $($_.InvocationInfo.ScriptLineNumber)): $($_.Exception.Message)" 'ERROR'
-    exit 2
+    Write-Log "$($_.Exception.GetType().FullName): $($_.ScriptStackTrace)" 'DEBUG'
+    Complete-Run 2
 }
+
+$Mode = if (-not $Apply) { 'REPORT ONLY (add -Apply to change)' } elseif ($UpdateOnly) { 'UPDATE SERVERS from KeePass' } else { 'CHANGE PASSWORDS' }
+$Run.Mode = $Mode
+
+# Names to mask before anything can be logged about them
+Add-MaskName 'adminhost' $env:COMPUTERNAME
+Add-MaskDomain $env:USERDNSDOMAIN
+if ($env:USERDOMAIN -ne $env:COMPUTERNAME) { Add-MaskDomain $env:USERDOMAIN }
+Add-MaskName 'account' "$env:USERDOMAIN\$env:USERNAME", "Users\$env:USERNAME", "Users\$(Split-Path -Leaf $env:USERPROFILE)"
+if ($env:USERNAME -notin 'user', 'admin', 'administrator') { Add-MaskName 'account' $env:USERNAME, "Users\$env:USERNAME" }
+if ($Credential) { Add-MaskUser $Credential.UserName }
+foreach ($Path in $KeePassDatabase, $KeyFile, $CsvPath) { if ($Path) { Add-MaskName 'file' $Path, (Split-Path -Leaf $Path) } }
+Write-Log "PowerShell $($PSVersionTable.PSVersion), $([Environment]::OSVersion.VersionString), parameters: $(($PSBoundParameters.Keys | Sort-Object) -join ' ')" 'DEBUG'
 
 $OuUsers = @(foreach ($Ou in $UserOU) { Get-OuUser -Ou $Ou -Credential $Credential })
 $OuServers = @(foreach ($Ou in $ServerOU) { Get-OuComputer -Ou $Ou -Credential $Credential })
 $UserList = @(Select-UniqueName -Name (@(Read-NameList -Value $Users) + $OuUsers))
 $ServerList = @(Select-UniqueName -Name (@(Read-NameList -Value $Servers) + $OuServers))
+foreach ($N in $UserList) { Add-MaskUser $N }
+foreach ($N in $ServerList) { Add-MaskServer $N }
+$Run.Servers = $ServerList
 if (-not $UserList.Count -or -not $ServerList.Count) { Stop-Script 'Give -Users or -UserOU, and -Servers or -ServerOU (no user or no server was found).' }
 if ($UpdateOnly -and -not $KeePassDatabase) { Stop-Script '-UpdateOnly needs -KeePassDatabase.' }
 if ($Apply -and -not $KeePassDatabase -and -not $CsvPath) { Stop-Script '-Apply needs -KeePassDatabase or -CsvPath, or the new passwords would be lost.' }
 
-$Mode = if (-not $Apply) { 'REPORT ONLY (add -Apply to change)' } elseif ($UpdateOnly) { 'UPDATE SERVERS from KeePass' } else { 'CHANGE PASSWORDS' }
 Write-Log "=== Set-ServiceAccountPassword $ScriptVersion - $Mode"
 Write-Log "$($UserList.Count) user(s), $($ServerList.Count) server(s)"
 if ($UserOU) { Write-Log "Users from AD: $($OuUsers -join ', ')" }
@@ -716,6 +1030,9 @@ foreach ($Name in $UserList) {
 if ($Apply -and $Missing.Count) { Stop-Script "Nothing changed: user(s) not usable: $($Missing -join ', ')" }
 if (-not $Accounts.Count) { Stop-Script 'No user could be looked up.' }
 
+foreach ($A in $Accounts) { Add-MaskUser $A.DomainUser; if ($A.Upn) { Add-MaskUser $A.Upn } }
+$Run.Users = @($Accounts | ForEach-Object { @{ Name = $_.DomainUser; Password = 'not changed' } })
+
 # Changing the account the script itself runs with would cut it off halfway
 $RunAs = if ($Credential) { Get-AccountSid $Credential.UserName } else { [Security.Principal.WindowsIdentity]::GetCurrent().User.Value }
 if ($Apply -and -not $UpdateOnly -and @($Accounts | Where-Object { $_.Sid -eq $RunAs }).Count) {
@@ -724,7 +1041,17 @@ if ($Apply -and -not $UpdateOnly -and @($Accounts | Where-Object { $_.Sid -eq $R
 
 # Find
 Write-Log "Checking $($ServerList.Count) server(s)..."
+$Watch = [Diagnostics.Stopwatch]::StartNew()
 $Scan = Find-AccountUsage -Server $ServerList -Account $Accounts -Credential $Credential
+Write-Log "Scan took $([int]$Watch.Elapsed.TotalSeconds) s: $(@($Scan.Usage).Count) place(s), $(@($Scan.Unreachable).Count) problem(s)" 'DEBUG'
+$KindAlias = @{ Service = 'svc'; AppPool = 'pool'; Task = 'task' }
+foreach ($U in $Scan.Usage) {
+    Add-MaskName $KindAlias[$U.Kind] $U.Name
+    if ($U.Path) { foreach ($Part in ($U.Path -split '\\')) { Add-MaskName 'folder' $Part } }
+    $Result = if ($U.CanUpdate) { 'not changed' } else { 'no stored password - not changed' }
+    $U | Add-Member -NotePropertyMembers @{ Result = $Result; Ok = $null } -Force
+}
+$Run.Items = @($Scan.Usage)
 foreach ($A in $Accounts) {
     Write-Log ''
     Write-Log "##### $($A.DomainUser)"
@@ -743,21 +1070,21 @@ if ($Scan.Unreachable.Count) {
 if (-not $Apply) {
     Write-Log ''
     Write-Log 'Report only - nothing was changed.'
-    if ($Scan.Unreachable.Count) { exit 3 }
-    exit 0
+    if ($Scan.Unreachable.Count) { Complete-Run 3 }
+    Complete-Run 0
 }
 
 # Checks before the first change
 if ($Scan.Unreachable.Count -and -not $IgnoreUnreachable) {
     Write-Log 'Nothing changed: not every server could be checked (-IgnoreUnreachable to continue anyway).' 'ERROR'
-    exit 3
+    Complete-Run 3
 }
 $Updatable = @($Scan.Usage | Where-Object { $_.CanUpdate })
 $Todo = @($Accounts | Where-Object { $Sid = $_.Sid; @($Updatable | Where-Object { $_.Sid -eq $Sid }).Count })
 if (-not $Todo.Count) {
     Write-Log 'Nothing to change.'
-    if ($Scan.Unreachable.Count) { exit 3 }
-    exit 0
+    if ($Scan.Unreachable.Count) { Complete-Run 3 }
+    Complete-Run 0
 }
 
 $Store = $null
@@ -772,7 +1099,7 @@ $Action = if ($UpdateOnly) { 'update the servers with the passwords from KeePass
 if (-not $NoRestart) { $Action += ', restarting services and application pools' }
 if (-not $PSCmdlet.ShouldProcess("$($Todo.Count) user(s): $(($Todo | ForEach-Object { $_.DomainUser }) -join ', ')", $Action)) {
     Write-Log 'Cancelled - nothing was changed.'
-    exit 0
+    Complete-Run 0
 }
 
 # Prove that the stores can be written before any password changes
@@ -786,10 +1113,12 @@ foreach ($A in $Todo) {
     Write-Log ''
     Write-Log "=== $($A.DomainUser)"
     $Mine = @($Updatable | Where-Object { $_.Sid -eq $A.Sid })
+    $State = $Run.Users | Where-Object { $_.Name -eq $A.DomainUser } | Select-Object -First 1
 
     if ($UpdateOnly) {
         $Password = Get-KeePassPassword -Store $Store -UserName $A.DomainUser
         if (-not $Password) {
+            $State.Password = 'none in KeePass - servers not touched'
             $Failures += "$($A.DomainUser): no password in KeePass"
             Write-Log "No password for this user in the KeePass group '$KeePassGroup' - skipped." 'ERROR'
             continue
@@ -802,13 +1131,17 @@ foreach ($A in $Todo) {
         }
         catch { $Valid = $false; Write-Log "Cannot check the password: $($_.Exception.GetBaseException().Message)" 'ERROR' }
         if (-not $Valid) {
+            $State.Password = 'KeePass password not accepted by AD - servers not touched'
             $Failures += "$($A.DomainUser): KeePass password not accepted by AD"
             Write-Log 'AD does not accept the password in KeePass - servers not touched. Run without -UpdateOnly to set a new one.' 'ERROR'
             continue
         }
+        Add-MaskSecret (ConvertTo-PlainText $Password)
+        $State.Password = 'taken from KeePass'
     }
     else {
         $Password = New-AccountPassword -UserName $A.DomainUser
+        Add-MaskSecret (ConvertTo-PlainText $Password)
         $Notes = 'Used on: ' + (($Mine | ForEach-Object { "$($_.Server) $($_.Kind) $($_.Path)$($_.Name)" }) -join '; ')
         $Undo = $null
         # Stored BEFORE the reset, so a password that reached AD is never lost
@@ -820,6 +1153,7 @@ foreach ($A in $Todo) {
         }
         try { $A.Principal.SetPassword((ConvertTo-PlainText $Password)) }
         catch {
+            $State.Password = 'AD reset failed - not changed'
             $Failures += "$($A.DomainUser): AD reset failed"
             Write-Log "AD reset failed, user skipped: $($_.Exception.GetBaseException().Message)" 'ERROR'
             foreach ($Problem in (Undo-NewPassword -Store $Store -Undo $Undo -CsvPath $CsvPath -UserName $A.DomainUser -Status 'NOT APPLIED (AD reset failed)')) {
@@ -827,11 +1161,16 @@ foreach ($A in $Todo) {
             }
             continue
         }
+        $State.Password = 'saved and reset in AD'
         Write-Log 'Password saved and reset in AD.'
     }
 
     foreach ($R in @(Update-AccountUsage -Usage $Mine -UserName $A.DomainUser -Password $Password -Restart (-not $NoRestart) -Credential $Credential)) {
         $Line = '  {0,-20}{1,-9}{2} - {3}' -f $R.Server, $R.Kind, $R.Name, $R.Message
+        foreach ($I in ($Mine | Where-Object { $_.Server -eq $R.Server -and $_.Kind -eq $R.Kind -and $_.Name -eq $R.Name -and $_.Path -eq $R.Path })) {
+            $I.Result = $R.Message
+            $I.Ok = $R.Ok
+        }
         if ($R.Ok) { Write-Log $Line }
         else { Write-Log $Line 'ERROR'; $Failures += "$($A.DomainUser) on $($R.Server): $($R.Kind) $($R.Name)" }
     }
@@ -853,6 +1192,6 @@ if ($Failures.Count) {
 }
 else { Write-Log "Done: $($Todo.Count) user(s)." }
 if ($Failures.Count -and -not $KeePassDatabase) { Write-Log 'Import the CSV into KeePass before any -UpdateOnly run.' 'WARN' }
-if ($Scan.Unreachable.Count) { exit 3 }
-if ($Failures.Count) { exit 1 }
-exit 0
+if ($Scan.Unreachable.Count) { Complete-Run 3 }
+if ($Failures.Count) { Complete-Run 1 }
+Complete-Run 0

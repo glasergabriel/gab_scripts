@@ -147,6 +147,67 @@ Assert 'a plain OU name instead of a distinguished name is refused' $Refused
 $List = @(Select-UniqueName -Name 'SRV01', $null, 'srv01', 'SRV02')
 Assert 'names from a list and an OU are merged without duplicates' (($List -join ',') -eq 'SRV01,SRV02')
 
+# --- masking of names for the debug bundle ---
+Add-MaskServer 'SRV01.contoso.invalid'
+Add-MaskServer 'WEB02'
+Add-MaskUser 'CONTOSO\svc_web'
+Add-MaskUser 'web.service@contoso.invalid'
+Add-MaskName 'task' 'Nightly <Acme> export'
+Add-MaskSecret 'Zz9!secretsecretsecr'
+$In = 'CONTOSO\svc_web on srv01 and SRV01.contoso.invalid, web02; web.service@contoso.invalid; dc7.contoso.invalid; CONTOSO\jsmith; ' +
+    'CN=John Smith,OU=IT,DC=contoso,DC=invalid; 10.20.30.40; S-1-5-21-1-2-3-1001; \\files9\share; other@else.invalid; pw Zz9!secretsecretsecr'
+$Out = Protect-Text $In
+foreach ($Real in 'svc_web', 'srv01', 'web02', 'contoso', 'web.service', 'dc7', 'jsmith', 'John', '10.20.30.40', 'S-1-5-21', 'files9', 'else.invalid', 'secretsecret') {
+    Assert "masked: $Real" ($Out -notmatch [regex]::Escape($Real))
+}
+Assert 'one server keeps one alias in both forms' ([regex]::Matches($Out, '<server-1>').Count -eq 2)
+Assert 'version numbers and other words stay' ((Protect-Text 'PS 5.1.26100.1 on WEB021 at 12:30:45') -eq 'PS 5.1.26100.1 on WEB021 at 12:30:45')
+Assert 'masked text passes the leak check' (@(Find-Leak $Out).Count -eq 0)
+Assert 'the leak check finds a real name' (@(Find-Leak 'error on srv01').Count -eq 1)
+
+# --- HTML report ---
+$Run = @{
+    Version = '9.9.9'; Started = Get-Date; Mode = 'CHANGE PASSWORDS'; ExitCode = 1; Servers = @('SRV01.contoso.invalid', 'WEB02')
+    Users = @(@{ Name = 'CONTOSO\svc_web'; Password = 'reset in AD' })
+    Items = @([pscustomobject]@{ User = 'CONTOSO\svc_web'; Server = 'WEB02'; Kind = 'Task'; Name = 'Nightly <Acme> export'; Path = '\'; State = 'Ready'; Result = 'password not set: WEB02 said no'; Ok = $false })
+    Attention = @('CONTOSO\svc_web on WEB02: Task failed')
+}
+$Html = New-HtmlReport -Run $Run
+Assert 'report shows the real names' ($Html -like '*CONTOSO\svc_web*' -and $Html -like '*WEB02*')
+Assert 'report encodes names' ($Html -like '*Nightly &lt;Acme&gt; export*')
+Assert 'report says attention is required' ($Html -like '*ATTENTION REQUIRED*')
+Assert 'report needs no script and no internet' ($Html -notmatch '<script|https?://')
+$Safe = New-HtmlReport -Run $Run -Sanitize
+Assert 'sanitized report has no real names' ($Safe -notmatch 'svc_web|WEB02|SRV01|contoso|Acme')
+
+# --- run folder, debug bundle and zip ---
+$Dir = Join-Path $env:TEMP ('sap-run-{0}' -f [guid]::NewGuid().ToString('N'))
+try {
+    $Result = Write-RunOutput -Folder $Dir -Run $Run -Line 'INFO  updating CONTOSO\svc_web on WEB02'
+    Assert 'local report written' (Test-Path (Join-Path $Dir 'LOCAL_ONLY_real_names\report.html'))
+    Assert 'alias map written' ((Get-Content -Raw (Join-Path $Dir 'LOCAL_ONLY_real_names\alias_map.csv')) -like '*svc_web*')
+    Assert 'clean bundle is zipped' ($Result.Clean -and (Test-Path $Result.Zip))
+    $Bundle = (Get-ChildItem (Join-Path $Dir 'debug_bundle') -File | ForEach-Object { Get-Content -Raw $_.FullName }) -join "`n"
+    Assert 'bundle has no real names' ($Bundle -notmatch 'svc_web|WEB02|SRV01|contoso|Acme')
+
+    # --- debug mail (Send-MailMessage is replaced here) ---
+    $script:Mail = $null
+    function Send-MailMessage { param($SmtpServer, $Port, $From, $To, $Subject, $Body, $Attachments, [switch]$UseSsl) $script:Mail = $PSBoundParameters }
+    $Settings = @{ MailSmtpServer = 'relay'; MailFrom = 'a@b.invalid'; MailTo = 'c@d.invalid' }
+    $Say = Send-DebugMail -Settings $Settings -Output $Result
+    Assert 'clean bundle is mailed with its files' ($script:Mail.Attachments.Count -eq 3 -and $script:Mail.Port -eq 25)
+    $script:Mail = $null
+    $Say = Send-DebugMail -Settings @{} -Output $Result
+    Assert 'no mail without settings' ($null -eq $script:Mail -and $Say -like '*MailSmtpServer*')
+    $Result.Clean = $false
+    $Say = Send-DebugMail -Settings $Settings -Output $Result
+    Assert 'no mail when the leak check found something' ($null -eq $script:Mail -and $Say -like '*NOT sent*')
+    $Result.Clean = $true
+    function Send-MailMessage { throw 'relay refused' }
+    Assert 'a mail failure is reported, not thrown' ((Send-DebugMail -Settings $Settings -Output $Result) -like '*relay refused*')
+}
+finally { Remove-Item -LiteralPath $Dir, "$Dir`_debug_bundle.zip" -Recurse -Force -ErrorAction SilentlyContinue }
+
 if ($script:Failed) { Write-Host "$script:Failed check(s) failed"; exit 1 }
 Write-Host 'All checks passed'
 exit 0

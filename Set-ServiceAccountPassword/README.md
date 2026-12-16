@@ -65,6 +65,35 @@ in AD or the password store cannot be written. Then, one user at a time:
 A user found on none of the servers is not changed. The script refuses to
 change the account it runs with.
 
+## Report and debug bundle
+
+Every run, also a report-only one, writes a folder under
+`C:\ProgramData\ServiceAccountPassword\Runs` (change with `-ReportDir`):
+
+```
+2026-12-16_1530_CHANGE\
+  LOCAL_ONLY_real_names\    report.html (opens at the end), run.log, alias_map.csv
+  debug_bundle\             report.html, run.log, sanitizer_check.txt - names replaced
+2026-12-16_1530_CHANGE_debug_bundle.zip      <- the only thing to share
+```
+
+In the bundle, servers, users, services, pools, tasks, the domain, addresses,
+SIDs and file paths given on the command line are shown as `<server-1>`,
+`<user-1>` and so on; `alias_map.csv` says which is which. The bundle is checked
+before it is zipped; if a name is left in it, there is no zip and no mail.
+Passwords are in neither folder.
+
+The check knows the names the script has seen. A name that appears only inside
+a Windows error message (a domain controller's short name, a person's display
+name) can stay, so **read `debug_bundle\run.log` once before you share it**.
+
+### Mail the bundle: `-Debug`
+
+Copy `Set-ServiceAccountPassword.settings.example.psd1` to
+`Set-ServiceAccountPassword.settings.psd1`, fill in the mail server and
+addresses, and add `-Debug` to a run. The three bundle files are attached. What
+happened is printed and written to `LOCAL_ONLY_real_names\debug_mail_result.txt`.
+
 ## Parameters
 
 | Parameter | Meaning |
@@ -81,6 +110,9 @@ change the account it runs with.
 | `-NoRestart` | No restarts or recycles |
 | `-IgnoreUnreachable` | Continue although a server could not be checked |
 | `-Credential` | Account for the servers and AD |
+| `-ReportDir` | Where the run folders go |
+| `-NoOpenReport` | Do not open the report at the end |
+| `-Debug` | Mail the debug bundle |
 | `-LogPath` | Default `C:\ProgramData\ServiceAccountPassword\ServiceAccountPassword.log` |
 
 ## CSV import

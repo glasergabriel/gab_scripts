@@ -196,5 +196,31 @@ Assert-That ($R.Rows['sql-01'].Access -match 'SQL 1433 BLOCKED') 'report column 
 $R = Invoke-TestRun 'preflight-app' @{ T_F5DIR = (Join-Path $Work 'f5_pre'); T_APPFAIL = 'web-02'; T_APPFAILBEFORE = '1' } -Extra '' -CsvFile $F5Csv -Before { param($Lock) $null = New-Item -Path (Join-Path $env:T_F5DIR 'web-02') -ItemType Directory -Force; 'ok' | Set-Content -LiteralPath (Join-Path $env:T_F5DIR 'web-02\health.txt') }
 Assert-That ($R.Console -match 'Pre-flight web-01.*F5 health file not found' -and $R.Console -match 'Pre-flight web-02.*app check already fails') 'missing health file and failing app found in the dry run'
 
+Write-Host '=== Power cycle: start checks'
+$VcArg = '-VCenter vc-01.corp.example'
+$R = Invoke-TestRun 'pc-dry' -Extra "-PowerCycle web-01,sql-01 $VcArg"
+Assert-That ($R.Code -eq 0) 'dry run, both VMs found: exit 0' "exit $($R.Code)"
+Assert-That (([regex]::Matches($R.Log, '\[PowerCycle\]\[[^\]]+\] VM [^:]+: PoweredOn, VMware Tools running')).Count -eq 2) 'both VMs checked in vCenter'
+Assert-That ($R.Log -match 'TEST: disconnect') 'disconnected from vCenter at the end'
+Assert-That ($R.Log -notmatch 'vc-01|vm-web-01|vm-sql-01|corp\.example') 'vCenter and VM names sanitized in the debug log'
+$R = Invoke-TestRun 'pc-missing' @{ T_VMMISSING = 'web-01' } -Extra "-Live -Force -PowerCycle web-01 $VcArg"
+Assert-That ($R.Rows['web-01'].Action -eq 'Skipped (power cycle: VM not found in vCenter)') 'VM not found: skipped, says why' $R.Rows['web-01'].Action
+Assert-That ($R.Console -notmatch 'TEST: REBOOT web-01' -and $R.Console -notmatch 'TEST: SHUTDOWN web-01') 'VM not found: not restarted the normal way either'
+Assert-That ($R.Code -eq 3 -and $R.Rows['web-02'].Status -eq 'Rebooted') 'exit 3 (attention); the other servers are rebooted' "exit $($R.Code), web-02 $($R.Rows['web-02'].Status)"
+$R = Invoke-TestRun 'pc-notools' @{ T_VMNOTOOLS = 'web-01' } -Extra "-PowerCycle web-01 $VcArg"
+Assert-That ($R.Rows['web-01'].Action -eq 'Skipped (power cycle: VMware Tools not running (a guest shutdown needs it))') 'Tools not running: skipped, says why' $R.Rows['web-01'].Action
+$R = Invoke-TestRun 'pc-vcfail-live' @{ T_VCENTERFAIL = '1' } -Extra "-Live -Force -PowerCycle web-01 $VcArg"
+Assert-That ($R.Code -ne 0 -and $R.Console -match 'vCenter not reachable' -and $R.Console -notmatch 'TEST: REBOOT') 'live, vCenter not reachable: stops before any change' "exit $($R.Code)"
+$R = Invoke-TestRun 'pc-vcfail-dry' @{ T_VCENTERFAIL = '1' } -Extra "-PowerCycle web-01 $VcArg"
+Assert-That ($R.Rows['web-01'].Action -eq 'Skipped (power cycle: vCenter not reachable)' -and $R.Code -eq 3) 'dry run, vCenter not reachable: shown per server, exit 3' "$($R.Rows['web-01'].Action), exit $($R.Code)"
+$R = Invoke-TestRun 'pc-novc' -Extra '-PowerCycle web-01'
+Assert-That ($R.Code -ne 0 -and $R.Console -match 'needs -VCenter') 'no -VCenter: refused'
+$R = Invoke-TestRun 'pc-unknown' -Extra "-PowerCycle web-01,web-09 $VcArg"
+Assert-That ($R.Code -ne 0 -and $R.Console -match 'not in the CSV: web-09') 'a name not in the CSV: refused, names it'
+$R = Invoke-TestRun 'pc-both' -Extra "-PowerCycle web-01 -PowerCycleAll $VcArg"
+Assert-That ($R.Code -ne 0 -and $R.Console -match 'not both') '-PowerCycle with -PowerCycleAll: refused'
+$R = Invoke-TestRun 'pc-install' -Extra "-InstallOnly -PowerCycleAll $VcArg"
+Assert-That ($R.Code -ne 0 -and $R.Console -match 'never reboots') '-InstallOnly with a power cycle: refused'
+
 if ($global:TestResults.Failed -eq 0) { Remove-Item -LiteralPath $Work -Recurse -Force -ErrorAction SilentlyContinue }
 else { Write-Host "  Test files kept for review: $Work" -ForegroundColor Yellow }

@@ -112,3 +112,18 @@ function Get-AppHealth { param([string]$Server, $St)
 function Get-F5Paths { param([string]$Server)
     $Health = Join-Path $env:T_F5DIR "$(($Server -split '\.')[0])\health.txt"
     [PSCustomObject]@{ Health = $Health; Backup = "$Health.bak"; Leaf = 'health.txt' } }
+
+# Power cycle (VMware) - T_VCENTERFAIL: vCenter refuses the connection;
+# T_VMMISSING / T_VMNOTOOLS: VM not found / VMware Tools not running for
+# matching servers. VM name = vm-<short name> (not the server name: aliased).
+function Connect-VCenter { param([string[]]$Servers)
+    if ($env:T_VCENTERFAIL) { throw 'TEST: vCenter refused' }
+    Write-Log "TEST: connected to $($Servers -join ', ')" 'WARN' }
+function Get-VmInfo { param([string]$Server)
+    $Short = ($Server -split '\.')[0]
+    if ($env:T_VMMISSING -and $Server -like "$($env:T_VMMISSING)*") { return [PSCustomObject]@{ Count = 0; Name = ''; PowerState = ''; ToolsRunning = $false; Vm = $null } }
+    $Tools = -not ($env:T_VMNOTOOLS -and $Server -like "$($env:T_VMNOTOOLS)*")
+    [PSCustomObject]@{ Count = 1; Name = "vm-$Short"; PowerState = 'PoweredOn'; ToolsRunning = $Tools; Vm = "vm-$Short" } }
+function Disconnect-VCenter { Write-Log 'TEST: disconnect' 'WARN' }
+$PowerOffTimeoutSeconds = 3
+$VmPollSeconds          = 1

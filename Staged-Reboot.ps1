@@ -383,6 +383,7 @@ $VmBySrv                   = @{}       # Server -> VM of a picked server (Get-Vm
 $VCenterList               = @()       # -VCenter, split
 $PowerOffTimeoutSeconds    = $PowerOffTimeoutMinutes * 60   # max wait for PoweredOff after the guest shutdown
 $VmPollSeconds             = 10
+$VCenterConnected          = $false    # Connect-VCenter succeeded: Disconnect-VCenter at the end
 $FailBacks                 = [ordered]@{}   # AG -> where it was primary before this run moved it (Add-FailBack)
 $LockRelPath               = 'C$\ProgramData\Staged-Reboot\run.lock'   # run lock marker, under \\<server>\
 $LockStaleHours            = 6         # a marker not refreshed for this long belongs to a dead run
@@ -3439,6 +3440,38 @@ function Get-PowerCycleProblem {
     return ''
 }
 
+# The only functions that call PowerCLI (tests\Stubs.ps1 replaces them).
+# Signed in as the account running this script: no stored password.
+function Connect-VCenter {
+    param([string[]]$Servers)
+    Import-Module VMware.VimAutomation.Core -ErrorAction Stop
+    $null = Set-PowerCLIConfiguration -Scope Session -ParticipateInCeip $false -Confirm:$false -ErrorAction SilentlyContinue
+    $null = Connect-VIServer -Server $Servers -ErrorAction Stop
+}
+
+# The server's VM: by VM name = short server name, else by the guest host name.
+function Get-VmInfo {
+    param([string]$Server)
+    $Short = Get-ShortName $Server
+    $Vms = @(Get-VM -Name $Short -ErrorAction SilentlyContinue)
+    if ($Vms.Count -eq 0) {
+        $Vms = @(Get-VM -ErrorAction SilentlyContinue | Where-Object { $H = "$($_.ExtensionData.Guest.HostName)"; $H -and ($H -eq $Server -or (Get-ShortName $H) -eq $Short) })
+    }
+    $V = if ($Vms.Count -eq 1) { $Vms[0] } else { $null }
+    return [PSCustomObject]@{
+        Count        = $Vms.Count
+        Name         = $(if ($V) { "$($V.Name)" } else { '' })
+        PowerState   = $(if ($V) { "$($V.PowerState)" } else { '' })
+        ToolsRunning = [bool]($V -and "$($V.ExtensionData.Guest.ToolsRunningStatus)" -eq 'guestToolsRunning')
+        Vm           = $V
+    }
+}
+
+function Disconnect-VCenter {
+    try { Disconnect-VIServer -Server * -Force -Confirm:$false -ErrorAction Stop }
+    catch { Write-Log "vCenter disconnect: $(Get-InnermostMessage $_.Exception)" 'DEBUG' -Code 'powercycle.disconnect.error' }
+}
+
 # ------------------------------------------------------------------------------
 # Reboot
 # ------------------------------------------------------------------------------
@@ -3486,6 +3519,11 @@ function Invoke-Wave {
         $St = $State[$Server]
         $Drained = $false
 
+        if ($PowerCycleSkip.ContainsKey($Server)) {
+            $St.Action = "Skipped (power cycle: $($PowerCycleSkip[$Server]))"
+            Write-Log "[PowerCycle][$Server] SKIPPED - $($PowerCycleSkip[$Server]). Not restarted at all: a normal reboot would not apply the VMware change." 'WARN' -Code 'server.skip.powercycle'
+            continue
+        }
         if ($ClusterSkip.ContainsKey($Server)) {
             $St.Action = 'Skipped (SQL cluster check)'
             $St.Error  = $ClusterSkip[$Server]
@@ -3793,7 +3831,7 @@ function Write-HtmlReport {
         & $Add "<tr class=wave><td colspan=$($Cols.Count)>$WaveNo. $(& $Enc $W) <span class=small>($($Members.Count) server$(if ($Members.Count -ne 1) { 's' }))</span>$Tag</td></tr>`n"
         foreach ($Server in $Members) {
             $R   = $ByServer[$Server]
-            $Bad = ($R.Status -in @('Unreachable', 'NOT REBOOTED')) -or ($R.Action -in (@('Error', 'Skipped (reboot state unknown)', 'Skipped (locked by another run)', 'Skipped (wave stopped)', 'Not reached') + $SqlSkipActions + $SccmSkipActions)) -or ($R.Action -match $InstallBadPattern) -or
+            $Bad = ($R.Status -in @('Unreachable', 'NOT REBOOTED')) -or ($R.Action -in (@('Error', 'Skipped (reboot state unknown)', 'Skipped (locked by another run)', 'Skipped (wave stopped)', 'Not reached') + $SqlSkipActions + $SccmSkipActions)) -or ($R.Action -like 'Skipped (power cycle:*') -or ($R.Action -match $InstallBadPattern) -or
                    $R.BuildAttention -or $R.SqlAttention -or ($R.F5State -eq 'DRAINED') -or $R.AppAttention -or ($R.FailBack -match $FailBackBadPattern)
             $RowClass = if ($Bad) { 'bad' } elseif ($R.Status -eq 'Rebooted') { 'good' } else { '' }
             $CheckClass = if ($R.BuildCheck -eq 'OK') { 'ok' } elseif ($R.BuildAttention) { 'badt' } else { 'warnt' }
@@ -3914,6 +3952,7 @@ function Complete-Run {
     }
     Unlock-AllServers
     Stop-ServerChecks
+    if ($script:VCenterConnected) { Disconnect-VCenter }
 
     # Every error PowerShell recorded DURING THIS RUN, including the ones the
     # script handled. Older records (from the console before the run) can hold
@@ -4215,6 +4254,42 @@ try {
         Write-Log "SQL credential given, but this CSV has no SQL_AG waves - not used." 'INFO' -Code 'prereq.sqlcred.unused'
     }
 
+    # --- Power cycle (VMware): vCenter and the picked VMs ---
+    # A picked server that cannot be power-cycled is skipped, never rebooted
+    # the normal way: that would not apply the VMware change it is picked for.
+    if ($PowerCycleSet.Count -gt 0) {
+        foreach ($Vc in $VCenterList) {
+            if (Test-IsIpAddress $Vc) { $null = Register-Alias -Name $Vc -Kind 'SRV' } else { $null = Register-HostAlias -Name $Vc }
+        }
+        $VcError = ''
+        try {
+            Connect-VCenter -Servers $VCenterList
+            $VCenterConnected = $true
+            Write-Log "Power cycle: connected to vCenter $($VCenterList -join ', ')." 'INFO' -Code 'powercycle.connect'
+        } catch {
+            $VcError = Get-InnermostMessage $_.Exception
+        }
+        if ($VcError) {
+            if ($Live) { Stop-Run "Power cycle: vCenter not reachable ($($VCenterList -join ', ')): $VcError. Is PowerCLI installed for Windows PowerShell 5.1, and may this account sign in to vCenter? Nothing was changed." }
+            Write-Log "Power cycle: vCenter not reachable ($($VCenterList -join ', ')): $VcError. A LIVE run will refuse to start." 'WARN' -Code 'powercycle.connect.error'
+            foreach ($S in @($PowerCycleSet.Keys)) { $PowerCycleSkip[$S] = 'vCenter not reachable' }
+        } else {
+            foreach ($S in @($PowerCycleSet.Keys)) {
+                $Vm = $null; $Why = ''
+                try { $Vm = Get-VmInfo -Server $S; $Why = Get-PowerCycleProblem $Vm }
+                catch { $Why = "vCenter lookup failed: $(Get-InnermostMessage $_.Exception)" }
+                if ($Vm -and $Vm.Name -and $Vm.Name -ne (Get-ShortName $S)) { $null = Register-HostAlias -Name $Vm.Name }
+                if ($Why) {
+                    $PowerCycleSkip[$S] = $Why
+                    Write-Log "[PowerCycle][$S] will be SKIPPED, not restarted at all: $Why" 'WARN' -Code 'powercycle.skip'
+                } else {
+                    $VmBySrv[$S] = $Vm.Vm
+                    Write-Log "[PowerCycle][$S] VM $($Vm.Name): $($Vm.PowerState), VMware Tools running." 'INFO' -Code 'powercycle.vm'
+                }
+            }
+        }
+    }
+
     # --- WinRM to a domain without Kerberos (e.g. reached over an external trust) ---
     # Targets with Remote Registry disabled are read through WinRM. Kerberos does
     # not work across an external trust, and WinRM falls back to NTLM only for
@@ -4279,6 +4354,9 @@ try {
         Write-Host "  INSTALL ONLY: this month's update on servers with no SCCM client or a failed SCCM install, when their build is behind. NO reboots."
     } else {
         Write-Host "  Reboot: $(if ($ForceRebootAll) { 'ALL servers (-RebootAll)' } else { 'only servers with a pending reboot' })"
+        if ($PowerCycleSet.Count -gt 0) {
+            Write-Host "  Power cycle (VMware) instead of a reboot: $($PowerCycleSet.Count) server(s) via $($VCenterList -join ', ') - guest shutdown, PoweredOff, power on$(if ($PowerCycleSkip.Count) { "; $($PowerCycleSkip.Count) will be SKIPPED (see above)" })"
+        }
         $AppChecked = @($State.Values | Where-Object { Test-HasAppCheck $_ }).Count
         if ($AppChecked) { Write-Host "  App check after the reboot: $AppChecked server(s) (services / URL, up to $AppCheckMinutes min; an F5 node that fails stays out of the pool)" }
     }
@@ -4744,6 +4822,7 @@ try {
     $SqlSkipped   = @($Summary | Where-Object { $_.Action -in $SqlSkipActions })
     $SccmSkipped  = @($Summary | Where-Object { $_.Action -in $SccmSkipActions })
     $LockSkipped  = @($Summary | Where-Object { $_.Action -eq 'Skipped (locked by another run)' })
+    $PcSkipped    = @($Summary | Where-Object { $_.Action -like 'Skipped (power cycle:*' })
     $AppProblems  = @($Summary | Where-Object { $_.AppAttention -eq $true })
     $WaveStopped  = @($Summary | Where-Object { $_.Action -eq 'Skipped (wave stopped)' })
     $PreFlightBad = if ($DryRun) { @($AccessProblems) } else { @() }   # live: their effects are listed anyway
@@ -4759,7 +4838,7 @@ try {
     $BuildOk      = @($Summary | Where-Object { $_.BuildCheck -eq 'OK' }).Count
     $BuildProblems = @($Summary | Where-Object { $_.BuildAttention -eq $true })
 
-    $NeedsAttention = $AbortReason -or $NotRebooted -or $Unreachable -or $Errors -or $SkipUnknown.Count -or $SqlSkipped.Count -or $SqlStopReason -or $StillDrained.Count -or $SqlProblems.Count -or $BuildProblems.Count -or @($ClusterLayoutProblems).Count -or $SccmSkipped.Count -or $LockSkipped.Count -or $InstallBad.Count -or $AppProblems.Count -or $WaveStopped.Count -or $PreFlightBad.Count -or $FailBackBad.Count
+    $NeedsAttention = $AbortReason -or $NotRebooted -or $Unreachable -or $Errors -or $SkipUnknown.Count -or $SqlSkipped.Count -or $SqlStopReason -or $StillDrained.Count -or $SqlProblems.Count -or $BuildProblems.Count -or @($ClusterLayoutProblems).Count -or $SccmSkipped.Count -or $LockSkipped.Count -or $InstallBad.Count -or $AppProblems.Count -or $WaveStopped.Count -or $PreFlightBad.Count -or $FailBackBad.Count -or $PcSkipped.Count
 
     # Per-server timelines (debug log only)
     foreach ($St in $State.Values) {
@@ -4781,6 +4860,7 @@ try {
     Write-Log "  Skipped (SQL problem)          : $($SqlSkipped.Count)"
     Write-Log "  Skipped (SCCM still installing): $($SccmSkipped.Count)"
     Write-Log "  Skipped (another run on it)    : $($LockSkipped.Count)"
+    if ($PowerCycleSet.Count -gt 0) { Write-Log "  Skipped (power cycle problem)  : $($PcSkipped.Count)" }
     if ($InstallOnly) {
         Write-Log "  Update installed (-InstallOnly): $Installed"
         Write-Log "  Install failed / not finished  : $($InstallBad.Count)"
@@ -4802,6 +4882,9 @@ try {
     $Attention = New-Object System.Collections.Generic.List[string]
     foreach ($S in $BuildProblems) {
         $Attention.Add("Build $($S.Server): $($S.VersionAfter) [$($S.OsName)] $($S.BuildCheck)$(if ($S.ExpectedBuild) { ", expected $($S.ExpectedBuild)" })$(if ($S.SccmAfter) { " | $($S.SccmAfter)" })")
+    }
+    foreach ($S in $PcSkipped) {
+        $Attention.Add("Power cycle $($S.Server): $($S.Action -replace '^Skipped \(power cycle: (.*)\)$', '$1') - NOT restarted at all")
     }
     foreach ($S in $SccmSkipped) {
         $Attention.Add("SCCM $($S.Server): still installing updates, NOT rebooted$(if ($S.Error) { " - $($S.Error)" } elseif ($S.SccmAfter) { " - $($S.SccmAfter)" })")
@@ -4855,6 +4938,7 @@ try {
         'Skipped - SQL problem'      = @{ N = $SqlSkipped.Count; Warn = $true }
         'Skipped - SCCM installing'  = @{ N = $SccmSkipped.Count; Warn = $true }
         'Skipped - other run'        = @{ N = $LockSkipped.Count; Warn = $true }
+        'Skipped - power cycle'      = @{ N = $PcSkipped.Count; Warn = $true }
         'Update installed'           = @{ N = $Installed }
         'Install failed'             = @{ N = $InstallBad.Count; Warn = $true }
         'Errors'                     = @{ N = $Errors; Warn = $true }

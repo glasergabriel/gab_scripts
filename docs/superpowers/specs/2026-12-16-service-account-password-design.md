@@ -66,7 +66,9 @@ skips it).
 
 Then one user at a time:
 
-1. Generate a password (24 characters, letters, digits, safe symbols).
+1. Generate a password: 20 characters, always with upper case, lower case,
+   digits and symbols (safe symbols only), from a cryptographic random source,
+   and not containing the user name.
 2. Save it to KeePass / CSV.
 3. Reset it in AD. If that fails, put the previous KeePass password back and
    skip the user.

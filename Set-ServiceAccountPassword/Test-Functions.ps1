@@ -124,6 +124,29 @@ foreach ($N in 'NOSUCHDOMAIN\other', '.\svc_web', "$env:COMPUTERNAME\svc_web", '
     Assert "no false alarm for: $N" (@(Invoke-Scan $N | Where-Object { $_.Kind -eq 'ScanError' }).Count -eq 0)
 }
 
+# --- servers and users from an OU (the LDAP search is replaced here) ---
+function Search-Directory {
+    param($Domain, $Ou, $Filter, $Property, $Credential)
+    $script:Asked = [pscustomobject]@{ Domain = $Domain; Ou = $Ou; Filter = $Filter }
+    if ($Filter -like '*objectCategory=computer*') {
+        @{ dnshostname = 'srv01.contoso.invalid'; name = 'SRV01' }
+        @{ dnshostname = $null; name = 'SRV02' }
+    }
+    else { @{ samaccountname = 'svc_web' }; @{ samaccountname = 'svc_sql' } }
+}
+$List = @(Get-OuComputer -Ou 'OU=App Servers,DC=contoso,DC=invalid')
+Assert 'OU computers: DNS name, else the computer name' (($List -join ',') -eq 'srv01.contoso.invalid,SRV02')
+Assert 'OU computers: the domain comes from the OU' ($script:Asked.Domain -eq 'contoso.invalid')
+Assert 'OU computers: disabled ones are left out' ($script:Asked.Filter -like '*(!(userAccountControl:1.2.840.113556.1.4.803:=2))*')
+$List = @(Get-OuUser -Ou 'OU=Service Accounts,DC=contoso,DC=invalid')
+Assert 'OU users: qualified with the domain of the OU' (($List -join ',') -eq 'contoso.invalid\svc_web,contoso.invalid\svc_sql')
+Assert 'OU users: enabled users only' ($script:Asked.Filter -like '*objectCategory=person*' -and $script:Asked.Filter -like '*(!(userAccountControl:1.2.840.113556.1.4.803:=2))*')
+$Refused = $false
+try { $null = Get-OuUser -Ou 'Service Accounts' } catch { $Refused = $true }
+Assert 'a plain OU name instead of a distinguished name is refused' $Refused
+$List = @(Select-UniqueName -Name 'SRV01', $null, 'srv01', 'SRV02')
+Assert 'names from a list and an OU are merged without duplicates' (($List -join ',') -eq 'SRV01,SRV02')
+
 if ($script:Failed) { Write-Host "$script:Failed check(s) failed"; exit 1 }
 Write-Host 'All checks passed'
 exit 0

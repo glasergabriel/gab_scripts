@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Set-ServiceAccountPassword.ps1 1.0.0 - finds where domain accounts are used
+    Set-ServiceAccountPassword.ps1 1.1.0 - finds where domain accounts are used
     on a list of servers (services, IIS application pools, scheduled tasks),
     resets their passwords in Active Directory, updates the servers and keeps
     the new passwords in KeePass 2.x.
@@ -24,6 +24,14 @@
 
 .PARAMETER Servers
     Server names, same formats as -Users.
+
+.PARAMETER UserOU
+    Distinguished name of an OU (sub OUs included), in quotes: all its enabled
+    user accounts. Can be used with or instead of -Users.
+
+.PARAMETER ServerOU
+    Distinguished name of an OU (sub OUs included), in quotes: all its enabled
+    computer accounts. Can be used with or instead of -Servers.
 
 .PARAMETER Apply
     Really change the passwords. Asks for confirmation once.
@@ -73,6 +81,10 @@
     Report only.
 
 .EXAMPLE
+    .\Set-ServiceAccountPassword.ps1 -UserOU 'OU=Service Accounts,DC=contoso,DC=com' -ServerOU 'OU=Servers,DC=contoso,DC=com'
+    Report only, users and servers taken from AD.
+
+.EXAMPLE
     .\Set-ServiceAccountPassword.ps1 -Users CONTOSO\svc_web -Servers WEB01 -KeePassDatabase D:\it.kdbx -Apply
 
 .EXAMPLE
@@ -86,6 +98,8 @@
 param(
     [string[]]$Users = @(),
     [string[]]$Servers = @(),
+    [string[]]$UserOU = @(),
+    [string[]]$ServerOU = @(),
     [switch]$Apply,
     [switch]$UpdateOnly,
     [switch]$NoRestart,
@@ -104,7 +118,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '1.0.0'
+$ScriptVersion = '1.1.0'
 
 # ---------------------------------------------------------------------------
 # Input, names, passwords
@@ -121,8 +135,14 @@ function Read-NameList {
         }
         else { $V -split ',' }
     }
+    Select-UniqueName -Name $Names
+}
+
+# Trimmed, without empty names and duplicates (any case), in the given order
+function Select-UniqueName {
+    param([string[]]$Name)
     $Seen = @{}
-    foreach ($N in $Names) {
+    foreach ($N in $Name) {
         $T = "$N".Trim()
         if ($T -and -not $Seen.ContainsKey($T)) { $Seen[$T] = $true; $T }
     }
@@ -342,6 +362,53 @@ function Undo-NewPassword {
 # ---------------------------------------------------------------------------
 # Active Directory
 # ---------------------------------------------------------------------------
+
+# One hashtable of the wanted properties (lower case names) per object in the OU
+function Search-Directory {
+    param([string]$Domain, [string]$Ou, [string]$Filter, [string[]]$Property, [pscredential]$Credential)
+    # A / in the name of an OU has to be escaped in an LDAP path
+    $Arguments = @("LDAP://$Domain/$($Ou -replace '(?<!\\)/', '\/')")
+    if ($Credential) { $Arguments += $Credential.UserName, $Credential.GetNetworkCredential().Password }
+    $Root = New-Object DirectoryServices.DirectoryEntry -ArgumentList $Arguments
+    $Searcher = New-Object DirectoryServices.DirectorySearcher($Root, $Filter, $Property)
+    # Without paging AD stops at 1000 objects
+    $Searcher.PageSize = 500
+    $Found = $Searcher.FindAll()
+    try {
+        foreach ($R in $Found) {
+            $Values = @{}
+            foreach ($P in $Property) { $Values[$P] = if ($R.Properties[$P].Count) { "$($R.Properties[$P][0])" } }
+            $Values
+        }
+    }
+    finally { $Found.Dispose(); $Searcher.Dispose(); $Root.Dispose() }
+}
+
+# DNS name of the domain an OU is in
+function Get-OuDomain {
+    param([string]$Ou)
+    $Parts = @([regex]::Matches($Ou, '(?i)(?<=(^|,)\s*DC=)[^,]+') | ForEach-Object { $_.Value.Trim() })
+    if (-not $Parts.Count) { throw "Not a distinguished name: '$Ou' (expected like 'OU=Servers,DC=contoso,DC=com', in quotes)" }
+    return $Parts -join '.'
+}
+
+# userAccountControl bit 2 = disabled
+$EnabledFilter = '(!(userAccountControl:1.2.840.113556.1.4.803:=2))'
+
+# Names of the enabled computers in an OU and the OUs under it
+function Get-OuComputer {
+    param([string]$Ou, [pscredential]$Credential)
+    Search-Directory -Domain (Get-OuDomain $Ou) -Ou $Ou -Filter "(&(objectCategory=computer)$EnabledFilter)" -Property 'dnshostname', 'name' -Credential $Credential |
+        ForEach-Object { if ($_['dnshostname']) { $_['dnshostname'] } else { $_['name'] } }
+}
+
+# Enabled users in an OU and the OUs under it, as domain\user
+function Get-OuUser {
+    param([string]$Ou, [pscredential]$Credential)
+    $Domain = Get-OuDomain $Ou
+    Search-Directory -Domain $Domain -Ou $Ou -Filter "(&(objectCategory=person)(objectClass=user)$EnabledFilter)" -Property 'samaccountname' -Credential $Credential |
+        ForEach-Object { "$Domain\$($_['samaccountname'])" }
+}
 
 # The AD user for a name; $null when it does not exist. Throws when the domain
 # cannot be asked.
@@ -615,15 +682,19 @@ trap {
     exit 2
 }
 
-$UserList = @(Read-NameList -Value $Users)
-$ServerList = @(Read-NameList -Value $Servers)
-if (-not $UserList.Count -or -not $ServerList.Count) { Stop-Script 'Give -Users and -Servers (names, or a text file with one name per line).' }
+$OuUsers = @(foreach ($Ou in $UserOU) { Get-OuUser -Ou $Ou -Credential $Credential })
+$OuServers = @(foreach ($Ou in $ServerOU) { Get-OuComputer -Ou $Ou -Credential $Credential })
+$UserList = @(Select-UniqueName -Name (@(Read-NameList -Value $Users) + $OuUsers))
+$ServerList = @(Select-UniqueName -Name (@(Read-NameList -Value $Servers) + $OuServers))
+if (-not $UserList.Count -or -not $ServerList.Count) { Stop-Script 'Give -Users or -UserOU, and -Servers or -ServerOU (no user or no server was found).' }
 if ($UpdateOnly -and -not $KeePassDatabase) { Stop-Script '-UpdateOnly needs -KeePassDatabase.' }
 if ($Apply -and -not $KeePassDatabase -and -not $CsvPath) { Stop-Script '-Apply needs -KeePassDatabase or -CsvPath, or the new passwords would be lost.' }
 
 $Mode = if (-not $Apply) { 'REPORT ONLY (add -Apply to change)' } elseif ($UpdateOnly) { 'UPDATE SERVERS from KeePass' } else { 'CHANGE PASSWORDS' }
 Write-Log "=== Set-ServiceAccountPassword $ScriptVersion - $Mode"
 Write-Log "$($UserList.Count) user(s), $($ServerList.Count) server(s)"
+if ($UserOU) { Write-Log "Users from AD: $($OuUsers -join ', ')" }
+if ($ServerOU) { Write-Log "Servers from AD: $($OuServers -join ', ')" }
 
 # Users
 $Accounts = @()

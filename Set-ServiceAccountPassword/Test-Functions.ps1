@@ -93,7 +93,22 @@ $Secure = New-AccountPassword -UserName 'svc1'
 $Text = ConvertTo-PlainText $Secure
 Assert 'current password is accepted' (Test-AccountPassword -Account (New-FakeAccount $Text $false) -Password $Secure)
 Assert 'old password is rejected' (-not (Test-AccountPassword -Account (New-FakeAccount 'other' $false) -Password $Secure))
-Assert 'a locked account is unlocked before the check' (Test-AccountPassword -Account (New-FakeAccount $Text $true) -Password $Secure)
+$Locked = New-FakeAccount $Text $true
+Assert 'unlock reports that it unlocked' ((Unlock-AccountIfLocked -Account $Locked) -eq $true)
+Assert 'after unlocking, the password is accepted' (Test-AccountPassword -Account $Locked -Password $Secure)
+Assert 'unlock reports nothing to do' ((Unlock-AccountIfLocked -Account $Locked) -eq $false)
+
+# --- after a failed AD reset both stores are put right, whichever one fails ---
+function Undo-KeePassPassword { param($Store, $Undo) throw 'kdbx not writable' }
+$Csv = Join-Path $env:TEMP ('sap-test-{0}.csv' -f [guid]::NewGuid().ToString('N'))
+try {
+    Initialize-CsvStore -Path $Csv
+    Add-CsvPassword -Path $Csv -UserName 'CONTOSO\svc1' -Password $Secure -Notes 'n'
+    $Problems = @(Undo-NewPassword -Store 'store' -Undo 'undo-token' -CsvPath $Csv -UserName 'CONTOSO\svc1' -Status 'NOT APPLIED')
+    Assert 'KeePass undo failure is reported' ($Problems.Count -eq 1 -and $Problems[0] -like '*kdbx not writable*')
+    Assert 'the CSV row is still marked' (@(Import-Csv -LiteralPath $Csv)[0].Notes -like 'NOT APPLIED*')
+}
+finally { Remove-Item -LiteralPath $Csv -Force -ErrorAction SilentlyContinue }
 
 # --- a server that cannot translate a listed name must say so ---
 function Invoke-Scan([string]$StartName) {

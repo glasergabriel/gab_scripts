@@ -172,9 +172,7 @@ function New-AccountPassword {
         } until ($Ok)
     }
     finally { $Rng.Dispose() }
-    $Secure = New-Object Security.SecureString
-    foreach ($C in $Text.ToCharArray()) { $Secure.AppendChar($C) }
-    return $Secure
+    return ConvertTo-SecureString -String $Text -AsPlainText -Force
 }
 
 # ---------------------------------------------------------------------------
@@ -200,10 +198,7 @@ function Add-CsvPassword {
     $Row = [pscustomobject]@{
         Title = $UserName; UserName = $UserName; Password = (ConvertTo-PlainText $Password); URL = ''; Notes = $Notes
     }
-    if ((Get-Item -LiteralPath $Path).Length -eq 0) {
-        $Row | Export-Csv -LiteralPath $Path -NoTypeInformation -Encoding UTF8 -WhatIf:$false -Confirm:$false
-    }
-    else { $Row | Export-Csv -LiteralPath $Path -NoTypeInformation -Encoding UTF8 -Append -WhatIf:$false -Confirm:$false }
+    $Row | Export-Csv -LiteralPath $Path -NoTypeInformation -Encoding UTF8 -Append -WhatIf:$false -Confirm:$false
 }
 
 # Puts a status in front of the notes of one user
@@ -310,9 +305,7 @@ function Get-KeePassPassword {
     if (-not $Entry) { return $null }
     $Text = $Entry.Strings.ReadSafe('Password')
     if (-not $Text) { return $null }
-    $Secure = New-Object Security.SecureString
-    foreach ($C in $Text.ToCharArray()) { $Secure.AppendChar($C) }
-    return $Secure
+    return ConvertTo-SecureString -String $Text -AsPlainText -Force
 }
 
 # Saves a new password to KeePass and/or the CSV file, both or neither in
@@ -330,6 +323,20 @@ function Save-NewPassword {
         }
     }
     return $Undo
+}
+
+# Takes back a saved password that did not reach AD. Each store is tried on
+# its own; returns what could not be put right.
+function Undo-NewPassword {
+    param($Store, $Undo, [string]$CsvPath, [string]$UserName, [string]$Status)
+    if ($Undo) {
+        try { Undo-KeePassPassword -Store $Store -Undo $Undo }
+        catch { "KeePass still holds the unused password of $UserName (the old one is in the entry history): $($_.Exception.Message)" }
+    }
+    if ($CsvPath) {
+        try { Set-CsvStatus -Path $CsvPath -UserName $UserName -Status $Status }
+        catch { "Do not import the CSV row of ${UserName}, it could not be marked: $($_.Exception.Message)" }
+    }
 }
 
 # ---------------------------------------------------------------------------
@@ -360,7 +367,6 @@ function Resolve-DomainAccount {
     # Computer and gMSA accounts end with $ and have no password to manage
     if ($Principal.SamAccountName.EndsWith('$')) { throw "Computer or managed service account, not supported: $Name" }
     return [pscustomobject]@{
-        Name       = $Name
         DomainUser = $Principal.Sid.Translate([Security.Principal.NTAccount]).Value
         Sid        = $Principal.Sid.Value
         Upn        = $Principal.UserPrincipalName
@@ -368,12 +374,18 @@ function Resolve-DomainAccount {
     }
 }
 
-# True when AD accepts this password for the account. A locked account is
-# unlocked first: it would refuse the right password too.
+# Unlocks the account if it is locked; True when it was
+function Unlock-AccountIfLocked {
+    param($Account)
+    if (-not $Account.Principal.IsAccountLockedOut()) { return $false }
+    $Account.Principal.UnlockAccount()
+    return $true
+}
+
+# True when AD accepts this password for the account
 function Test-AccountPassword {
     param($Account, [Security.SecureString]$Password)
     $P = $Account.Principal
-    if ($P.IsAccountLockedOut()) { $P.UnlockAccount() }
     return [bool]$P.Context.ValidateCredentials($P.SamAccountName, (ConvertTo-PlainText $Password))
 }
 
@@ -539,8 +551,9 @@ function Find-AccountUsage {
     return [pscustomobject]@{ Usage = $Usage; Unreachable = $Unreachable }
 }
 
-# Updates one user's items, server by server in parallel. Returns one result
-# per item, including the items of servers that did not answer.
+# Updates one user's items, one server after the other, so that servers of one
+# farm do not restart at the same time. Returns one result per item, including
+# the items of servers that did not answer.
 function Update-AccountUsage {
     param([object[]]$Usage, [string]$UserName, [Security.SecureString]$Password, [bool]$Restart, [pscredential]$Credential)
     foreach ($Group in ($Usage | Group-Object Server)) {
@@ -626,7 +639,7 @@ foreach ($Name in $UserList) {
         Write-Log "${Name}: $($_.Exception.Message)" 'WARN'
         $Missing += $Name
         # The report can still look for a name that Windows knows
-        if (-not $Apply -and $Sid) { $Accounts += [pscustomobject]@{ Name = $Name; DomainUser = $Name; Sid = $Sid; Principal = $null } }
+        if (-not $Apply -and $Sid) { $Accounts += [pscustomobject]@{ DomainUser = $Name; Sid = $Sid; Principal = $null } }
     }
 }
 if ($Apply -and $Missing.Count) { Stop-Script "Nothing changed: user(s) not usable: $($Missing -join ', ')" }
@@ -668,7 +681,8 @@ if ($Scan.Unreachable.Count -and -not $IgnoreUnreachable) {
     Write-Log 'Nothing changed: not every server could be checked (-IgnoreUnreachable to continue anyway).' 'ERROR'
     exit 3
 }
-$Todo = @($Accounts | Where-Object { $Sid = $_.Sid; @($Scan.Usage | Where-Object { $_.Sid -eq $Sid -and $_.CanUpdate }).Count })
+$Updatable = @($Scan.Usage | Where-Object { $_.CanUpdate })
+$Todo = @($Accounts | Where-Object { $Sid = $_.Sid; @($Updatable | Where-Object { $_.Sid -eq $Sid }).Count })
 if (-not $Todo.Count) {
     Write-Log 'Nothing to change.'
     if ($Scan.Unreachable.Count) { exit 3 }
@@ -700,7 +714,7 @@ $Failures = @()
 foreach ($A in $Todo) {
     Write-Log ''
     Write-Log "=== $($A.DomainUser)"
-    $Mine = @($Scan.Usage | Where-Object { $_.Sid -eq $A.Sid -and $_.CanUpdate })
+    $Mine = @($Updatable | Where-Object { $_.Sid -eq $A.Sid })
 
     if ($UpdateOnly) {
         $Password = Get-KeePassPassword -Store $Store -UserName $A.DomainUser
@@ -710,7 +724,11 @@ foreach ($A in $Todo) {
             continue
         }
         # An old password on every server would lock the account
-        try { $Valid = Test-AccountPassword -Account $A -Password $Password }
+        try {
+            # A locked account would refuse the right password too
+            if (Unlock-AccountIfLocked -Account $A) { Write-Log 'account was locked out - unlocked' 'WARN' }
+            $Valid = Test-AccountPassword -Account $A -Password $Password
+        }
         catch { $Valid = $false; Write-Log "Cannot check the password: $($_.Exception.GetBaseException().Message)" 'ERROR' }
         if (-not $Valid) {
             $Failures += "$($A.DomainUser): KeePass password not accepted by AD"
@@ -727,15 +745,15 @@ foreach ($A in $Todo) {
             $Undo = Save-NewPassword -Store $Store -CsvPath $CsvPath -UserName $A.DomainUser -Password $Password -Notes $Notes
         }
         catch {
-            Write-Log "Cannot save the password, stopping. Not changed: this user and the ones after it. $($_.Exception.Message)" 'ERROR'
-            exit 2
+            Stop-Script "Cannot save the password, stopping. Not changed: this user and the ones after it. $($_.Exception.Message)"
         }
         try { $A.Principal.SetPassword((ConvertTo-PlainText $Password)) }
         catch {
             $Failures += "$($A.DomainUser): AD reset failed"
             Write-Log "AD reset failed, user skipped: $($_.Exception.GetBaseException().Message)" 'ERROR'
-            if ($Undo) { Undo-KeePassPassword -Store $Store -Undo $Undo }
-            if ($CsvPath) { Set-CsvStatus -Path $CsvPath -UserName $A.DomainUser -Status 'NOT APPLIED (AD reset failed)' }
+            foreach ($Problem in (Undo-NewPassword -Store $Store -Undo $Undo -CsvPath $CsvPath -UserName $A.DomainUser -Status 'NOT APPLIED (AD reset failed)')) {
+                Write-Log $Problem 'ERROR'
+            }
             continue
         }
         Write-Log 'Password saved and reset in AD.'
@@ -749,7 +767,7 @@ foreach ($A in $Todo) {
 
     # An instance still using the old password may have locked the account
     try {
-        if ($A.Principal.IsAccountLockedOut()) { $A.Principal.UnlockAccount(); Write-Log '  account was locked out - unlocked' 'WARN' }
+        if (Unlock-AccountIfLocked -Account $A) { Write-Log '  account was locked out - unlocked' 'WARN' }
     }
     catch { Write-Log "  could not check or unlock the account: $($_.Exception.Message)" 'WARN' }
 }

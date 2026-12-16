@@ -156,6 +156,26 @@ Assert 'ignored by UPN' ([bool](Find-ExcludedName -Name $Name, 'web.service@cont
 Assert 'a similar name is not ignored' (-not (Find-ExcludedName -Name $Name -Exclude 'svc_we', 'svc_web2'))
 Assert 'nothing to ignore' (-not (Find-ExcludedName -Name $Name -Exclude @()))
 
+# --- report-only run: what -Apply would do ---
+function New-Place($Kind, $State, $CanUpdate) { [pscustomobject]@{ Kind = $Kind; State = $State; CanUpdate = $CanUpdate } }
+Assert 'running service: set and restart' ((Get-PlannedAction (New-Place 'Service' 'Running' $true) $true) -eq 'would set the password and restart')
+Assert 'stopped service: set only' ((Get-PlannedAction (New-Place 'Service' 'Stopped' $true) $true) -eq 'would set the password')
+Assert 'started pool: set and recycle' ((Get-PlannedAction (New-Place 'AppPool' 'Started' $true) $true) -eq 'would set the password and recycle')
+Assert '-NoRestart: set only' ((Get-PlannedAction (New-Place 'AppPool' 'Started' $true) $false) -eq 'would set the password')
+Assert 'task without stored password stays' ((Get-PlannedAction (New-Place 'Task' 'Ready' $false) $true) -like 'no stored password*')
+$Dir = Join-Path $env:TEMP ('sap-run-{0}' -f [guid]::NewGuid().ToString('N'))
+try {
+    $Preview = @{ Version = '9'; Started = Get-Date; Mode = 'REPORT ONLY'; ExitCode = 0; Servers = @(); Users = @(); Items = @(); Attention = @()
+        Preview = @(@{ Name = 'CONTOSO\svc_demo'; Notes = 'Used on: X' }) }
+    $Result = Write-RunOutput -Folder $Dir -Run $Preview -Line 'x'
+    $Row = @(Import-Csv (Join-Path $Dir 'LOCAL_ONLY_real_names\passwords_PREVIEW.csv'))[0]
+    Assert 'preview file has the KeePass columns' (($Row.PSObject.Properties.Name -join ',') -eq 'Title,UserName,Password,URL,Notes')
+    Assert 'preview password is 20 characters and marked DEMO' ($Row.Password.Length -eq 20 -and $Row.Password -like 'DEMO-*')
+    Assert 'preview notes say it is not set' ($Row.Notes -like 'DEMO, not set in AD*')
+    Assert 'preview file is not in the bundle' (-not (Test-Path (Join-Path $Dir 'debug_bundle\passwords_PREVIEW.csv')) -and $Result.Clean)
+}
+finally { Remove-Item -LiteralPath $Dir, "$Dir`_debug_bundle.zip" -Recurse -Force -ErrorAction SilentlyContinue }
+
 # --- masking of names for the debug bundle ---
 Add-MaskServer 'SRV01.contoso.invalid'
 Add-MaskServer 'WEB02'

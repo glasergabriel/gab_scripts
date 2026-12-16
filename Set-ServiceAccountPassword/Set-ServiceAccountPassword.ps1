@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Set-ServiceAccountPassword.ps1 1.3.0 - finds where domain accounts are used
+    Set-ServiceAccountPassword.ps1 1.4.0 - finds where domain accounts are used
     on a list of servers (services, IIS application pools, scheduled tasks),
     resets their passwords in Active Directory, updates the servers and keeps
     the new passwords in KeePass 2.x.
@@ -10,7 +10,10 @@
     to the domain and PowerShell remoting (WinRM) with admin rights on the
     servers. The ActiveDirectory module is not needed.
 
-    WITHOUT -Apply THE SCRIPT ONLY REPORTS where each user is used.
+    WITHOUT -Apply THE SCRIPT ONLY REPORTS: where each user is used, what -Apply
+    would change in AD and on the servers, and a sample password file
+    (passwords_PREVIEW.csv in the run folder) with DEMO passwords that are set
+    nowhere.
 
     With -Apply, one user at a time: generate a 20 character password, save it
     to KeePass and/or a CSV file, reset it in AD, update the services, pools
@@ -138,7 +141,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '1.3.0'
+$ScriptVersion = '1.4.0'
 $MailDebug = [bool]$PSBoundParameters['Debug']
 $DebugPreference = 'SilentlyContinue'
 
@@ -874,6 +877,17 @@ function Write-RunOutput {
     $Utf8 = New-Object Text.UTF8Encoding($false)
     $Write = { param($Path, $Text) [IO.File]::WriteAllText($Path, $Text, $Utf8) }
 
+    # A sample of the password file, only in the local folder. The passwords are
+    # made up and marked, so that they cannot be mistaken for real ones.
+    if (@($Run.Preview).Count) {
+        $Rows = foreach ($P in $Run.Preview) {
+            $Demo = 'DEMO-' + (ConvertTo-PlainText (New-AccountPassword -UserName $P.Name)).Substring(5)
+            Add-MaskSecret $Demo
+            [pscustomobject]@{ Title = $P.Name; UserName = $P.Name; Password = $Demo; URL = ''; Notes = "DEMO, not set in AD - $($P.Notes)" }
+        }
+        $Rows | Export-Csv -LiteralPath (Join-Path $Local 'passwords_PREVIEW.csv') -NoTypeInformation -Encoding UTF8 -WhatIf:$false -Confirm:$false
+    }
+
     $Report = Join-Path $Local 'report.html'
     & $Write $Report (New-HtmlReport -Run $Run)
     & $Write (Join-Path $Local 'run.log') (($Line -join "`r`n") + "`r`n")
@@ -934,6 +948,15 @@ function Format-UsageLine {
     return "  $($Server.PadRight($Width)) $($Kind.PadRight(8)) $Text"
 }
 
+# What -Apply would do with one place; the same rules as $UpdateScript
+function Get-PlannedAction {
+    param($Item, [bool]$Restart)
+    if (-not $Item.CanUpdate) { return 'no stored password - would not be changed' }
+    if ($Restart -and $Item.Kind -eq 'Service' -and $Item.State -eq 'Running') { return 'would set the password and restart' }
+    if ($Restart -and $Item.Kind -eq 'AppPool' -and $Item.State -eq 'Started') { return 'would set the password and recycle' }
+    return 'would set the password'
+}
+
 if ($FunctionsOnly) { return }
 
 # ---------------------------------------------------------------------------
@@ -967,7 +990,7 @@ function Write-Log {
 }
 
 # What the report shows; filled while the script runs
-$Run = @{ Version = $ScriptVersion; Started = Get-Date; Mode = 'START'; ExitCode = 0; Servers = @(); Users = @(); Items = @(); Attention = @(); Ignored = @() }
+$Run = @{ Version = $ScriptVersion; Started = Get-Date; Mode = 'START'; ExitCode = 0; Servers = @(); Users = @(); Items = @(); Attention = @(); Ignored = @(); Preview = @() }
 
 # Every end of the script goes through here: report, debug bundle, mail
 function Complete-Run {
@@ -981,6 +1004,7 @@ function Complete-Run {
         $Output = Write-RunOutput -Folder $Folder -Run $Run -Line $script:LogLines.ToArray()
         Write-Host ''
         Write-Host "Report (real names):  $($Output.Report)"
+        if ($Run.Preview.Count) { Write-Host "Sample password file (DEMO passwords):  $(Join-Path $Output.Local 'passwords_PREVIEW.csv')" }
         if ($Output.Clean) { Write-Host "To share (names replaced):  $($Output.Zip)" -ForegroundColor Green }
         else { Write-Host "Debug bundle NOT zipped, a name was left in it: $(Join-Path $Output.Bundle 'sanitizer_check.txt')" -ForegroundColor Red }
         if ($MailDebug) {
@@ -1117,6 +1141,37 @@ if ($Scan.Unreachable.Count) {
 
 if (-not $Apply) {
     Write-Log ''
+    Write-Log '=== What -Apply would do (nothing is done now)'
+    $Resets = 0
+    $Places = 0
+    foreach ($A in $Accounts) {
+        $State = $Run.Users | Where-Object { $_.Name -eq $A.DomainUser } | Select-Object -First 1
+        $Mine = @($Scan.Usage | Where-Object { $_.Sid -eq $A.Sid } | Sort-Object Server, Kind, Name)
+        foreach ($U in $Mine) { $U.Result = Get-PlannedAction -Item $U -Restart (-not $NoRestart) }
+        $Change = @($Mine | Where-Object { $_.CanUpdate })
+        Write-Log ''
+        if (-not $Change.Count) {
+            $Why = if ($Mine.Count) { 'no place with a stored password' } else { 'not found on any server' }
+            Write-Log "$($A.DomainUser): password NOT changed ($Why)"
+            continue
+        }
+        if ($UpdateOnly) {
+            $State.Password = 'would be taken from KeePass'
+            Write-Log "$($A.DomainUser): WOULD take the password from KeePass, no AD reset, then:"
+        }
+        else {
+            $State.Password = 'would be reset in AD'
+            Write-Log "$($A.DomainUser): WOULD reset the password in AD (new, 20 characters) and save it, then:"
+            $Run.Preview += @{ Name = $A.DomainUser; Notes = 'Used on: ' + (($Change | ForEach-Object { "$($_.Server) $($_.Kind) $($_.Path)$($_.Name)" }) -join '; ') }
+            if ($A.Sid -eq $RunAs) { Write-Log "$($A.DomainUser) is the account this script runs with: -Apply would stop." 'WARN' }
+        }
+        foreach ($U in $Change) { Write-Log (Format-UsageLine -Server $U.Server -Width $Width -Kind $U.Kind -Text "$($U.Path)$($U.Name) - $($U.Result)") }
+        $Resets++
+        $Places += $Change.Count
+    }
+    Write-Log ''
+    Write-Log "With -Apply: $Resets user(s) and $Places place(s) would be changed."
+    if ($Scan.Unreachable.Count -and -not $IgnoreUnreachable) { Write-Log '-Apply would stop now: not every server could be checked.' 'WARN' }
     Write-Log 'Report only - nothing was changed.'
     if ($Scan.Unreachable.Count) { Complete-Run 3 }
     Complete-Run 0

@@ -75,7 +75,8 @@ Every run, also a report-only one, writes a folder under
 
 ```
 2026-12-16_1530_CHANGE\
-  LOCAL_ONLY_real_names\    report.html (opens at the end), run.log, alias_map.csv
+  LOCAL_ONLY_real_names\    report.html (opens at the end), run.log, alias_map.csv,
+                            passwords_PREVIEW.csv (report-only runs)
   debug_bundle\             report.html, run.log, sanitizer_check.txt - names replaced
 2026-12-16_1530_CHANGE_debug_bundle.zip      <- the only thing to share
 ```
@@ -96,6 +97,12 @@ Copy `Set-ServiceAccountPassword.settings.example.psd1` to
 `Set-ServiceAccountPassword.settings.psd1`, fill in the mail server and
 addresses, and add `-Debug` to a run. The three bundle files are attached. What
 happened is printed and written to `LOCAL_ONLY_real_names\debug_mail_result.txt`.
+
+A run without `-Apply` ends with **what `-Apply` would do**: which passwords
+would be reset in AD and what happens on each server. `passwords_PREVIEW.csv`
+shows how the password file will look; its passwords start with `DEMO-` and are
+set nowhere. Do not import it. The script does not test in advance that you are
+allowed to reset these passwords.
 
 ## Parameters
 

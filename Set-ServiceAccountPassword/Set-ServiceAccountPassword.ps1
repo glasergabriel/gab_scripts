@@ -315,6 +315,23 @@ function Get-KeePassPassword {
     return $Secure
 }
 
+# Saves a new password to KeePass and/or the CSV file, both or neither in
+# KeePass: if the CSV fails, the KeePass entry is put back, so that it never
+# holds a password that AD does not have. Returns what Undo needs.
+function Save-NewPassword {
+    param($Store, [string]$CsvPath, [string]$UserName, [Security.SecureString]$Password, [string]$Notes)
+    $Undo = $null
+    if ($Store) { $Undo = Set-KeePassPassword -Store $Store -UserName $UserName -Password $Password -Notes $Notes }
+    if ($CsvPath) {
+        try { Add-CsvPassword -Path $CsvPath -UserName $UserName -Password $Password -Notes $Notes }
+        catch {
+            if ($Undo) { Undo-KeePassPassword -Store $Store -Undo $Undo }
+            throw
+        }
+    }
+    return $Undo
+}
+
 # ---------------------------------------------------------------------------
 # Active Directory
 # ---------------------------------------------------------------------------
@@ -346,8 +363,18 @@ function Resolve-DomainAccount {
         Name       = $Name
         DomainUser = $Principal.Sid.Translate([Security.Principal.NTAccount]).Value
         Sid        = $Principal.Sid.Value
+        Upn        = $Principal.UserPrincipalName
         Principal  = $Principal
     }
+}
+
+# True when AD accepts this password for the account. A locked account is
+# unlocked first: it would refuse the right password too.
+function Test-AccountPassword {
+    param($Account, [Security.SecureString]$Password)
+    $P = $Account.Principal
+    if ($P.IsAccountLockedOut()) { $P.UnlockAccount() }
+    return [bool]$P.Context.ValidateCredentials($P.SamAccountName, (ConvertTo-PlainText $Password))
 }
 
 # ---------------------------------------------------------------------------
@@ -357,16 +384,27 @@ function Resolve-DomainAccount {
 # Returns one object per place where one of the SIDs is used, one ScanError
 # object per part that could not be read, and a final Done object.
 $ScanScript = {
-    param([string[]]$Sid, [string]$SidFunction)
+    param([string[]]$Sid, [string]$SidFunction, [string[]]$AccountName)
     $ErrorActionPreference = 'Stop'
     $GetSid = [scriptblock]::Create($SidFunction)
+    # A listed account that this server cannot translate (DC not reachable,
+    # broken trust) must not be skipped silently
+    $Unresolved = @{}
+    function Find-Sid([string]$Name) {
+        $Found = & $GetSid $Name
+        if (-not $Found -and $Name -and -not $Name.StartsWith('.\') -and $Name -notlike "$env:COMPUTERNAME\*") {
+            $Short = (($Name -split '\\')[-1] -split '@')[0]
+            if ($AccountName -contains $Name -or $AccountName -contains $Short) { $Unresolved[$Name] = $true }
+        }
+        return $Found
+    }
     function New-Usage($Kind, $Sid, $Name, $Path, $State, $CanUpdate) {
         [pscustomobject]@{ Kind = $Kind; Sid = $Sid; Name = $Name; Path = $Path; State = "$State"; CanUpdate = [bool]$CanUpdate }
     }
 
     try {
         foreach ($S in Get-CimInstance -ClassName Win32_Service) {
-            $Found = & $GetSid $S.StartName
+            $Found = Find-Sid $S.StartName
             if ($Found -and $Sid -contains $Found) { New-Usage 'Service' $Found $S.Name '' $S.State $true }
         }
     }
@@ -378,7 +416,7 @@ $ScanScript = {
             Import-Module WebAdministration
             foreach ($P in Get-ChildItem IIS:\AppPools) {
                 if ("$($P.processModel.identityType)" -ne 'SpecificUser') { continue }
-                $Found = & $GetSid $P.processModel.userName
+                $Found = Find-Sid $P.processModel.userName
                 if ($Found -and $Sid -contains $Found) { New-Usage 'AppPool' $Found $P.Name '' $P.state $true }
             }
         }
@@ -393,7 +431,7 @@ $ScanScript = {
             # a local account of the same name (Principal.UserId often has no domain)
             try { $Xml = [xml](Export-ScheduledTask -TaskName $T.TaskName -TaskPath $T.TaskPath); $User = "$($Xml.Task.Principals.Principal.UserId)" }
             catch { }
-            $Found = & $GetSid $User
+            $Found = Find-Sid $User
             if ($Found -and $Sid -contains $Found) {
                 $HasPassword = "$($T.Principal.LogonType)" -in 'Password', 'InteractiveOrPassword'
                 New-Usage 'Task' $Found $T.TaskName $T.TaskPath $T.State $HasPassword
@@ -402,6 +440,7 @@ $ScanScript = {
     }
     catch { New-Usage 'ScanError' '' 'scheduled tasks' '' "$($_.Exception.Message)" $false }
 
+    foreach ($N in $Unresolved.Keys) { New-Usage 'ScanError' '' "account $N" '' 'the name cannot be resolved on this server' $false }
     New-Usage 'Done' '' '' '' '' $false
 }
 
@@ -464,10 +503,16 @@ $UpdateScript = {
 # Scans all servers in parallel
 function Find-AccountUsage {
     param([string[]]$Server, [object[]]$Account, [pscredential]$Credential)
+    # Short names and UPNs, to recognise an account a server cannot translate
+    $Names = @(foreach ($A in $Account) {
+        $A.DomainUser
+        (($A.DomainUser -split '\\')[-1] -split '@')[0]
+        if ($A.Upn) { $A.Upn; ($A.Upn -split '@')[0] }
+    })
     $Invoke = @{
         ComputerName = $Server
         ScriptBlock  = $ScanScript
-        ArgumentList = @($Account | ForEach-Object { $_.Sid }), ${function:Get-AccountSid}.ToString()
+        ArgumentList = @($Account | ForEach-Object { $_.Sid }), ${function:Get-AccountSid}.ToString(), $Names
         ErrorAction  = 'SilentlyContinue'
         ErrorVariable = 'ScanErrors'
     }
@@ -664,6 +709,14 @@ foreach ($A in $Todo) {
             Write-Log "No password for this user in the KeePass group '$KeePassGroup' - skipped." 'ERROR'
             continue
         }
+        # An old password on every server would lock the account
+        try { $Valid = Test-AccountPassword -Account $A -Password $Password }
+        catch { $Valid = $false; Write-Log "Cannot check the password: $($_.Exception.GetBaseException().Message)" 'ERROR' }
+        if (-not $Valid) {
+            $Failures += "$($A.DomainUser): KeePass password not accepted by AD"
+            Write-Log 'AD does not accept the password in KeePass - servers not touched. Run without -UpdateOnly to set a new one.' 'ERROR'
+            continue
+        }
     }
     else {
         $Password = New-AccountPassword -UserName $A.DomainUser
@@ -671,8 +724,7 @@ foreach ($A in $Todo) {
         $Undo = $null
         # Stored BEFORE the reset, so a password that reached AD is never lost
         try {
-            if ($Store) { $Undo = Set-KeePassPassword -Store $Store -UserName $A.DomainUser -Password $Password -Notes $Notes }
-            if ($CsvPath) { Add-CsvPassword -Path $CsvPath -UserName $A.DomainUser -Password $Password -Notes $Notes }
+            $Undo = Save-NewPassword -Store $Store -CsvPath $CsvPath -UserName $A.DomainUser -Password $Password -Notes $Notes
         }
         catch {
             Write-Log "Cannot save the password, stopping. Not changed: this user and the ones after it. $($_.Exception.Message)" 'ERROR'
@@ -711,6 +763,7 @@ if ($Failures.Count) {
     Write-Log 'Fix the cause, then run again with -Apply -UpdateOnly -KeePassDatabase <file> (for a failed AD reset: without -UpdateOnly).'
 }
 else { Write-Log "Done: $($Todo.Count) user(s)." }
+if ($Failures.Count -and -not $KeePassDatabase) { Write-Log 'Import the CSV into KeePass before any -UpdateOnly run.' 'WARN' }
 if ($Scan.Unreachable.Count) { exit 3 }
 if ($Failures.Count) { exit 1 }
 exit 0

@@ -79,7 +79,10 @@ Password, URL, Notes`. Then delete the CSV file.
 ## If something fails
 
 The summary lists what was not updated. Fix the cause and run again with
-`-Apply -UpdateOnly -KeePassDatabase <file>`: it reuses the saved password.
+`-Apply -UpdateOnly -KeePassDatabase <file>`: it reuses the saved password. The script first
+asks AD whether that password is the current one, and leaves the servers alone
+if it is not. It updates and restarts every place the user is found, so narrow
+`-Servers` to the failed ones if you do not want the others restarted again.
 With `-CsvPath` only, import the CSV first, or run a normal `-Apply` again,
 which makes a new password. A server that was skipped with
 `-IgnoreUnreachable` needs an `-UpdateOnly` run later.

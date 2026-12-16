@@ -62,6 +62,53 @@ try {
 }
 finally { Remove-Item -LiteralPath $Csv -Force -ErrorAction SilentlyContinue }
 
+# --- a CSV that cannot be written must not leave KeePass ahead of AD ---
+# (KeePass is not needed: its two write functions are replaced here)
+$script:Undone = $false
+function Set-KeePassPassword { param($Store, $UserName, $Password, $Notes) 'undo-token' }
+function Undo-KeePassPassword { param($Store, $Undo) $script:Undone = ($Undo -eq 'undo-token') }
+$Csv = Join-Path $env:TEMP ('sap-test-{0}.csv' -f [guid]::NewGuid().ToString('N'))
+try {
+    Initialize-CsvStore -Path $Csv
+    $Lock = [IO.File]::Open($Csv, 'Open', 'ReadWrite', 'None')
+    $Threw = $false
+    try { $null = Save-NewPassword -Store 'store' -CsvPath $Csv -UserName 'CONTOSO\svc1' -Password (New-AccountPassword -UserName 'svc1') -Notes 'n' }
+    catch { $Threw = $true }
+    finally { $Lock.Dispose() }
+    Assert 'locked CSV: saving fails and the KeePass entry is put back' ($Threw -and $script:Undone)
+}
+finally { Remove-Item -LiteralPath $Csv -Force -ErrorAction SilentlyContinue }
+
+# --- -UpdateOnly only pushes a password that AD accepts ---
+function New-FakeAccount([string]$Current, [bool]$Locked) {
+    $Context = [pscustomobject]@{ Current = $Current; Principal = $null }
+    $Principal = [pscustomobject]@{ SamAccountName = 'svc1'; Context = $Context; Locked = $Locked }
+    $Context.Principal = $Principal
+    $Context | Add-Member ScriptMethod ValidateCredentials { param($u, $p) (-not $this.Principal.Locked) -and $p -ceq $this.Current }
+    $Principal | Add-Member ScriptMethod IsAccountLockedOut { $this.Locked }
+    $Principal | Add-Member ScriptMethod UnlockAccount { $this.Locked = $false }
+    [pscustomobject]@{ Principal = $Principal }
+}
+$Secure = New-AccountPassword -UserName 'svc1'
+$Text = ConvertTo-PlainText $Secure
+Assert 'current password is accepted' (Test-AccountPassword -Account (New-FakeAccount $Text $false) -Password $Secure)
+Assert 'old password is rejected' (-not (Test-AccountPassword -Account (New-FakeAccount 'other' $false) -Password $Secure))
+Assert 'a locked account is unlocked before the check' (Test-AccountPassword -Account (New-FakeAccount $Text $true) -Password $Secure)
+
+# --- a server that cannot translate a listed name must say so ---
+function Invoke-Scan([string]$StartName) {
+    function Get-CimInstance { param($ClassName) [pscustomobject]@{ Name = 'svcA'; StartName = $StartName; State = 'Running' } }
+    function Get-Service { param($Name) }
+    function Get-ScheduledTask { }
+    & $ScanScript -Sid 'S-1-5-21-1-2-3-1000' -SidFunction ${function:Get-AccountSid}.ToString() -AccountName 'svc_web', 'web.service@contoso.invalid'
+}
+foreach ($N in 'NOSUCHDOMAIN\svc_web', 'svc_web@nosuch.invalid', 'web.service@contoso.invalid') {
+    Assert "unresolved listed account is reported: $N" (@(Invoke-Scan $N | Where-Object { $_.Kind -eq 'ScanError' }).Count -eq 1)
+}
+foreach ($N in 'NOSUCHDOMAIN\other', '.\svc_web', "$env:COMPUTERNAME\svc_web", 'LocalSystem') {
+    Assert "no false alarm for: $N" (@(Invoke-Scan $N | Where-Object { $_.Kind -eq 'ScanError' }).Count -eq 0)
+}
+
 if ($script:Failed) { Write-Host "$script:Failed check(s) failed"; exit 1 }
 Write-Host 'All checks passed'
 exit 0

@@ -41,6 +41,9 @@ Instead of the two text files, give an OU (its sub OUs are included):
 .\Set-ServiceAccountPassword.ps1 -UserOU 'OU=Service Accounts,DC=contoso,DC=com' -ServerOU 'OU=Servers,DC=contoso,DC=com'
 ```
 
+To leave users out, add `-ExcludeUsers svc_backup,svc_sql` or
+`-ExcludeUsers .\ignore.txt`. A name there that matches no user is reported.
+
 Only enabled accounts are taken, and the report starts with their names. With
 `-Apply`, every user from the OU that is found on a server gets a new password,
 so read the report first. An enabled computer account of a machine that no
@@ -99,6 +102,7 @@ happened is printed and written to `LOCAL_ONLY_real_names\debug_mail_result.txt`
 | Parameter | Meaning |
 |-----------|---------|
 | `-Users`, `-Servers` | Names separated by commas, or a text file |
+| `-ExcludeUsers` | Users to leave alone (commas or a text file), domain not needed |
 | `-UserOU`, `-ServerOU` | Distinguished name of an OU, in quotes: its enabled users / computers |
 | `-Apply` | Really change (asks once) |
 | `-KeePassDatabase` | `.kdbx` to write into |

@@ -147,6 +147,15 @@ Assert 'a plain OU name instead of a distinguished name is refused' $Refused
 $List = @(Select-UniqueName -Name 'SRV01', $null, 'srv01', 'SRV02')
 Assert 'names from a list and an OU are merged without duplicates' (($List -join ',') -eq 'SRV01,SRV02')
 
+# --- users to ignore ---
+$Name = 'contoso.invalid\svc_web'
+foreach ($E in 'svc_web', 'SVC_WEB', 'CONTOSO\svc_web', 'svc_web@contoso.invalid') {
+    Assert "ignored when written as: $E" ([bool](Find-ExcludedName -Name $Name -Exclude 'other', $E))
+}
+Assert 'ignored by UPN' ([bool](Find-ExcludedName -Name $Name, 'web.service@contoso.invalid' -Exclude 'web.service@contoso.invalid'))
+Assert 'a similar name is not ignored' (-not (Find-ExcludedName -Name $Name -Exclude 'svc_we', 'svc_web2'))
+Assert 'nothing to ignore' (-not (Find-ExcludedName -Name $Name -Exclude @()))
+
 # --- masking of names for the debug bundle ---
 Add-MaskServer 'SRV01.contoso.invalid'
 Add-MaskServer 'WEB02'

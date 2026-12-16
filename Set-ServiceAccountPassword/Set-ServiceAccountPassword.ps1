@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Set-ServiceAccountPassword.ps1 1.2.1 - finds where domain accounts are used
+    Set-ServiceAccountPassword.ps1 1.3.0 - finds where domain accounts are used
     on a list of servers (services, IIS application pools, scheduled tasks),
     resets their passwords in Active Directory, updates the servers and keeps
     the new passwords in KeePass 2.x.
@@ -32,6 +32,10 @@
 .PARAMETER ServerOU
     Distinguished name of an OU (sub OUs included), in quotes: all its enabled
     computer accounts. Can be used with or instead of -Servers.
+
+.PARAMETER ExcludeUsers
+    Users to leave alone, from -Users or -UserOU: names separated by commas, or
+    a text file. The domain part is not needed.
 
 .PARAMETER Apply
     Really change the passwords. Asks for confirmation once.
@@ -113,6 +117,7 @@ param(
     [string[]]$Servers = @(),
     [string[]]$UserOU = @(),
     [string[]]$ServerOU = @(),
+    [string[]]$ExcludeUsers = @(),
     [switch]$Apply,
     [switch]$UpdateOnly,
     [switch]$NoRestart,
@@ -133,7 +138,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '1.2.1'
+$ScriptVersion = '1.3.0'
 $MailDebug = [bool]$PSBoundParameters['Debug']
 $DebugPreference = 'SilentlyContinue'
 
@@ -425,6 +430,17 @@ function Get-OuUser {
     $Domain = Get-OuDomain $Ou
     Search-Directory -Domain $Domain -Ou $Ou -Filter "(&(objectCategory=person)(objectClass=user)$EnabledFilter)" -Property 'samaccountname' -Credential $Credential |
         ForEach-Object { "$Domain\$($_['samaccountname'])" }
+}
+
+# The entries of -ExcludeUsers that mean this account. Compared without the
+# domain: DOMAIN\name, name@domain and name are the same user.
+function Find-ExcludedName {
+    param([string[]]$Name, [string[]]$Exclude)
+    $Keys = { param($N) $N; ($N -split '\\')[-1]; (($N -split '\\')[-1] -split '@')[0] }
+    $Mine = @($Name | Where-Object { $_ } | ForEach-Object { & $Keys $_ })
+    foreach ($E in $Exclude) {
+        if (@(& $Keys $E | Where-Object { $Mine -contains $_ }).Count) { $E }
+    }
 }
 
 # The AD user for a name; $null when it does not exist. Throws when the domain
@@ -840,7 +856,7 @@ function New-HtmlReport {
             [void]$H.Append("<tr class=`"$Row`">$($Cells -join '')</tr>`n")
         }
     }
-    [void]$H.Append("</tbody></table></div>`n<p class=small>Servers checked: $(& $Enc (@($Run.Servers) -join ', '))</p>`n</body></html>`n")
+    [void]$H.Append("</tbody></table></div>`n$(if (@($Run.Ignored).Count) { "<p class=small>Ignored users: $(& $Enc (@($Run.Ignored) -join ', '))</p>`n" })<p class=small>Servers checked: $(& $Enc (@($Run.Servers) -join ', '))</p>`n</body></html>`n")
     return $H.ToString()
 }
 
@@ -872,7 +888,7 @@ function Write-RunOutput {
         if ($File.Extension -eq '.html') {
             $Text = [Net.WebUtility]::HtmlDecode(($Text -replace '(?s)<style>.*?</style>', ' ' -replace '</?(!doctype|html|head|body|meta|title|style|h1|h2|div|span|ul|li|p|table|thead|tbody|tr|th|td)\b[^>]*>', ' '))
             # fixed words of the report itself
-            $Text = $Text -replace 'Service account passwords|Needs attention|Places found|Servers checked', ' '
+            $Text = $Text -replace 'Service account passwords|Needs attention|Places found|Servers checked|Ignored users', ' '
         }
         Find-Leak $Text | ForEach-Object { "$($File.Name): $_" }
     }) | Sort-Object -Unique
@@ -951,7 +967,7 @@ function Write-Log {
 }
 
 # What the report shows; filled while the script runs
-$Run = @{ Version = $ScriptVersion; Started = Get-Date; Mode = 'START'; ExitCode = 0; Servers = @(); Users = @(); Items = @(); Attention = @() }
+$Run = @{ Version = $ScriptVersion; Started = Get-Date; Mode = 'START'; ExitCode = 0; Servers = @(); Users = @(); Items = @(); Attention = @(); Ignored = @() }
 
 # Every end of the script goes through here: report, debug bundle, mail
 function Complete-Run {
@@ -1013,7 +1029,8 @@ $OuUsers = @(foreach ($Ou in $UserOU) { Get-OuUser -Ou $Ou -Credential $Credenti
 $OuServers = @(foreach ($Ou in $ServerOU) { Get-OuComputer -Ou $Ou -Credential $Credential })
 $UserList = @(Select-UniqueName -Name (@(Read-NameList -Value $Users) + $OuUsers))
 $ServerList = @(Select-UniqueName -Name (@(Read-NameList -Value $Servers) + $OuServers))
-foreach ($N in $UserList) { Add-MaskUser $N }
+$Excluded = @(Read-NameList -Value $ExcludeUsers)
+foreach ($N in @($UserList) + $Excluded) { Add-MaskUser $N }
 foreach ($N in $ServerList) { Add-MaskServer $N }
 $Run.Servers = $ServerList
 if (-not $UserList.Count -or -not $ServerList.Count) { Stop-Script 'Give -Users or -UserOU, and -Servers or -ServerOU (no user or no server was found).' }
@@ -1026,6 +1043,12 @@ if ($UserOU) { Write-Log "Users from AD: $($OuUsers -join ', ')" }
 if ($ServerOU) { Write-Log "Servers from AD: $($OuServers -join ', ')" }
 
 # Users
+$Ignored = @()
+$Used = @()
+$UserList = @(foreach ($Name in $UserList) {
+    $Hit = @(Find-ExcludedName -Name $Name -Exclude $Excluded)
+    if ($Hit.Count) { $Ignored += $Name; $Used += $Hit } else { $Name }
+})
 $Accounts = @()
 $Missing = @()
 foreach ($Name in $UserList) {
@@ -1042,8 +1065,17 @@ foreach ($Name in $UserList) {
         if (-not $Apply -and $Sid) { $Accounts += [pscustomobject]@{ DomainUser = $Name; Sid = $Sid; Principal = $null } }
     }
 }
+# Again with what AD says: an entry can be the UPN of a listed account
+$Accounts = @(foreach ($A in $Accounts) {
+    $Hit = @(Find-ExcludedName -Name $A.DomainUser, $A.Upn -Exclude $Excluded)
+    if ($Hit.Count) { $Ignored += $A.DomainUser; $Used += $Hit; Add-MaskUser $A.DomainUser } else { $A }
+})
+if ($Ignored.Count) { Write-Log "Ignored (-ExcludeUsers): $($Ignored -join ', ')" }
+# A typing mistake here would change a password that was meant to stay
+foreach ($E in ($Excluded | Where-Object { $Used -notcontains $_ })) { Write-Log "-ExcludeUsers: '$E' matches none of the users" 'WARN' }
+$Run.Ignored = $Ignored
 if ($Apply -and $Missing.Count) { Stop-Script "Nothing changed: user(s) not usable: $($Missing -join ', ')" }
-if (-not $Accounts.Count) { Stop-Script 'No user could be looked up.' }
+if (-not $Accounts.Count) { Stop-Script 'No user left: all are ignored or none could be looked up.' }
 
 foreach ($A in $Accounts) { Add-MaskUser $A.DomainUser; if ($A.Upn) { Add-MaskUser $A.Upn } }
 $Run.Users = @($Accounts | ForEach-Object { @{ Name = $_.DomainUser; Password = 'not changed' } })

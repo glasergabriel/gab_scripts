@@ -17,7 +17,12 @@ Collects vSphere and in-guest data about the "Virtual Machine UEFI Secure Boot P
 .\Get-SecureBootPKReport.ps1 -VMName <name> -Detailed -Action 'before power cycle'
 ```
 
-`-Detailed` adds vCenter power-on, vMotion and reconfigure events plus deeper guest data: unknown devices, driver store, setupapi and Tools log lines, VBS services and Code Integrity events.
+`-Detailed` adds vCenter event history plus deeper guest data: unknown devices, driver store, setupapi and Tools log lines, VBS services and Code Integrity events.
+
+- `VCEvents`: the last 20 power, reset, migrate and reconfigure events and tasks from the past 30 days. Reconfigures list which settings changed (names only) and `VbsEnabled=True/False` when VBS was toggled.
+- `VCEventTypes`: every event type vCenter logged for the VM in that window, with counts.
+
+vCenter times (`HostBootTime`, `VMPowerOnTime`, `VCEvents`) are UTC with a `Z` suffix. Guest times are guest local time; `GuestUtcOffset` gives the offset in hours.
 
 `-Action` labels the run. Rerun after each step to build a timeline.
 

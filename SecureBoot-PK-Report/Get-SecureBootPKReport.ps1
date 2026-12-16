@@ -75,6 +75,7 @@ if($e){$r.LastEvent="$($e[0].Id) $($e[0].TimeCreated.ToString('s'))"
  $f=$e | Where-Object Id -eq 1808 | Select-Object -Last 1; if($f){$r.First1808=$f.TimeCreated.ToString('s')}}
 $r.VBSStatus=(Get-CimInstance -Namespace root\Microsoft\Windows\DeviceGuard Win32_DeviceGuard).VirtualizationBasedSecurityStatus
 $r.BitLockerC="$((Get-BitLockerVolume -MountPoint $env:SystemDrive).ProtectionStatus)"
+$r.UtcOffset=[TimeZoneInfo]::Local.GetUtcOffset((Get-Date)).TotalHours
 '##'+($r|ConvertTo-Json -Compress)
 '@
 
@@ -106,8 +107,38 @@ function Invoke-GuestJson($vm, $text) {
     return $null
 }
 
-$eventTypes = @('VmPoweredOnEvent','DrsVmPoweredOnEvent','VmPoweredOffEvent','VmGuestShutdownEvent','VmGuestRebootEvent',
-                'VmMigratedEvent','DrsVmMigratedEvent','VmReconfiguredEvent')
+$eventTypes = @('VmPoweredOnEvent','DrsVmPoweredOnEvent','VmStartingEvent','VmPoweredOffEvent','VmStoppingEvent',
+                'VmResettingEvent','VmGuestShutdownEvent','VmGuestRebootEvent','VmMigratedEvent','DrsVmMigratedEvent',
+                'VmRelocatedEvent','VmReconfiguredEvent')
+# Power, migrate and reconfigure tasks, matched on Info.DescriptionId (e.g. VirtualMachine.powerOn, Datacenter.powerOnVm)
+$taskPattern = 'powerOn|powerOff|reset|shutdownGuest|rebootGuest|reconfigure|relocate|migrate'
+
+# vCenter times as UTC with a Z suffix. Unspecified kinds are left as they are, without a Z.
+function Format-UtcTime($t) {
+    if (-not $t) { return '' }
+    $d = [datetime]$t
+    if ($d.Kind -eq [DateTimeKind]::Unspecified) { return $d.ToString('s') }
+    return $d.ToUniversalTime().ToString('s') + 'Z'
+}
+
+# One event as "time label host". Reconfigures list which ConfigSpec properties changed (names only, no values),
+# plus VbsEnabled when it was set. Tasks show as Task:<operation>. No user names or VM names.
+function Format-VCEvent($e) {
+    $type = $e.GetType().Name
+    $label = $type -replace 'Event$',''
+    if ($type -eq 'TaskEvent') { $label = 'Task:' + ($e.Info.DescriptionId -replace '^.*\.','') }
+    if ($type -eq 'VmReconfiguredEvent' -and $e.ConfigSpec) {
+        $cs = $e.ConfigSpec
+        $changed = @($cs.PSObject.Properties | Where-Object {
+            $_.Name -notin 'ChangeVersion','DynamicType','DynamicProperty' -and $null -ne $_.Value -and "$($_.Value)" -ne ''
+        } | ForEach-Object { $_.Name })
+        if ($cs.Flags -and $null -ne $cs.Flags.VbsEnabled) { $changed += "VbsEnabled=$($cs.Flags.VbsEnabled)" }
+        $label += '[' + ($changed -join ',') + ']'
+    }
+    $hostName = ''
+    if ($e.Host) { $hostName = Get-HostAlias $e.Host.Name }
+    return ('{0} {1} {2}' -f (Format-UtcTime $e.CreatedTime), $label, $hostName).Trim()
+}
 
 $vms = if ($VMName) { Get-VM -Name $VMName } else { Get-VM }
 $i = 0
@@ -135,14 +166,19 @@ $report = foreach ($vm in $vms) {
 
     # vCenter event history (aliases only)
     $vcEvents = ''
+    $vcEventTypes = ''
     if ($Detailed -and $secureBoot) {
         try {
-            $evs = Get-VIEvent -Entity $vm -Start (Get-Date).AddDays(-30) -MaxSamples 2000 -ErrorAction Stop |
-                Where-Object { $eventTypes -contains $_.GetType().Name } |
-                Sort-Object CreatedTime | Select-Object -Last 12
-            $vcEvents = (@($evs) | ForEach-Object {
-                '{0} {1} {2}' -f $_.CreatedTime.ToString('s'), ($_.GetType().Name -replace 'Event$',''), (Get-HostAlias $_.Host.Name)
-            }) -join '; '
+            $all = @(Get-VIEvent -Entity $vm -Start (Get-Date).AddDays(-30) -MaxSamples 2000 -ErrorAction Stop)
+            $evs = $all | Where-Object {
+                    ($eventTypes -contains $_.GetType().Name) -or
+                    ($_.GetType().Name -eq 'TaskEvent' -and $_.Info.DescriptionId -match $taskPattern)
+                } | Sort-Object CreatedTime | Select-Object -Last 20
+            $vcEvents = (@($evs) | ForEach-Object { Format-VCEvent $_ }) -join '; '
+            # Every event type vCenter logged in the window, with counts, to spot power events under other names
+            $vcEventTypes = (@($all) | Group-Object { $_.GetType().Name } | Sort-Object Count -Descending |
+                ForEach-Object { "$($_.Name)=$($_.Count)" }) -join ';'
+            if ($all.Count -ge 2000) { $vcEventTypes += ' (2000 cap hit: oldest events missing)' }
         } catch { $vcEvents = 'Event query failed' }
     }
 
@@ -197,8 +233,8 @@ $report = foreach ($vm in $vms) {
         VCenter          = "$($vc.Version) build $($vc.Build)"
         ESXiHost         = $hostAliasName
         ESXi             = "$($esx.Version) build $($esx.Build)"
-        HostBootTime     = $hostBoot
-        VMPowerOnTime    = $vmBoot
+        HostBootTime     = Format-UtcTime $hostBoot
+        VMPowerOnTime    = Format-UtcTime $vmBoot
         PoweredOnAfterHostBoot = $afterBoot
         HWVersion        = $hw
         Firmware         = $x.Config.Firmware
@@ -223,6 +259,8 @@ $report = foreach ($vm in $vms) {
         BitLockerC       = $g.BitLockerC
         Elevated         = $g.Elevated
         VCEvents         = $vcEvents
+        VCEventTypes     = $vcEventTypes
+        GuestUtcOffset   = $g.UtcOffset
         GuestLastBoot    = $g2.GuestLastBoot
         NotOkDevices     = $g2.NotOkDevices
         FirmwareDevices  = $g2.FirmwareDevices
@@ -238,8 +276,23 @@ $report = foreach ($vm in $vms) {
 }
 
 $report | Export-Csv -Path $OutFile -NoTypeInformation -Encoding UTF8
-$report | Where-Object { $_.SecureBoot -eq $true } |
-    Export-Csv -Path '.\SecureBootPK_history.csv' -Append -NoTypeInformation -Encoding UTF8
+# History: append, but if the columns changed since the file was started, rewrite it with all columns
+# (Export-Csv -Append would drop or reject the new columns).
+$histPath = '.\SecureBootPK_history.csv'
+$newRows = @($report | Where-Object { $_.SecureBoot -eq $true })
+if ($newRows.Count) {
+    $cols = @($newRows[0].PSObject.Properties.Name)
+    $old = @()
+    if (Test-Path $histPath) { $old = @(Import-Csv $histPath) }
+    $oldCols = @()
+    if ($old.Count) { $oldCols = @($old[0].PSObject.Properties.Name) }
+    if ($old.Count -and (Compare-Object $oldCols $cols)) {
+        $cols += @($oldCols | Where-Object { $cols -notcontains $_ })
+        @(@($old) + $newRows) | Select-Object $cols | Export-Csv -Path $histPath -NoTypeInformation -Encoding UTF8
+    } else {
+        $newRows | Export-Csv -Path $histPath -Append -NoTypeInformation -Encoding UTF8
+    }
+}
 $report | Group-Object NextStep | Sort-Object Count -Descending | Format-Table Count, Name -AutoSize
 
 $keyOut = @()

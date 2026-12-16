@@ -4,6 +4,10 @@ Newest first. The version is the date and time of the InfraPortal commit it
 was built from. Each version has a tag (infraportal-v<version>) and a
 release with the script attached.
 
+## 2026.12.16.1553 (commit bf70043)
+
+- Windows Update: power cycle VMware VMs instead of rebooting them (engine 2.22.0)
+
 ## 2026.12.14.1715 (commit e1acdaa)
 
 - Windows Update: engine 2.21.0 (pending reboot is not the update while SCCM still lists it)

@@ -496,7 +496,7 @@ foreach ($Tk in $Tasks) {
 Write-Part 'BY HAND (reboot, install, write a file or need a password - see test-plan.txt)'
 foreach ($M in @('D4  first live install on ONE server', 'D5  reboot it with the normal run',
                  'E1  service names and URL by hand', 'E4  first live F5 wave', 'F1  two non-critical servers live', 'F3  SQL_AG wave live',
-                 'F4  the full monthly run', 'G2  create the gMSA + task', 'G4  LIVE task')) {
+                 'F4  the full monthly run', 'G2  create the gMSA + task', 'G4  LIVE task', 'J2  first power cycle (VMware)')) {
     Write-Host "  $M" -ForegroundColor Gray
 }
 

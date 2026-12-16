@@ -1,4 +1,4 @@
-# Staged-Reboot.ps1 - version 2.21.0   (keep in sync with $ScriptVersion below)
+# Staged-Reboot.ps1 - version 2.22.0   (keep in sync with $ScriptVersion below)
 
 <#
 .SYNOPSIS
@@ -130,6 +130,26 @@
     files). Only servers whose build is behind the expected build and that
     have no update waiting for a reboot. Without -Live: dry run (shows who
     would get it). With -Live: type INSTALL, or -Force.
+
+.PARAMETER PowerCycle
+    VMware: power-cycle these servers (names from the CSV, comma list)
+    instead of restarting Windows: guest shutdown through VMware Tools, wait
+    until vCenter reports PoweredOff, power on. For VMware changes that only
+    apply at a power-on (VM hardware compatibility, Secure Boot certificates
+    of Broadcom KB 423893, EVC). A picked server gets it even without a
+    pending reboot. Never a hard power-off. A server that cannot be
+    power-cycled (VM not found, not on, VMware Tools not running) is skipped,
+    not rebooted the normal way. Needs -VCenter. Readme section 6e.
+
+.PARAMETER PowerCycleAll
+    The same for every server in the CSV.
+
+.PARAMETER VCenter
+    vCenter server(s) of the VMs (comma list). Signed in as the account
+    running the script (no stored password). PowerCLI must be installed.
+
+.PARAMETER PowerOffTimeoutMinutes
+    Max wait for PoweredOff after the guest shutdown. Default 30 (5-120).
 
 .PARAMETER LogLevel
     Detail written to the debug bundle (the console always shows Info):
@@ -328,7 +348,7 @@ $ConfirmPreference     = "None"
 # stops at this record, so only this run's errors reach the debug log.
 $ErrorMarker = if ($Error.Count -gt 0) { $Error[0] } else { $null }
 
-$ScriptVersion = '2.21.0'
+$ScriptVersion = '2.22.0'
 
 # >>> EXECUTION SETTINGS (from parameters - see Get-Help .\Staged-Reboot.ps1 -Full) <<<
 $DryRun         = -not $Live           # no -Live = simulate only, NOTHING is changed on servers

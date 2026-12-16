@@ -1,8 +1,9 @@
 ==============================================================================
  TODO - open tasks, started after the dry runs of 2026-12-03
  (Staged-Reboot 2.13.0, Update-ExpectedBuilds 1.6.0)
- Last updated 2026-12-14 (Staged-Reboot 2.21.0, Update-ExpectedBuilds
- 1.10.0): InfraPortal UI (tasks 12, 13), first live SQL_AG run (14).
+ Last updated 2026-12-16 (Staged-Reboot 2.22.0, Update-ExpectedBuilds
+ 1.10.0): InfraPortal UI (tasks 12, 13), first live SQL_AG run (14),
+ power cycle for VMware changes (15).
 ==============================================================================
 Server names below are the aliases from the debug log (SRV-xx). The real
 names are in the local report of that run:
@@ -365,6 +366,15 @@ each node. Fixed in 2.19.0: the hang on the drain (offline quorum witness
       content (CAS.log, DataTransferService.log). Since 2.21.0 the run
       says "KBx WaitInstall in SCCM (not installed yet)" + ATTENTION
       instead of "reboot pending" / -InstallOnly SUCCESS.
+
+
+------------------------------------------------------------------------------
+15. Power cycle instead of reboot (VMware, 2.22.0)                  [NEW]
+------------------------------------------------------------------------------
+For VM hardware compatibility, Broadcom KB 423893 and EVC changes.
+  [ ] PowerCLI for Windows PowerShell 5.1 on the admin host (AllUsers)
+  [ ] vCenter: AD sign-in + power on/off role for the admins and the gMSA
+  [ ] test-plan J1-J4
 
 
 ------------------------------------------------------------------------------

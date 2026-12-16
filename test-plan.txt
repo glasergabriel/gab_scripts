@@ -1,11 +1,12 @@
 ==============================================================================
- TEST PLAN - Staged-Reboot 2.21.0 / Update-ExpectedBuilds 1.10.0
+ TEST PLAN - Staged-Reboot 2.22.0 / Update-ExpectedBuilds 1.10.0
  What to test on the real servers, in this order, with examples.
 ==============================================================================
 How to use it
   * Do the parts in order: A once per admin host, then B-C the day before a
     run, D-H when you get to them. I = the same through InfraPortal's
-    Windows Update app (readme section 6d).
+    Windows Update app (readme section 6d). J = power cycle (VMware,
+    readme section 6e).
   * Every test says: DO (the command), EXPECT (what a pass looks like) and
     IF NOT (what to check, or what to send).
   * The examples use placeholders: web-01, sql-01, SERVER.FQDN,
@@ -481,6 +482,34 @@ I8. History and debug bundle
   DO      History tab; download the run's debug bundle and open it.
   EXPECT  One line per server. The zip has aliases only (SRV-xx), no real
           server name, domain or IP.
+
+
+------------------------------------------------------------------------------
+J. POWER CYCLE INSTEAD OF REBOOT (VMware, readme section 6e)
+------------------------------------------------------------------------------
+J1. Dry run with one VM
+  DO      .\Staged-Reboot.ps1 -CsvPath <csv> -PowerCycle web-01 -VCenter <vcenter>
+  EXPECT  "[PowerCycle][web-01] VM ...: PoweredOn, VMware Tools running",
+          "[DRY-RUN][PowerCycle]" in its wave, exit 0.
+  IF NOT  vCenter not reachable -> PowerCLI missing for Windows PowerShell
+          5.1, no AD sign-in to vCenter, or an untrusted certificate
+          (readme 6e, Needs). VM not found -> the VM name is not the
+          server's short name and the guest host name does not match.
+J2. LIVE on one non-critical VM with a VMware change prepared
+  DO      Prepare the change in vCenter (e.g. schedule the compatibility
+          upgrade), then the same with -Live.
+  EXPECT  Action "Power-cycled", RebootMethod PowerCycle, boot verified;
+          in vCenter the change is applied.
+J3. One SQL_AG node
+  DO      -PowerCycle <one sql node> -Live, someone watching.
+  EXPECT  AG failover, pause, power cycle, resume, HEALTHY, fail back - as
+          a normal reboot, Action "Power-cycled".
+J4. From the portal
+  DO      Settings: the environment's vCenter. New run (dry run first),
+          Power cycle: Selected, one server.
+  EXPECT  Same as J1 and J2, now as the gMSA.
+  IF NOT  vCenter refuses the gMSA -> the role / AD sign-in for
+          DOMAIN\gmsa-reboot$ in vCenter.
 
 
 RESULTS (fill in)

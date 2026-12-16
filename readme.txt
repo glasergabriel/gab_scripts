@@ -1,5 +1,5 @@
 ==============================================================================
- Staged-Reboot.ps1  -  version 2.21.0
+ Staged-Reboot.ps1  -  version 2.22.0
  Monthly Windows Update automation: staged, verified reboot of servers in
  waves, with F5 drain, SQL Server Always On maintenance, a check that the
  latest build is installed, and sanitized debug logging.
@@ -16,6 +16,7 @@ CONTENTS
   6b. Installing the update where SCCM does not (-InstallOnly)
   6c. Servers not in the domain (Invoke-LocalUpdate.ps1)
   6d. Running it from InfraPortal (web UI)
+  6e. Power cycle instead of reboot (VMware)
   7.  What happens in each wave type
   7a. Build check - is the latest update installed?
   7b. App check after the reboot
@@ -289,6 +290,13 @@ the top shows every wave in run order with its servers.
                                  SCCM) on servers SCCM does not patch.
                                  NO reboots. See section 6b. With -Live:
                                  type INSTALL, or -Force.
+  -PowerCycle <servers>          VMware: power-cycle these servers (comma
+                                 list) instead of restarting Windows. See
+                                 section 6e. Needs -VCenter.
+  -PowerCycleAll                 The same for every server in the CSV.
+  -VCenter <servers>             vCenter server(s) of those VMs.
+  -PowerOffTimeoutMinutes <n>    Max wait for PoweredOff after the guest
+                                 shutdown. Default 30 (5-120).
   -LogLevel Info|Debug|Trace     Detail in the debug bundle. Default Trace.
                                    Info  - same lines as the console
                                    Debug - + timings, server/SQL/cluster
@@ -652,6 +660,63 @@ Never on the portal host
     portal's deploy. The portal's deploy ships the engine files.
   * The portal host in a wave plan (same rule as the admin host,
     section 3).
+
+
+------------------------------------------------------------------------------
+6e. POWER CYCLE INSTEAD OF REBOOT (VMWARE)
+------------------------------------------------------------------------------
+Some VMware changes only take effect when the VM is powered off and on
+again; a restart from inside Windows keeps the VM process on the host
+running and does not apply them:
+  * a VM hardware compatibility upgrade (newer virtual hardware version)
+  * the Secure Boot certificate update (Broadcom KB 423893)
+  * an EVC change (new CPU feature level of the cluster)
+Prepare the change in vCenter first (schedule the upgrade, set EVC, ...).
+The script only power-cycles; it never changes the VM itself.
+
+How
+  .\Staged-Reboot.ps1 -CsvPath <csv> -PowerCycle web-01,sql-01 -VCenter vc01.corp.example
+  .\Staged-Reboot.ps1 -CsvPath <csv> -PowerCycleAll -VCenter vc01.corp.example -Live
+  The picked servers get, in their wave and with everything else of the
+  wave (SCCM check, run lock, SQL failover, F5 drain, verification, app
+  check, fail back):
+    1. guest shutdown through VMware Tools
+    2. wait until vCenter reports PoweredOff (up to
+       -PowerOffTimeoutMinutes, default 30 - Windows may install the
+       update during the shutdown)
+    3. power on, then the normal reboot verification
+  A picked server is power-cycled even without a pending reboot.
+  One-at-a-time waves (SQL_AG, F5_Drain): node by node, as for a reboot.
+  Other waves: the picked servers are shut down together and each is
+  powered on as soon as it is off.
+  Report: Action "Power-cycled", column RebootMethod = PowerCycle.
+
+When it cannot be done
+  * Never a hard power-off, not even after the timeout.
+  * At the start: the VM is looked up by VM name = short server name, else
+    by the guest host name. Not found, more than one, not PoweredOn, or
+    VMware Tools not running -> "Skipped (power cycle: <reason>)",
+    ATTENTION. The server is NOT rebooted the normal way (that would not
+    apply the VMware change).
+  * vCenter not reachable (or PowerCLI missing): a LIVE run refuses to
+    start; a dry run shows it per server.
+  * No PoweredOff in time: error "NOT powered off hard - check it in
+    vCenter: it may end up powered off". Power-on fails: error "VM is
+    powered OFF". Both are handled like a failed reboot (SQL_AG: no
+    further node; F5: the node stays out of the pool).
+
+Needs
+  * PowerCLI for Windows PowerShell 5.1 on the admin host, for all users
+    (the gMSA too): Install-Module VMware.PowerCLI -Scope AllUsers
+  * vCenter accepts Windows sign-in (an AD identity source) for the
+    account that runs the script - the gMSA from the portal, the admin by
+    hand - with a role that has Virtual machine > Interaction > Power off
+    and Power on (and read access to the VMs).
+  * vCenter's certificate trusted by the admin host, or once by an admin:
+      Set-PowerCLIConfiguration -InvalidCertificateAction Ignore -Scope AllUsers
+From InfraPortal: each environment has its vCenter (Settings tab); the new
+run dialog of a reboot run has "Power cycle (VMware): None / All servers /
+Selected".
 
 
 ------------------------------------------------------------------------------
@@ -1035,7 +1100,11 @@ What the debug log records
   Wave, Server, Alias          Alias only in the local (real-name) copy
   Status                       Rebooted | NOT REBOOTED | Unreachable |
                                Online (not rebooted)
-  Action                       Reboot issued / Rebooted | Skipped (no reboot
+  RebootMethod                 Reboot | PowerCycle (section 6e) | empty
+                               when no restart was started
+  Action                       Reboot issued / Rebooted | Power-cycled
+                               (section 6e) | Skipped (power cycle:
+                               <reason>) | Skipped (no reboot
                                required) | Skipped (reboot state unknown) |
                                Skipped (SQL error) | Skipped (SQL_AG
                                stopped) | Skipped (SQL cluster check) |
@@ -1202,6 +1271,13 @@ Server "Skipped (SCCM busy)" or "Deferred (SCCM busy)"
 ------------------------------------------------------------------------------
 14. CHANGE HISTORY
 ------------------------------------------------------------------------------
+  2.22.0 Power cycle instead of reboot for VMware VMs (section 6e):
+         -PowerCycle <servers> / -PowerCycleAll, -VCenter,
+         -PowerOffTimeoutMinutes. Guest shutdown, wait for PoweredOff,
+         power on - for VM hardware compatibility, Broadcom KB 423893
+         (Secure Boot certificates) and EVC changes. Never a hard
+         power-off; a picked server that cannot be power-cycled is skipped,
+         never rebooted the normal way. Report column RebootMethod.
   2.21.0 A pending reboot is not this month's update while SCCM still
          lists that update to install (e.g. "KB5143580 WaitInstall"
          behind Edge downloads that never finish, 2026-12-14). Before,

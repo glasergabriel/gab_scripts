@@ -31,6 +31,7 @@ $keyPath = '.\SecureBootPK_KEY_INTERNAL.csv'
 $seed = $null
 if (Test-Path $keyPath) { $seed = $keyPath }
 else { $seed = Get-ChildItem '.\SecureBootPK_*_KEY_INTERNAL.csv' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1 -ExpandProperty FullName }
+$alarmNames = @{}
 $vmAlias = @{}
 $hostAlias = @{}
 if ($seed) {
@@ -117,9 +118,9 @@ $taskPattern = 'powerOn|powerOff|reset|shutdownGuest|rebootGuest|reconfigure|rel
 # vCenter times as UTC with a Z suffix. Unspecified kinds are left as they are, without a Z.
 function Format-UtcTime($t) {
     if (-not $t) { return '' }
-    $d = [datetime]$t
-    if ($d.Kind -eq [DateTimeKind]::Unspecified) { return $d.ToString('s') }
-    return $d.ToUniversalTime().ToString('s') + 'Z'
+    $d = ConvertTo-Utc $t
+    $z = if ($d.Kind -eq [DateTimeKind]::Utc) { 'Z' } else { '' }
+    return $d.ToString('s') + $z
 }
 
 function ConvertTo-Utc($t) {
@@ -181,7 +182,10 @@ $report = foreach ($vm in $vms) {
     $secureBoot = [bool]$x.Config.BootOptions.EfiSecureBootEnabled
     $vtpm = [bool]($x.Config.Hardware.Device | Where-Object { $_ -is [VMware.Vim.VirtualTPM] })
     $alarm = foreach ($a in $x.TriggeredAlarmState) {
-        $name = (Get-View $a.Alarm).Info.Name
+        # One definition is usually triggered on many VMs: ask vCenter once
+        $key = "$($a.Alarm)"
+        if (-not $alarmNames.ContainsKey($key)) { $alarmNames[$key] = (Get-View $a.Alarm).Info.Name }
+        $name = $alarmNames[$key]
         if ($name -like '*Secure Boot*') { $name }
     }
     $hostBoot = $esx.ExtensionData.Runtime.BootTime

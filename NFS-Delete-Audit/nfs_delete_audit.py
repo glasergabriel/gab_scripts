@@ -443,14 +443,9 @@ def parse_args(text):
             continue
         if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
             val = val[1:-1]
-        if key in INT_FIELDS:
+        if key in INT_FIELDS or key in HEX_FIELDS:
             try:
-                val = int(val, 0)
-            except ValueError:
-                pass
-        elif key in HEX_FIELDS:
-            try:
-                val = int(val, 16)
+                val = int(val, 0 if key in INT_FIELDS else 16)
             except ValueError:
                 pass
         out[key] = val
@@ -552,6 +547,14 @@ class Pairer:
         self.pending.clear()
 
 
+def utc_day():
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+
+
+def daily_path(log_dir, day):
+    return os.path.join(log_dir, f"{LOG_PREFIX}{day}.jsonl")
+
+
 class DailyLog:
     def __init__(self, log_dir):
         self.log_dir = log_dir
@@ -559,12 +562,12 @@ class DailyLog:
         self.fh = None
 
     def write(self, rec):
-        day = rec.get("time", "")[:10] or dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+        day = rec.get("time", "")[:10] or utc_day()
         if day != self.day:
             if self.fh:
                 self.fh.close()
             self.day = day
-            self.fh = open(os.path.join(self.log_dir, f"{LOG_PREFIX}{day}.jsonl"), "a",
+            self.fh = open(daily_path(self.log_dir, day), "a",
                            encoding="utf-8", errors="surrogateescape")
         self.fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
         self.fh.flush()
@@ -734,7 +737,8 @@ def cmd_start(args):
     if pid:
         print(f"already running as pid {pid}")
         return 0
-    stderr_log = open(os.path.join(args.log_dir, "nfs-delete-audit.service.log"), "a")
+    service_log = os.path.join(args.log_dir, "nfs-delete-audit.service.log")
+    stderr_log = open(service_log, "a")
     proc = subprocess.Popen(
         [sys.executable, os.path.abspath(__file__), "run", "--log-dir", args.log_dir],
         stdin=subprocess.DEVNULL, stdout=stderr_log, stderr=stderr_log,
@@ -742,11 +746,10 @@ def cmd_start(args):
     for _ in range(30):                   # up to 15 s for probes to register
         time.sleep(0.5)
         if proc.poll() is not None:
-            print("logger exited at once; see "
-                  + os.path.join(args.log_dir, "nfs-delete-audit.service.log"))
+            print("logger exited at once; see " + service_log)
             return 1
         if running_pid(args.log_dir) == proc.pid and os.path.isdir(
-                os.path.join(find_tracefs() or "", "instances", GROUP)):
+                Tracer(find_tracefs() or "").instance):
             print(f"started, pid {proc.pid}, logging to {args.log_dir}")
             return 0
     print(f"started pid {proc.pid} but it is not ready yet; run 'status'")
@@ -774,10 +777,9 @@ def cmd_status(args):
     print(f"logger: {'running, pid ' + str(pid) if pid else 'NOT running'}")
     tracefs = find_tracefs() if os.geteuid() == 0 else None
     if tracefs:
-        enable = read_file(os.path.join(tracefs, "instances", GROUP, "events", GROUP, "enable")).strip()
+        enable = read_file(os.path.join(Tracer(tracefs).instance, "events", GROUP, "enable")).strip()
         print(f"probes: {'enabled' if enable == '1' else 'not enabled'}")
-    day = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
-    path = os.path.join(args.log_dir, f"{LOG_PREFIX}{day}.jsonl")
+    path = daily_path(args.log_dir, utc_day())
     counts = collections.Counter()
     if os.path.exists(path):
         with open(path, encoding="utf-8", errors="replace") as f:

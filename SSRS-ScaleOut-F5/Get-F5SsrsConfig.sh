@@ -67,6 +67,25 @@ run() {
 
 base() { echo "${1##*/}"; }
 
+# print_defs <kind> <name>... : every property of each named profile, persistence or monitor
+print_defs() {
+    local kind="$1" all p name
+    shift
+    all=$(tmsh -q list ltm "$kind" recursive one-line all-properties 2>/dev/null)
+    for p in "$@"; do
+        name=$(base "$p")
+        echo "--- $kind $p"
+        echo "$all" | grep -E "^ltm $kind [a-z0-9-]+ (/[^ ]+/)?${name} \{" | redact
+    done
+}
+
+# emit_names <KIND> <tmsh path>... : "KIND<tab>base name" of every such object
+emit_names() {
+    local kind="$1"
+    shift
+    tmsh -q list "$@" one-line 2>/dev/null | awk -v kind="$kind" '{ name = $3; sub(/.*\//, "", name); print kind "\t" name }'
+}
+
 # ---------------------------------------------------------------------------
 # Collect
 # ---------------------------------------------------------------------------
@@ -99,32 +118,17 @@ POOL=$(tmsh -q list ltm virtual "$VS" pool | awk '/ pool /{print $2}')
     run list ltm virtual "$VS" all-properties
 
     section "Profiles on the virtual server (all properties)"
-    ALLPROFILES=$(tmsh -q list ltm profile recursive one-line all-properties 2>/dev/null)
-    for P in $PROFILES; do
-        NAME=$(base "$P")
-        echo "--- profile $P"
-        echo "$ALLPROFILES" | grep -E "^ltm profile [a-z0-9-]+ (/[^ ]+/)?${NAME} \{" | redact
-    done
+    print_defs profile $PROFILES
 
     section "Persistence"
     run list ltm virtual "$VS" persist fallback-persistence
-    ALLPERSIST=$(tmsh -q list ltm persistence recursive one-line all-properties 2>/dev/null)
-    for P in $PERSIST; do
-        NAME=$(base "$P")
-        echo "--- persistence $P"
-        echo "$ALLPERSIST" | grep -E "^ltm persistence [a-z0-9-]+ (/[^ ]+/)?${NAME} \{" | redact
-    done
+    print_defs persistence $PERSIST
 
     section "Pool, members and monitors"
     if [ -n "$POOL" ]; then
         run list ltm pool "$POOL" all-properties
         run show ltm pool "$POOL" members field-fmt
-        ALLMON=$(tmsh -q list ltm monitor recursive one-line all-properties 2>/dev/null)
-        for M in $(tmsh -q list ltm pool "$POOL" monitor | awk '/monitor /{for(i=2;i<=NF;i++) if ($i!="and" && $i!="min" && $i !~ /^[0-9]+$/ && $i!="of" && $i!="{" && $i!="}") print $i}'); do
-            NAME=$(base "$M")
-            echo "--- monitor $M"
-            echo "$ALLMON" | grep -E "^ltm monitor [a-z0-9-]+ (/[^ ]+/)?${NAME} \{" | redact
-        done
+        print_defs monitor $(tmsh -q list ltm pool "$POOL" monitor | awk '/monitor /{for(i=2;i<=NF;i++) if ($i!="and" && $i!="min" && $i !~ /^[0-9]+$/ && $i!="of" && $i!="{" && $i!="}") print $i}')
     else
         echo "No default pool on the virtual server."
     fi
@@ -148,11 +152,11 @@ fi
 {
     printf 'VS\t%s\n' "$(base "$VS")"
     [ -n "$POOL" ] && printf 'POOL\t%s\n' "$(base "$POOL")"
-    tmsh -q list ltm node one-line 2>/dev/null | awk '{print $3}' | while read -r N; do printf 'NODE\t%s\n' "$(base "$N")"; done
-    tmsh -q list cm device one-line 2>/dev/null | awk '{print $3}' | while read -r N; do printf 'DEVICE\t%s\n' "$(base "$N")"; done
-    tmsh -q list cm device-group one-line 2>/dev/null | awk '{print $3}' | while read -r N; do printf 'DEVGROUP\t%s\n' "$(base "$N")"; done
-    tmsh -q list ltm snatpool one-line 2>/dev/null | awk '{print $3}' | while read -r N; do printf 'SNATPOOL\t%s\n' "$(base "$N")"; done
-    tmsh -q list ltm virtual-address one-line 2>/dev/null | awk '{print $3}' | while read -r N; do printf 'VADDR\t%s\n' "$(base "$N")"; done
+    emit_names NODE ltm node
+    emit_names DEVICE cm device
+    emit_names DEVGROUP cm device-group
+    emit_names SNATPOOL ltm snatpool
+    emit_names VADDR ltm virtual-address
     printf 'BIGIP\t%s\n' "$(hostname)"
 } > "$NAMES"
 

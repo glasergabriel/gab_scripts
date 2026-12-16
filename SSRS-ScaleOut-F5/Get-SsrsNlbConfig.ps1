@@ -424,15 +424,18 @@ function Register-Host([string]$Name, [string]$Kind) {
     $script:Known.Add([pscustomobject]@{ Value = $short; Token = $token })
 }
 
+# A literal name to replace in the report; names under 3 characters are too common
+function Add-Known([string]$Kind, [string]$Value) {
+    if ($Value.Length -ge 3) { $script:Known.Add([pscustomobject]@{ Value = $Value; Token = (Get-Token $Kind $Value) }) }
+}
+
 function Register-SqlInstance([string]$Name) {
     if (-not $Name) { return }
     $hostPart = ($Name -split '[\\,]')[0]
     Register-Host $hostPart 'SQLHOST'
     if ($Name -match '\\([^,]+)') {
         $inst = $Matches[1]
-        if ($inst -ne 'MSSQLSERVER' -and $inst.Length -ge 3) {
-            $script:Known.Add([pscustomobject]@{ Value = $inst; Token = (Get-Token 'SQLINSTANCE' $inst) })
-        }
+        if ($inst -ne 'MSSQLSERVER') { Add-Known 'SQLINSTANCE' $inst }
     }
 }
 
@@ -442,10 +445,9 @@ function Register-Account([string]$Account) {
         $dom = $Matches[1]; $user = $Matches[2]
         if ($dom -match $builtinDomains) { return }
         Register-Host $dom 'DOMAIN'
-        if ($user.Length -ge 3) { $script:Known.Add([pscustomobject]@{ Value = $user; Token = (Get-Token 'ACCOUNT' $user) }) }
+        Add-Known 'ACCOUNT' $user
     } elseif ($Account -match '^(.+)@(.+)$') {
-        $user = $Matches[1]
-        if ($user.Length -ge 3) { $script:Known.Add([pscustomobject]@{ Value = $user; Token = (Get-Token 'ACCOUNT' $user) }) }
+        Add-Known 'ACCOUNT' $Matches[1]
         Register-Host $Matches[2] 'DOMAIN'
     }
 }
@@ -573,15 +575,14 @@ $jsonText | Set-Content -LiteralPath $jsonPath -Encoding UTF8
 $sb = New-Object System.Text.StringBuilder
 function Add-Line([string]$s = '') { [void]$sb.AppendLine($s) }
 function Add-Block($obj) { [void]$sb.AppendLine((($obj | Out-String -Width 220).Trim("`r", "`n"))) }
+function Add-Header([string]$Title) { Add-Line ('=' * 78); Add-Line $Title; Add-Line ('=' * 78) }
 
 Add-Line "$($report.Tool)  generated $($report.Generated) on $($report.RunFrom) (PowerShell $($report.PowerShell))"
 Add-Line 'Read-only report. MachineKey values are shown as a hash only.'
 Add-Line
 
 foreach ($n in $report.Nodes) {
-    Add-Line ('=' * 78)
-    Add-Line "NODE $($n.Computer)"
-    Add-Line ('=' * 78)
+    Add-Header "NODE $($n.Computer)"
     Add-Block ([pscustomobject]@{
         OS             = $n.OS
         Edition        = $n.Edition
@@ -627,9 +628,7 @@ foreach ($n in $report.Nodes) {
 }
 
 if ($report.Nodes.Count -gt 1) {
-    Add-Line ('=' * 78)
-    Add-Line 'COMPARISON ACROSS NODES (should match, InstallationID should differ)'
-    Add-Line ('=' * 78)
+    Add-Header 'COMPARISON ACROSS NODES (should match, InstallationID should differ)'
     Add-Block ($report.Nodes | ForEach-Object {
         [pscustomobject]@{
             Node           = $_.Computer
@@ -648,9 +647,7 @@ if ($report.Nodes.Count -gt 1) {
 }
 
 if ($report.Sql) {
-    Add-Line ('=' * 78)
-    Add-Line "CATALOG $($report.Sql.Instance) / $($report.Sql.Database)"
-    Add-Line ('=' * 78)
+    Add-Header "CATALOG $($report.Sql.Instance) / $($report.Sql.Database)"
     foreach ($qr in $report.Sql.Queries) {
         Add-Line "-- $($qr.Name)"
         if ($qr.Error) { Add-Line "   ERROR: $($qr.Error)" }
@@ -661,9 +658,7 @@ if ($report.Sql) {
 }
 
 if ($report.Dns -or $report.Spn) {
-    Add-Line ('=' * 78)
-    Add-Line 'DNS AND SPNs'
-    Add-Line ('=' * 78)
+    Add-Header 'DNS AND SPNs'
     if ($report.Dns) {
         if ($report.Dns.Error) { Add-Line "DNS $($report.Dns.Name): ERROR $($report.Dns.Error)" }
         else { Add-Line "DNS $($report.Dns.Name): $($report.Dns.Addresses -join ', ')" }

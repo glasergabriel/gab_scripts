@@ -225,14 +225,24 @@ function Get-ProfileLastUse {
     return $null
 }
 
+# -ExcludeUser and -ComputerName arrive as text from PDQ: "a,b" or an array
+function Split-List {
+    param([string[]]$Value)
+    $Value | ForEach-Object { "$_" -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ }
+}
+
 # "DOMAIN\user" for a SID; the folder name when the account no longer exists
 # or no domain controller can be reached.
 function Resolve-ProfileName {
     param([string]$Sid, [string]$LocalPath)
-    try { return (New-Object Security.Principal.SecurityIdentifier($Sid)).Translate([Security.Principal.NTAccount]).Value }
+    try {
+        $Name = (New-Object Security.Principal.SecurityIdentifier($Sid)).Translate([Security.Principal.NTAccount]).Value
+        return [pscustomobject]@{ Name = $Name; Short = ($Name -split '\\')[-1] }
+    }
     catch {
-        if ($LocalPath) { return "$(Split-Path -Leaf $LocalPath) (account not resolved)" }
-        return $Sid
+        if (-not $LocalPath) { return [pscustomobject]@{ Name = $Sid; Short = $Sid } }
+        $Leaf = Split-Path -Leaf $LocalPath
+        return [pscustomobject]@{ Name = "$Leaf (account not resolved)"; Short = $Leaf }
     }
 }
 
@@ -257,13 +267,7 @@ function Format-Size {
 function Test-RebootPending {
     foreach ($Sub in 'SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired',
                      'SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') {
-        $Key = $null
-        try {
-            $Key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($Sub)
-            if ($Key) { return $true }
-        }
-        catch { }
-        finally { if ($Key) { $Key.Close() } }
+        if (Test-Path -LiteralPath "HKLM:\$Sub" -ErrorAction SilentlyContinue) { return $true }
     }
     return $false
 }
@@ -315,9 +319,11 @@ function Invoke-FolderCleanup {
         catch { $Res.Locked++ }
     }
     if ($Remove) {
-        # Deepest first, so a folder whose subfolders were just removed can go too.
+        # Backwards: a folder is listed after its parent, so subfolders that were
+        # just removed let the parent go too.
         # DirectoryInfo.Delete() without $true only removes an empty folder.
-        foreach ($D in @($Folders | Sort-Object { $_.FullName.Length } -Descending)) {
+        for ($i = $Folders.Count - 1; $i -ge 0; $i--) {
+            $D = $Folders[$i]
             try { if ($D.CreationTime -lt $Before) { $D.Delete() } } catch { }
         }
     }
@@ -330,7 +336,7 @@ function Invoke-FolderCleanup {
 $IsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 
 # PDQ passes parameters as text: accept "a,b" as well as an array
-$Exclude = @($ExcludeUser | ForEach-Object { "$_" -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+$Exclude = @(Split-List $ExcludeUser)
 
 $Cutoff = (Get-Date).AddDays(-$Days)
 $Mode = if ($Delete) { 'DELETE' } else { 'REPORT ONLY (add -Delete to delete)' }
@@ -340,7 +346,7 @@ $Mode = if ($Delete) { 'DELETE' } else { 'REPORT ONLY (add -Delete to delete)' }
 # remoting (WinRM), all computers in parallel, then print the output
 # computer by computer. Nothing is done to the local computer.
 # ---------------------------------------------------------------------------
-$Computers = @($ComputerName | ForEach-Object { "$_" -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -Unique)
+$Computers = @(Split-List $ComputerName | Select-Object -Unique)
 if ($Computers.Count) {
     Write-Log "=== Remove-OldProfiles $ScriptVersion - remote, $($Computers.Count) computer(s), mode: $Mode"
     if (-not $PSCommandPath) {
@@ -440,9 +446,11 @@ $Results = foreach ($P in $AllProfiles) {
     $Path = "$($P.LocalPath)"
     $IsUserSid = $Sid -match '^S-1-5-21-' -or $Sid -match '^S-1-12-1-'
 
+    $Account = Resolve-ProfileName -Sid $Sid -LocalPath $Path
     $R = [pscustomobject]@{
         Profile  = $P
-        Name     = $Sid
+        Name     = $Account.Name
+        IsSystem = $false
         Path     = $Path
         LastUse  = $null
         Source   = ''
@@ -452,12 +460,10 @@ $Results = foreach ($P in $AllProfiles) {
     }
 
     if ($P.Special -or -not $IsUserSid) {
-        $R.Action = 'SKIP'; $R.Reason = 'system profile'
-        $R.Name = Resolve-ProfileName -Sid $Sid -LocalPath $Path
+        $R.Action = 'SKIP'; $R.Reason = 'system profile'; $R.IsSystem = $true
         $R; continue
     }
 
-    $R.Name = Resolve-ProfileName -Sid $Sid -LocalPath $Path
     $Last = Get-ProfileLastUse -Sid $Sid -LocalPath $Path
     if ($Last) {
         $R.LastUse = $Last.Time
@@ -465,11 +471,10 @@ $Results = foreach ($P in $AllProfiles) {
         $R.AgeDays = [int][math]::Floor(($Now - $Last.Time).TotalDays)
     }
 
-    $ShortName = ($R.Name -split '\\')[-1] -replace ' \(account not resolved\)$', ''
     $Leaf = if ($Path) { Split-Path -Leaf $Path } else { '' }
     $Excluded = $false
     foreach ($Pattern in $Exclude) {
-        if ($R.Name -like $Pattern -or $ShortName -like $Pattern -or ($Leaf -and $Leaf -like $Pattern)) { $Excluded = $true; break }
+        if ($R.Name -like $Pattern -or $Account.Short -like $Pattern -or ($Leaf -and $Leaf -like $Pattern)) { $Excluded = $true; break }
     }
 
     if ($P.Loaded) { $R.Action = 'SKIP'; $R.Reason = 'in use (loaded)' }
@@ -485,11 +490,11 @@ $Results = @($Results)
 # Report: one short line per profile, oldest first
 # ---------------------------------------------------------------------------
 $ToDelete = @($Results | Where-Object Action -eq 'DELETE')
-$SystemCount = @($Results | Where-Object Reason -eq 'system profile').Count
+$SystemCount = @($Results | Where-Object IsSystem).Count
 $Order = @{ 'DELETE' = 0; 'KEEP' = 1; 'SKIP' = 2 }
 Write-Log ''
 Write-Log ("{0} user profiles, {1} to delete ({2} system profiles not listed)" -f ($Results.Count - $SystemCount), $ToDelete.Count, $SystemCount)
-$Listed = $Results | Where-Object Reason -ne 'system profile' |
+$Listed = $Results | Where-Object { -not $_.IsSystem } |
     Sort-Object @{ Expression = { $Order[$_.Action] } }, @{ Expression = { if ($_.LastUse) { $_.LastUse } else { [DateTime]::MaxValue } } }
 foreach ($R in $Listed) {
     $When = if ($R.LastUse) { "last used $($R.LastUse.ToString('yyyy-MM-dd')) ($($R.AgeDays) days, $($R.Source))" } else { '' }
@@ -549,7 +554,7 @@ $CleanupFound = [int64]0
 $CleanupFreed = [int64]0
 if ($Cleanup) {
     $CleanBefore = (Get-Date).AddDays(-$CleanupDays)
-    $Kept = @($Results | Where-Object { $_.Reason -ne 'system profile' -and $_.Action -ne 'DELETE' -and $_.Path })
+    $Kept = @($Results | Where-Object { -not $_.IsSystem -and $_.Action -ne 'DELETE' -and $_.Path })
     $Win = $env:windir
     $Wer = Join-Path $env:ProgramData 'Microsoft\Windows\WER'
     $WuSkip = ''

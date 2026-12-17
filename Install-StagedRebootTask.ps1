@@ -48,7 +48,8 @@
     stops the script.
 
 .PARAMETER OutputDir
-    Run folders, zips and task transcripts. Default C:\Scripts\stage-reboot.
+    Run folders, zips and task transcripts. Default: the logs folder next to
+    this script (C:\Scripts\stage-reboot\logs).
 
 .EXAMPLE
     .\Install-StagedRebootTask.ps1 -GmsaName gmsa-reboot -CreateGmsa -TaskName 'Staged-Reboot mdev LIVE' -CsvPath C:\Scripts\stage-reboot\mdev_waves.csv -ScriptArguments '-Live -Force -Debug' -WhatIf
@@ -71,11 +72,12 @@ param(
     [string]$CsvPath,
     [string]$ScriptArguments = '',
     [switch]$CreateGmsa,
-    [string]$OutputDir = 'C:\Scripts\stage-reboot'
+    [string]$OutputDir = ''
 )
 #Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 $ScriptPath = Join-Path $PSScriptRoot 'Staged-Reboot.ps1'
+if (-not $OutputDir) { $OutputDir = Join-Path $PSScriptRoot 'logs' }
 $CsvPath    = (Resolve-Path -LiteralPath $CsvPath).ProviderPath
 
 function Write-Step { param([string]$Text) Write-Host ''; Write-Host "== $Text" -ForegroundColor Cyan }

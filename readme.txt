@@ -1,5 +1,5 @@
 ==============================================================================
- Staged-Reboot.ps1  -  version 2.26.0
+ Staged-Reboot.ps1  -  version 2.26.1
  Monthly Windows Update automation: staged, verified reboot of servers in
  waves, with F5 drain, SQL Server Always On maintenance, a check that the
  latest build is installed, and sanitized debug logging.
@@ -321,8 +321,9 @@ the top shows every wave in run order with its servers.
                                  (copy Staged-Reboot.settings.example.psd1).
                                  Without either: names are used as written
                                  and the domain is not masked (WARN).
-  -OutputDir <folder>            Where run folders and zips go.
-                                 Default C:\Scripts\stage-reboot
+  -OutputDir <folder>            Where run folders and zips go. Default:
+                                 the logs folder next to the script
+                                 (C:\Scripts\stage-reboot\logs)
   -F5FoldersFile <file>          The IsAlive folders (section 6f), one per
                                  line, e.g. CRM\CRM. Required when the CSV
                                  has an F5_Drain wave.
@@ -451,7 +452,8 @@ On the admin host (elevated PowerShell, RSAT-AD-PowerShell installed):
      C:\Scripts\stage-reboot\Install-StagedRebootTask.ps1 -GmsaName gmsa-reboot -CreateGmsa -TaskName 'Staged-Reboot mdev LIVE' -CsvPath C:\Scripts\stage-reboot\mdev_waves.csv -ScriptArguments '-Live -Force -Debug' -WhatIf
   Remove -WhatIf to do it. It creates the gMSA (allowed on this host
   only), installs it, gives it "Log on as a batch job" here, folder rights
-  (Modify on C:\Scripts\stage-reboot) and registers the task (no trigger).
+  (Modify on C:\Scripts\stage-reboot\logs) and registers the task (no
+  trigger).
   One task per CSV/mode; for more tasks leave out -CreateGmsa.
 
 Rights the gMSA needs on the SERVERS (set by you or the AD/SQL teams):
@@ -468,7 +470,7 @@ Rights the gMSA needs on the SERVERS (set by you or the AD/SQL teams):
 
 Start and follow a run:
      Start-ScheduledTask -TaskName 'Staged-Reboot mdev LIVE'
-     Get-ChildItem C:\Scripts\stage-reboot\task_*.log | Sort-Object LastWriteTime | Select-Object -Last 1 | Get-Content -Wait
+     Get-ChildItem C:\Scripts\stage-reboot\logs\task_*.log | Sort-Object LastWriteTime | Select-Object -Last 1 | Get-Content -Wait
      (Get-ScheduledTaskInfo -TaskName 'Staged-Reboot mdev LIVE').LastTaskResult
   The task_*.log transcript has the console output (real names, stays on
   the admin host). LastTaskResult is the exit code (section 10). The task
@@ -1180,7 +1182,7 @@ StagedReboot_2026-12-03_171149_DRYRUN_mdev_waves:
  HTML report shows the result, the counters, what needs attention, one table per wave in run order (build before/after, build check, boot, pending reboot after, F5/SQL notes). Rows that need attention red, verified reboots green. It needs no internet and no scripts.
  console shows INFO/WARN/ERROR only, with the time (no date) and long broken up: the first part of a message on the main line, the fields on indented lines that fit the window. run.log keeps one per event with date and milliseconds.
 
-  C:\Scripts\stage-reboot\StagedReboot_<RunId>_<Mode>_<Csv>\
+  C:\Scripts\stage-reboot\logs\StagedReboot_<RunId>_<Mode>_<Csv>\
     LOCAL_ONLY_real_names\          REAL NAMES - keep it on this host
       Reboot_Summary_Report.html    READABLE REPORT - opened in the default
                                     browser at the end of an interactive run
@@ -1193,7 +1195,7 @@ StagedReboot_2026-12-03_171149_DRYRUN_mdev_waves:
       summary_report.csv            the report, sanitized
       summary_report.html           the readable report, sanitized (aliases)
       sanitizer_check.txt           result of the leak check
-  C:\Scripts\stage-reboot\StagedReboot_<RunId>_<Mode>_<Csv>_debug_bundle.zip
+  C:\Scripts\stage-reboot\logs\StagedReboot_<RunId>_<Mode>_<Csv>_debug_bundle.zip
                                     debug_bundle zipped (only if clean)
 
 What to bring back for analysis: the _debug_bundle.zip. Nothing else.
@@ -1438,6 +1440,12 @@ Server "Skipped (SCCM busy)" or "Deferred (SCCM busy)"
 ------------------------------------------------------------------------------
 14. CHANGE HISTORY
 ------------------------------------------------------------------------------
+  2.26.1 Run folders, zips and task transcripts go to the logs folder next
+         to the script (C:\Scripts\stage-reboot\logs) instead of the
+         script folder itself; -OutputDir still overrides it. Also the
+         default of Install-StagedRebootTask.ps1 (the gMSA gets Modify on
+         that logs folder) and Invoke-TestPlan.ps1 1.1.4 (TestPlan_*).
+         Run folders from before stay where they are.
   2.26.0 Hardware check in the pre-check (section 6g): VM, physical or
          unknown from the BIOS maker and model, report column Hardware.
          Physical and unknown servers get their own reboot wait,

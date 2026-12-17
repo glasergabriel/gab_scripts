@@ -1,4 +1,4 @@
-# Staged-Reboot.ps1 - version 2.26.0   (keep in sync with $ScriptVersion below)
+# Staged-Reboot.ps1 - version 2.26.1   (keep in sync with $ScriptVersion below)
 
 <#
 .SYNOPSIS
@@ -264,7 +264,7 @@ param(
     [switch]$Force,
 
     [string]$DomainSuffix,                                         # default: Staged-Reboot.settings.psd1 (leading dot optional)
-    [string]$OutputDir = 'C:\Scripts\stage-reboot',
+    [string]$OutputDir = '',                                       # default: the logs folder next to this script (set below)
 
 
     [ValidateRange(5, 240)]  [int]$RebootTimeoutMinutes   = 30,   # max wait for a wave (or one serial node) to come back rebooted
@@ -378,7 +378,7 @@ $ConfirmPreference     = "None"
 # stops at this record, so only this run's errors reach the debug log.
 $ErrorMarker = if ($Error.Count -gt 0) { $Error[0] } else { $null }
 
-$ScriptVersion = '2.26.0'
+$ScriptVersion = '2.26.1'
 
 # >>> EXECUTION SETTINGS (from parameters - see Get-Help .\Staged-Reboot.ps1 -Full) <<<
 $DryRun         = -not $Live           # no -Live = simulate only, NOTHING is changed on servers
@@ -478,6 +478,9 @@ if ($InstallOnly) { $RunMode += '_INSTALL' }
 $CsvTag    = ([IO.Path]::GetFileNameWithoutExtension($CsvPath) -replace '[^A-Za-z0-9_.-]', '_')
 if ($CsvTag.Length -gt 40) { $CsvTag = $CsvTag.Substring(0, 40) }
 $RunName   = "StagedReboot_${RunId}_${RunMode}_$CsvTag"
+# Default output: <folder of this script>\logs. Not set in param(): with
+# powershell.exe -File, $PSScriptRoot can be empty there on 5.1.
+if (-not $OutputDir) { $OutputDir = Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'logs' }
 $OutputDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDir)
 $RunDir    = Join-Path $OutputDir $RunName
 $LocalDir  = Join-Path $RunDir 'LOCAL_ONLY_real_names'

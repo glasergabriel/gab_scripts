@@ -22,7 +22,7 @@ How to use it
     Default CSVs: msite_waves.csv and mdev_waves.csv next to it. Options:
     -SqlCredential DOMAIN\sqluser or -SqlCredentialFile (B2 + dry runs with
     that SQL account), -SkipUnitTests, -NoMail (no -Debug mail),
-    -OutputDir. Takes 3-10 min.
+    -OutputDir (default: the logs folder next to it). Takes 3-10 min.
     Send back: <OutputDir>\TestPlan_<time>\testplan_results.txt. Exit 0 =
     all passed, 3 = warnings, 1 = something FAILED. The tests that reboot,
     install, write a file or need a password stay by hand (listed at the end).
@@ -206,7 +206,7 @@ C2. mdev dry run - the same as C1 with mdev_waves.csv
           / NO BASELINE line (B3).
 
 C3. Look at the new report columns
-  DO      $Run = Get-ChildItem C:\Scripts\stage-reboot -Directory -Filter 'StagedReboot_*' | Sort-Object LastWriteTime | Select-Object -Last 1
+  DO      $Run = Get-ChildItem C:\Scripts\stage-reboot\logs -Directory -Filter 'StagedReboot_*' | Sort-Object LastWriteTime | Select-Object -Last 1
           Import-Csv "$($Run.FullName)\LOCAL_ONLY_real_names\Reboot_Summary_Report.csv" |
             Format-Table Server, Wave, Access, SccmBefore, AppBefore -AutoSize -Wrap
   EXPECT  Access like "SMB ok, RPC ok, WinRM ok, build via Registry".
@@ -405,7 +405,7 @@ G2. Create the gMSA and a DRY-RUN task (see what it would do first)
 
 G3. Run the task (dry run)
   DO      Start-ScheduledTask -TaskName 'Staged-Reboot msite DRY'
-          Get-ChildItem C:\Scripts\stage-reboot\task_*.log | Sort-Object LastWriteTime | Select-Object -Last 1 | Get-Content -Wait
+          Get-ChildItem C:\Scripts\stage-reboot\logs\task_*.log | Sort-Object LastWriteTime | Select-Object -Last 1 | Get-Content -Wait
           (Get-ScheduledTaskInfo -TaskName 'Staged-Reboot msite DRY').LastTaskResult
   EXPECT  The same result as C1, now as the gMSA; LastTaskResult 0.
   IF NOT  Access denied on the servers -> the gMSA is not in the admin

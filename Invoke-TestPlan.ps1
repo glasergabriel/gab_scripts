@@ -1,5 +1,5 @@
 #Requires -Version 5.1
-# Invoke-TestPlan.ps1 - version 1.1.3
+# Invoke-TestPlan.ps1 - version 1.1.4
 <#
 .SYNOPSIS
     Runs every test of test-plan.txt that changes NOTHING on a server, in
@@ -42,7 +42,8 @@
     SiteServer in Staged-Reboot.settings.psd1. Without either, D1 is skipped.
 
 .PARAMETER OutputDir
-    Where the folder of this test run goes. Default: next to this script.
+    Where the folder of this test run goes. Default: the logs folder next to
+    this script.
 
 .PARAMETER SkipUnitTests
     Skip A3 (saves 1-2 min, e.g. on a second run the same day).
@@ -80,7 +81,7 @@
 param(
     [string[]]$CsvPath,
     [string]$SiteServer,
-    [string]$OutputDir = $PSScriptRoot,
+    [string]$OutputDir = '',
     [switch]$SkipUnitTests,
     [switch]$NoMail,
     [switch]$RelayTest,
@@ -91,8 +92,9 @@ param(
 )
 
 $ErrorActionPreference = 'Continue'
-$PlanVersion  = '1.1.3'
+$PlanVersion  = '1.1.4'
 $Here         = $PSScriptRoot
+if (-not $OutputDir) { $OutputDir = Join-Path $Here 'logs' }
 $MainScript   = Join-Path $Here 'Staged-Reboot.ps1'
 $BuildsScript = Join-Path $Here 'Update-ExpectedBuilds.ps1'
 $SettingsPath = Join-Path $Here 'Staged-Reboot.settings.psd1'

@@ -19,15 +19,17 @@ $Csv = Join-Path $Work 'waves.csv'
 
 # Runs the copy with the given T_* variables. Returns exit code, report rows by server, log text, console text.
 function Invoke-TestRun {
-    param([string]$Name, [hashtable]$Env = @{}, [string]$Extra = '-Live -Force', [scriptblock]$Before, [string]$CsvFile = $Csv, [string]$Prelude = '')
-    $Out  = Join-Path $Work "out_$Name"
+    param([string]$Name, [hashtable]$Env = @{}, [string]$Extra = '-Live -Force', [scriptblock]$Before, [string]$CsvFile = $Csv, [string]$Prelude = '', [switch]$DefaultOutputDir)
+    $Out  = if ($DefaultOutputDir) { Join-Path $Work 'logs' } else { Join-Path $Work "out_$Name" }
+    $OutArg = if ($DefaultOutputDir) { '' } else { "-OutputDir '$Out'" }
     $Lock = Join-Path $Work "lock_$Name"
-    $null = New-Item -Path $Out, $Lock -ItemType Directory -Force
+    $null = New-Item -Path $Lock -ItemType Directory -Force
+    if (-not $DefaultOutputDir) { $null = New-Item -Path $Out -ItemType Directory -Force }
     $Vars = @{ T_LOCKDIR = $Lock; T_MAILFILE = (Join-Path $Work "mail_$Name.json") } + $Env
     foreach ($K in $Vars.Keys) { Set-Item -Path "Env:$K" -Value $Vars[$K] }
     if ($Before) { & $Before $Lock }
     try {
-        $Console = & powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$Prelude& '$Copy' -CsvPath '$CsvFile' -OutputDir '$Out' -LogLevel Debug $Extra; exit `$LASTEXITCODE" 2>&1 | Out-String
+        $Console = & powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$Prelude& '$Copy' -CsvPath '$CsvFile' $OutArg -LogLevel Debug $Extra; exit `$LASTEXITCODE" 2>&1 | Out-String
         $Code = $LASTEXITCODE
     } finally {
         foreach ($K in $Vars.Keys) { Remove-Item -Path "Env:$K" -ErrorAction SilentlyContinue }
@@ -358,6 +360,10 @@ Assert-That ($R.Rows['web-02'].BitLocker -eq '' -and $R.Log -notmatch 'TEST: BIT
 Assert-That ($R.Rows['web-01'].Access -match 'BitLocker On \(C:\)') 'BitLocker in the Access column' $R.Rows['web-01'].Access
 $R = Invoke-TestRun 'pcb-dry' @{ T_BITLOCKER = 'web-01:Fail' } -Extra "-PowerCycle web-01 $VcArg"
 Assert-That ($R.Rows['web-01'].BitLocker -like 'Unknown: *' -and $R.Code -eq 0) 'dry run: read too; a failed read is Unknown, not a blocker' "$($R.Rows['web-01'].BitLocker), exit $($R.Code)"
+Write-Host '=== Default output folder: logs next to the script (2.26.1)'
+$R = Invoke-TestRun 'outdir' -Extra '' -DefaultOutputDir
+$Runs = @(Get-ChildItem -LiteralPath (Join-Path $Work 'logs') -Directory -Filter 'StagedReboot_*' -ErrorAction SilentlyContinue)
+Assert-That ($R.Code -eq 0 -and $Runs.Count -eq 1 -and $R.Rows.Count -eq 4) 'no -OutputDir: the run folder goes to <script folder>\logs' "exit $($R.Code), $($Runs.Count) run folder(s), $($R.Rows.Count) rows"
 Write-Host '=== Hardware check and the reboot wait for physical servers (2.26.0)'
 $R = Invoke-TestRun 'hw-mix' @{ T_PHYSICAL = 'sql-01'; T_HWFAIL = 'web-02' }
 Assert-That ($R.Rows['web-01'].Hardware -eq 'VM (VMware, Inc. VMware20,1)' -and $R.Rows['sql-01'].Hardware -eq 'Physical (HPE ProLiant DL380 Gen10)' -and $R.Rows['web-02'].Hardware -like 'Unknown: *') 'report column Hardware' (($R.Rows.Values | ForEach-Object { "$($_.Server)=$($_.Hardware)" }) -join '; ')

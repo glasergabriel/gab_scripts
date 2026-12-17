@@ -1,5 +1,5 @@
 ==============================================================================
- Staged-Reboot.ps1  -  version 2.29.0
+ Staged-Reboot.ps1  -  version 2.29.1
  Monthly Windows Update automation: staged, verified reboot of servers in
  waves, with F5 drain, SQL Server Always On maintenance, a check that the
  latest build is installed, and sanitized debug logging.
@@ -1490,6 +1490,11 @@ Server "Skipped (SCCM busy)" or "Deferred (SCCM busy)"
 ------------------------------------------------------------------------------
 14. CHANGE HISTORY
 ------------------------------------------------------------------------------
+  2.29.1 Fix of 2.29.0: the parallel status reads (pre-check and post-check)
+         failed with "Test-UpdateReboot is not recognized", because the new
+         helper was not passed to the check runspaces. Servers then showed
+         as unreachable at the post-check. A unit test now checks that
+         every script function a parallel worker calls is passed along.
   2.29.0 Reboot only for Windows Update: PendingFileRenameOperations alone no
          longer makes a server "needs a reboot" (the 2026-12-18 msite dry
          run would have rebooted 34 of 52 servers for it alone, the 18 F5

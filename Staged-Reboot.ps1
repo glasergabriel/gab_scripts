@@ -1,4 +1,4 @@
-# Staged-Reboot.ps1 - version 2.29.0   (keep in sync with $ScriptVersion below)
+# Staged-Reboot.ps1 - version 2.29.1   (keep in sync with $ScriptVersion below)
 
 <#
 .SYNOPSIS
@@ -397,7 +397,7 @@ $ConfirmPreference     = "None"
 # stops at this record, so only this run's errors reach the debug log.
 $ErrorMarker = if ($Error.Count -gt 0) { $Error[0] } else { $null }
 
-$ScriptVersion = '2.29.0'
+$ScriptVersion = '2.29.1'
 
 # >>> EXECUTION SETTINGS (from parameters - see Get-Help .\Staged-Reboot.ps1 -Full) <<<
 $DryRun         = -not $Live           # no -Live = simulate only, NOTHING is changed on servers
@@ -3366,7 +3366,7 @@ $CheckFunctions = @(
     'Get-RecentFailure', 'Get-RemoteBootTime', 'Get-RemoteOsInfo', 'Get-RemoteRebootEvents', 'Get-SccmUpdateState',
     'ConvertTo-HardwareInfo', 'Get-ServerHardware',
     'Get-RpcPortBlock', 'Get-ServerStatus', 'Get-StateViaWinRm', 'Get-StateViaWmi', 'Get-TcpAddresses', 'New-Stopwatch',
-    'Open-RemoteSystemLog', 'Set-RecentFailure', 'Start-TcpConnect', 'Test-TcpPort', 'Write-LogError', 'Write-RebootEvents'
+    'Open-RemoteSystemLog', 'Set-RecentFailure', 'Start-TcpConnect', 'Test-TcpPort', 'Test-UpdateReboot', 'Write-LogError', 'Write-RebootEvents'
 )
 $CheckVariables = @('FailureRetryMinutes', 'HungFailureMs', 'HklmHive', 'WinRmOptions', 'WmiOptions', 'SccmBusyStates', 'SccmEvalStates', 'LevelRank', 'FileMinRank')
 $CheckSteps = @{}   # server -> its steps: @{ Name; Command; Params }

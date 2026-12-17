@@ -348,6 +348,23 @@ Assert-That ($E -match 'event log not reachable over RPC: dynamic RPC port block
 Assert-That ((Get-RecentFailure $EventLogFailures 'blocked-host.invalid').Hung) 'blocked dynamic port: kept for the run (hung)'
 Remove-Item Function:\Get-RpcPortBlock
 
+Write-Host '=== Parallel checks: every helper a worker calls is in $CheckFunctions (2.29.1)'
+# 2026-12-18: Test-UpdateReboot (2.29.0) was missing from the list, every
+# parallel status read failed with "not recognized" - the server showed as unreachable.
+$Ast = [System.Management.Automation.Language.Parser]::ParseFile($ScriptUnderTest, [ref]$null, [ref]$null)
+$Defs = @{}
+foreach ($F in $Ast.FindAll({ param($N) $N -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) { $Defs[$F.Name] = $F }
+$Listed = @(. ([scriptblock]::Create((Get-AssignmentText 'CheckFunctions'))); $CheckFunctions)
+$Gaps = foreach ($Name in $Listed) {
+    if (-not $Defs.ContainsKey($Name)) { "$Name (not defined)"; continue }
+    foreach ($C in $Defs[$Name].Body.FindAll({ param($N) $N -is [System.Management.Automation.Language.CommandAst] }, $true)) {
+        $Called = $C.GetCommandName()
+        if ($Called -and $Defs.ContainsKey($Called) -and $Listed -notcontains $Called -and $Called -ne 'Write-Log') { "$Name calls $Called" }
+    }
+}
+$Gaps = @($Gaps | Sort-Object -Unique)
+Assert-That ($Gaps.Count -eq 0) 'every script function a parallel worker calls is passed to the runspace' ($Gaps -join '; ')
+
 Write-Host '=== Parallel checks'
 . ([scriptblock]::Create((Get-FunctionText 'New-CheckSessionState', 'Start-ServerChecks', 'Get-ServerCheck', 'Stop-ServerChecks')))
 . ([scriptblock]::Create((Get-AssignmentText 'CheckLogFunction')))

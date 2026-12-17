@@ -172,14 +172,29 @@ try {
 # F5 wave + app check: web-01, web-02 in one F5_Drain wave, app-01 after it
 $F5Csv = Join-Path $Work 'f5_waves.csv'
 @('servername,wave,checkurl', 'web-01,Wave1_F5_Drain,', 'web-02,Wave1_F5_Drain,', 'app-01,Wave2_App,http://app-01/health') | Set-Content -LiteralPath $F5Csv -Encoding Ascii
-$F5Setup = { param($Lock) foreach ($N in 'web-01', 'web-02') { $null = New-Item -Path (Join-Path $env:T_F5DIR $N) -ItemType Directory -Force; 'ok' | Set-Content -LiteralPath (Join-Path $env:T_F5DIR "$N\health.txt") } }
-$F5Extra = '-Live -Force -F5DrainSeconds 0 -F5MonitorSettleSeconds 0'
+# IsAlive folders: <T_F5DIR>\<node>\<folder>\IsAlive.aspx (stub of Get-F5Root)
+$F5FoldersFile = Join-Path $Work 'f5_folders.txt'
+@('CRM\CRM', '', 'wwwroot\Config\') | Set-Content -LiteralPath $F5FoldersFile -Encoding Ascii
+function New-F5Site { param([string]$Node, [string]$Folder, [string]$File = 'IsAlive.aspx')
+    $D = Join-Path (Join-Path $env:T_F5DIR $Node) $Folder
+    $null = New-Item -Path $D -ItemType Directory -Force
+    'ok' | Set-Content -LiteralPath (Join-Path $D $File) }
+# The files under one node, e.g. "CRM\CRM\IsAlive.aspx|wwwroot\Config\IsAlive.aspx"
+function Get-F5Files { param([string]$Dir, [string]$Node)
+    $Base = Join-Path $Dir $Node
+    (@(Get-ChildItem -LiteralPath $Base -Recurse -File | ForEach-Object { $_.FullName.Substring($Base.Length + 1) } | Sort-Object)) -join '|' }
+$F5Setup = { param($Lock) foreach ($N in 'web-01', 'web-02') { foreach ($F in 'CRM\CRM', 'wwwroot\Config') { New-F5Site $N $F } } }
+$F5Arg   = "-F5FoldersFile '$F5FoldersFile'"
+$F5Extra = "-Live -Force -F5DrainSeconds 0 -F5MonitorSettleSeconds 0 $F5Arg"
+$F5InPool = 'CRM\CRM\IsAlive.aspx|wwwroot\Config\IsAlive.aspx'
 
 Write-Host '=== App check passes: F5 nodes back in the pool'
 $R = Invoke-TestRun 'app-ok' @{ T_F5DIR = (Join-Path $Work 'f5_app-ok') } -Extra $F5Extra -CsvFile $F5Csv -Before $F5Setup
 Assert-That (@($R.Rows.Values | Where-Object { $_.Status -eq 'Rebooted' }).Count -eq 3) 'all 3 rebooted' (Get-Actions $R @('web-01', 'web-02', 'app-01'))
 Assert-That ($R.Rows['web-01'].F5State -eq 'InPool' -and $R.Rows['web-02'].F5State -eq 'InPool' -and $R.Rows['web-01'].AppAfter -like 'OK*' -and $R.Rows['app-01'].AppAfter -like 'OK*') 'F5 nodes InPool, app check OK'
 Assert-That ($R.Code -eq 0) 'exit code 0' "exit $($R.Code)"
+Assert-That ((Get-F5Files (Join-Path $Work 'f5_app-ok') 'web-01') -eq $F5InPool -and (Get-F5Files (Join-Path $Work 'f5_app-ok') 'web-02') -eq $F5InPool) 'IsAlive.aspx back in both folders of both nodes' (Get-F5Files (Join-Path $Work 'f5_app-ok') 'web-01')
+Assert-That (([regex]::Matches($R.Log, '2 folder\(s\) restored')).Count -eq 2) 'each node: 2 folder(s) restored'
 
 Write-Host '=== App check fails on the first F5 node'
 $R = Invoke-TestRun 'app-fail' @{ T_F5DIR = (Join-Path $Work 'f5_app-fail'); T_APPFAIL = 'web-01' } -Extra $F5Extra -CsvFile $F5Csv -Before $F5Setup
@@ -187,14 +202,53 @@ Assert-That ($R.Rows['web-01'].Status -eq 'Rebooted' -and $R.Rows['web-01'].F5St
 Assert-That ($R.Rows['web-02'].Action -eq 'Skipped (wave stopped)' -and $R.Rows['web-02'].F5State -eq 'InPool') 'next F5 node not touched' (Get-Actions $R @('web-01', 'web-02', 'app-01'))
 Assert-That ($R.Rows['app-01'].Status -eq 'Rebooted') 'the next wave still runs'
 Assert-That ($R.Code -eq 3 -and $R.Console -match 'App .*FAILED.*kept OUT of the F5 pool') 'exit 3, ATTENTION names the app check' "exit $($R.Code)"
+Assert-That ((Get-F5Files (Join-Path $Work 'f5_app-fail') 'web-01') -eq 'CRM\CRM\IsAliveFalse.aspx|wwwroot\Config\IsAliveFalse.aspx') 'failing node: both folders stay IsAliveFalse.aspx' (Get-F5Files (Join-Path $Work 'f5_app-fail') 'web-01')
+Assert-That ($R.Console -match 'Rename IsAliveFalse\.aspx back to IsAlive\.aspx') 'ATTENTION says how to restore by hand'
+
+Write-Host '=== F5 folders: one folder already out of the pool from an earlier run'
+$Dir = Join-Path $Work 'f5_pre-drained'
+$R = Invoke-TestRun 'f5f-predrained' @{ T_F5DIR = $Dir } -Extra $F5Extra -CsvFile $F5Csv -Before { param($Lock) & $F5Setup $Lock; Rename-Item -LiteralPath (Join-Path $env:T_F5DIR 'web-01\CRM\CRM\IsAlive.aspx') -NewName 'IsAliveFalse.aspx' }
+Assert-That ($R.Rows['web-01'].Status -eq 'Rebooted' -and (Get-F5Files $Dir 'web-01') -eq $F5InPool) 'drained and restored, the earlier-drained folder too' (Get-F5Files $Dir 'web-01')
+Assert-That ($R.Log -match 'Already out of the pool') 'the earlier-drained folder is named in the log'
+
+Write-Host '=== F5 folders: an IsAlive.aspx outside the list'
+$Dir = Join-Path $Work 'f5_unlisted'
+$R = Invoke-TestRun 'f5f-unlisted' @{ T_F5DIR = $Dir } -Extra $F5Extra -CsvFile $F5Csv -Before { param($Lock) & $F5Setup $Lock; New-F5Site 'web-01' 'Shop\Old' }
+Assert-That ($R.Rows['web-01'].Action -eq 'Skipped (F5: IsAlive.aspx outside the list: Shop\Old)' -and $R.Rows['web-01'].Status -ne 'Rebooted') 'server skipped, not rebooted, says which folder' "$($R.Rows['web-01'].Action) / $($R.Rows['web-01'].Status)"
+Assert-That ((Get-F5Files $Dir 'web-01') -eq 'CRM\CRM\IsAlive.aspx|Shop\Old\IsAlive.aspx|wwwroot\Config\IsAlive.aspx' -and $R.Rows['web-02'].Status -eq 'Rebooted' -and $R.Code -eq 3) 'nothing renamed on it, the other node rebooted, exit 3' "$(Get-F5Files $Dir 'web-01') / exit $($R.Code)"
+
+Write-Host '=== F5 folders: no listed folder on the server'
+$Dir = Join-Path $Work 'f5_missing'
+$R = Invoke-TestRun 'f5f-missing' @{ T_F5DIR = $Dir } -Extra $F5Extra -CsvFile $F5Csv -Before { param($Lock) foreach ($F in 'CRM\CRM', 'wwwroot\Config') { New-F5Site 'web-02' $F } }
+Assert-That ($R.Rows['web-01'].Action -eq 'Skipped (F5: no listed IsAlive.aspx folder found)' -and $R.Rows['web-01'].Status -ne 'Rebooted') 'not drainable: skipped, not rebooted' "$($R.Rows['web-01'].Action) / $($R.Rows['web-01'].Status)"
+
+Write-Host '=== F5 folders: both files in one folder'
+$Dir = Join-Path $Work 'f5_both'
+$R = Invoke-TestRun 'f5f-both' @{ T_F5DIR = $Dir } -Extra $F5Extra -CsvFile $F5Csv -Before { param($Lock) & $F5Setup $Lock; New-F5Site 'web-01' 'CRM\CRM' 'IsAliveFalse.aspx' }
+Assert-That ($R.Rows['web-01'].Action -eq 'Error' -and $R.Rows['web-01'].Status -ne 'Rebooted' -and $R.Rows['web-01'].Error -match 'Both IsAlive\.aspx and IsAliveFalse\.aspx exist in: CRM\\CRM') 'error, not rebooted, names the folder' "$($R.Rows['web-01'].Action) / $($R.Rows['web-01'].Error)"
+Assert-That ((Get-F5Files $Dir 'web-01') -eq 'CRM\CRM\IsAlive.aspx|CRM\CRM\IsAliveFalse.aspx|wwwroot\Config\IsAlive.aspx') 'nothing renamed' (Get-F5Files $Dir 'web-01')
+
+Write-Host '=== F5 folders: dry run'
+$Dir = Join-Path $Work 'f5_dry'
+$R = Invoke-TestRun 'f5f-dry' @{ T_F5DIR = $Dir } -Extra $F5Arg -CsvFile $F5Csv -Before $F5Setup
+Assert-That ($R.Log -match '\[DRY-RUN\]\[F5 DRAIN\]\[[^\]]+\] Would rename IsAlive\.aspx -> IsAliveFalse\.aspx in 2 folder\(s\)' -and (Get-F5Files $Dir 'web-01') -eq $F5InPool) 'dry run: announced, nothing renamed' (Get-F5Files $Dir 'web-01')
+Assert-That ($R.Rows['web-01'].Access -match 'F5 folders 2/2 in pool') 'Access column: folders in pool' $R.Rows['web-01'].Access
+
+Write-Host '=== F5 folders: start checks'
+$R = Invoke-TestRun 'f5f-needlist' -Extra '' -CsvFile $F5Csv
+Assert-That ($R.Console -match 'F5_Drain waves need -F5FoldersFile') 'F5_Drain wave without the folder list: refused'
+$R = Invoke-TestRun 'f5f-nofile' -Extra "-F5FoldersFile '$(Join-Path $Work 'nope.txt')'" -CsvFile $F5Csv
+Assert-That ($R.Console -match '-F5FoldersFile not found') 'folder list file missing: refused'
+$R = Invoke-TestRun 'f5f-portsonly' -Extra '-F5HealthPorts 9001'
+Assert-That ($R.Console -match 'need -F5FoldersFile') 'warm-up settings without the folder list: refused'
 
 Write-Host '=== Pre-flight in a dry run'
 $R = Invoke-TestRun 'preflight' @{ T_BLOCKED = 'sql-01:1433,web-02:5985' } -Extra ''
 Assert-That ($R.Code -eq 3 -and $R.Console -match 'Pre-flight sql-01.*SQL port TCP 1433') 'blocked SQL port = ATTENTION in the dry run' "exit $($R.Code)"
 Assert-That ($R.Console -notmatch 'Pre-flight web-02' -and $R.Log -match 'WinRM BLOCKED') 'WinRM blocked alone is shown, not a blocker'
 Assert-That ($R.Rows['sql-01'].Access -match 'SQL 1433 BLOCKED') 'report column Access' $R.Rows['sql-01'].Access
-$R = Invoke-TestRun 'preflight-app' @{ T_F5DIR = (Join-Path $Work 'f5_pre'); T_APPFAIL = 'web-02'; T_APPFAILBEFORE = '1' } -Extra '' -CsvFile $F5Csv -Before { param($Lock) $null = New-Item -Path (Join-Path $env:T_F5DIR 'web-02') -ItemType Directory -Force; 'ok' | Set-Content -LiteralPath (Join-Path $env:T_F5DIR 'web-02\health.txt') }
-Assert-That ($R.Console -match 'Pre-flight web-01.*F5 health file not found' -and $R.Console -match 'Pre-flight web-02.*app check already fails') 'missing health file and failing app found in the dry run'
+$R = Invoke-TestRun 'preflight-app' @{ T_F5DIR = (Join-Path $Work 'f5_pre'); T_APPFAIL = 'web-02'; T_APPFAILBEFORE = '1' } -Extra $F5Arg -CsvFile $F5Csv -Before { param($Lock) foreach ($F in 'CRM\CRM', 'wwwroot\Config') { New-F5Site 'web-02' $F } }
+Assert-That ($R.Console -match 'Pre-flight web-01.*no listed IsAlive\.aspx folder found' -and $R.Console -match 'Pre-flight web-02.*app check already fails') 'missing IsAlive folders and failing app found in the dry run'
 
 Write-Host '=== Power cycle: start checks'
 $VcArg = '-VCenter vc-01.corp.example'

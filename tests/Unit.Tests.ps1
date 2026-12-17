@@ -747,3 +747,40 @@ foreach ($Bad in @('0', '70000', 'x')) { try { $null = Split-PortList @($Bad) } 
 Assert-That ($Thrown -eq 3) 'Split-PortList: 0, 70000 and x refused' "$Thrown of 3 thrown"
 $T = @(Get-F5WarmTargets 'web-01.corp.example' @('http://localhost:84/A/B.svc', 'http://LOCALHOST:84/a/b.svc', 'http://other:80/x?localhost=1') @(9001))
 Assert-That (($T -join '|') -eq 'http://web-01.corp.example:84/A/B.svc|http://other:80/x?localhost=1|http://localhost:9001/health-check') 'Get-F5WarmTargets: localhost host -> server, case duplicates dropped, health ports on localhost' ($T -join '|')
+
+Write-Host '=== F5 drain: folder states, unlisted folders, rollback (2.24.0)'
+. ([scriptblock]::Create((Get-FunctionText 'Get-F5FolderStates', 'Find-F5UnlistedAlive', 'Get-F5FileState', 'Enter-F5Drain', 'Exit-F5Drain')))
+$F5Base = New-TestDir 'f5folders'
+function Get-F5Root { param([string]$Server) Join-Path $F5Base $Server }
+function Add-Timeline { }
+function Write-LogError { param($Message, $Err, $Level, $Code) $script:LogLines.Add("[ERROR] $Message") }
+$F5AliveFile = 'IsAlive.aspx'; $F5DrainedFile = 'IsAliveFalse.aspx'; $DryRun = $false; $F5DrainSeconds = 0
+function New-Site { param([string]$Rel, [string[]]$Files) $D = Join-Path (Join-Path $F5Base 'web-01') $Rel; $null = New-Item -Path $D -ItemType Directory -Force; foreach ($F in $Files) { 'x' | Set-Content -LiteralPath (Join-Path $D $F) } }
+function Get-StateText { (@(Get-F5FolderStates 'web-01') | ForEach-Object { "$($_.Folder)=$($_.State)" }) -join '|' }
+New-Site 'A\A' 'IsAlive.aspx'; New-Site 'B\B' 'IsAliveFalse.aspx'; New-Site 'C\C' @('IsAlive.aspx', 'IsAliveFalse.aspx')
+New-Site 'Shop\Old' 'IsAlive.aspx'; New-Site 'x\y\z\deep' 'IsAlive.aspx'
+$F5Folders = @('A\A', 'B\B', 'C\C', 'D\D')
+Assert-That ((Get-StateText) -eq 'A\A=InPool|B\B=Drained|C\C=Both|D\D=Missing') 'Get-F5FolderStates: InPool / Drained / Both / Missing' (Get-StateText)
+$U = @(Find-F5UnlistedAlive 'web-01')
+Assert-That (($U -join '|') -eq 'Shop\Old') 'Find-F5UnlistedAlive: unlisted folder found, listed ones and depth 4 ignored' ($U -join '|')
+Assert-That ((Get-F5FileState 'web-01') -eq 'BOTH') 'Get-F5FileState: a folder with both files = BOTH'
+$F5Folders = @('B\B', 'D\D')
+Assert-That ((Get-F5FileState 'web-01') -eq 'DRAINED') 'Get-F5FileState: a drained folder = DRAINED'
+$F5Folders = @('D\D')
+Assert-That ((Get-F5FileState 'web-01') -eq 'NotFound') 'Get-F5FileState: no listed folder found = NotFound'
+
+New-Site 'E\E' 'IsAlive.aspx'; New-Site 'F\F' 'IsAlive.aspx'
+$F5Folders = @('A\A', 'E\E', 'F\F')
+$script:RenameCalls = 0
+function Rename-Item { param([string]$LiteralPath, [string]$NewName, $ErrorAction)
+    $script:RenameCalls++
+    if ($script:RenameCalls -eq 2) { throw 'TEST: access denied' }
+    Microsoft.PowerShell.Management\Rename-Item -LiteralPath $LiteralPath -NewName $NewName -ErrorAction Stop }
+$Err = ''
+try { $null = Enter-F5Drain -Server 'web-01' -St $null } catch { $Err = $_.Exception.Message }
+Remove-Item -Path Function:\Rename-Item
+Assert-That ($Err -match 'failed at E\\E' -and $Err -match 'renamed back' -and (Get-StateText) -eq 'A\A=InPool|E\E=InPool|F\F=InPool') 'a rename failing half-way: the folders renamed so far are renamed back' "$Err / $(Get-StateText)"
+$Ok = Enter-F5Drain -Server 'web-01' -St $null
+Assert-That ($Ok -and (Get-StateText) -eq 'A\A=Drained|E\E=Drained|F\F=Drained') 'Enter-F5Drain: every listed folder out of the pool' (Get-StateText)
+Exit-F5Drain -Server 'web-01' -St $null
+Assert-That ((Get-StateText) -eq 'A\A=InPool|E\E=InPool|F\F=InPool') 'Exit-F5Drain: every folder back in the pool' (Get-StateText)

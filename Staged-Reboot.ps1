@@ -12,8 +12,9 @@
 
     Wave types (by wave name in the CSV):
       * normal          - all servers of the wave rebooted together.
-      * ...F5_Drain...  - one node at a time: health.txt pulled, reboot,
-                          health.txt restored.
+      * ...F5_Drain...  - one node at a time: IsAlive.aspx renamed in every
+                          listed site folder (-F5FoldersFile), reboot,
+                          warm-up checks, IsAlive.aspx renamed back.
       * ...SQL_AG...    - one node at a time: AG health gate, fail over AGs
                           this node is primary for, pause + drain the cluster
                           node, reboot, resume the node, wait until every AG
@@ -189,9 +190,9 @@
     parallel wave a failure is ATTENTION and the run goes on.
 
     Pre-flight: every run probes TCP 445, 135, 5985 (and the SQL port for
-    SQL_AG) on all servers, the F5 health file and the app check, and logs
+    SQL_AG) on all servers, the F5 IsAlive folders and the app check, and logs
     an [Access] line per server. In a DRY RUN the blockers (SMB or SQL port
-    closed, status not readable, health file missing, app already failing)
+    closed, status not readable, F5 not drainable, app already failing)
     are ATTENTION (exit code 3): run the dry run the day before a live run.
 
     Scheduled runs without a stored password: Install-StagedRebootTask.ps1
@@ -250,11 +251,11 @@ param(
 
     [string]$DomainSuffix,                                         # default: Staged-Reboot.settings.psd1 (leading dot optional)
     [string]$OutputDir = 'C:\Scripts\stage-reboot',
-    [string]$F5HealthRelPath = 'C$\inetpub\wwwroot\health.txt',   # path under \\<server>\
+
 
     [ValidateRange(5, 240)]  [int]$RebootTimeoutMinutes   = 30,   # max wait for a wave (or one serial node) to come back rebooted
-    [ValidateRange(0, 3600)] [int]$F5DrainSeconds         = 450,  # wait after pulling health.txt before rebooting the node
-    [ValidateRange(0, 600)]  [int]$F5MonitorSettleSeconds = 60,   # wait after restoring health.txt before the next node
+    [ValidateRange(0, 3600)] [int]$F5DrainSeconds         = 450,  # wait after taking the node's sites out of the pool, before the reboot
+    [ValidateRange(0, 600)]  [int]$F5MonitorSettleSeconds = 60,   # wait after putting them back, before the next node
 
     # F5 drain over IsAlive folders (readme section 6f): one folder per line under
     # \\<server>\C$\inetpub (TargetFolders.txt format). Warm-up before the restore,
@@ -307,8 +308,9 @@ param(
 #            * Normal waves: reboot all servers, then wait until EVERY server
 #              has really rebooted (boot time changed), then next wave.
 #            * "F5_Drain" waves: ONE NODE AT A TIME
-#              drain -> reboot -> confirm reboot -> restore health.txt ->
-#              let the F5 monitor settle -> next node.
+#              drain (IsAlive folders) -> reboot -> confirm reboot -> app
+#              check + warm-up -> restore IsAlive -> let the F5 monitor
+#              settle -> next node.
 #            * "SQL_AG" waves: ONE NODE AT A TIME
 #              AG health gate (all AGs HEALTHY, other cluster nodes Up) ->
 #              fail over AGs this node is primary for (ALTER AVAILABILITY
@@ -414,6 +416,7 @@ $ClusterLayoutProblems     = @()       # Test-SqlClusterLayout results (end of S
 $ClusterSkip               = @{}       # Server -> reason: not rebooted in this run (SQL cluster check)
 $PowerCycleSet             = @{}       # Server -> $true: power-cycled through vCenter instead of rebooted (-PowerCycle)
 $PowerCycleSkip            = @{}       # Server -> reason: picked for a power cycle that cannot be done (not restarted at all)
+$F5Skip                    = @{}       # Server -> reason: F5_Drain server that cannot be drained (not rebooted at all)
 $VmBySrv                   = @{}       # Server -> VM of a picked server (Get-VmInfo)
 $VCenterList               = @()       # -VCenter, split
 $PowerOffTimeoutSeconds    = $PowerOffTimeoutMinutes * 60   # max wait for PoweredOff after the guest shutdown
@@ -1878,12 +1881,12 @@ function Wait-ServersRebooted {
 }
 
 # ------------------------------------------------------------------------------
-# F5 drain / restore via health.txt
+# F5 drain / restore: IsAlive.aspx <-> IsAliveFalse.aspx in every listed folder
+# under \\<server>\C$\inetpub (the F5 monitors ask each site for IsAlive.aspx)
 # ------------------------------------------------------------------------------
-function Get-F5Paths {
+function Get-F5Root {
     param([string]$Server)
-    $Health = "\\$Server\$F5HealthRelPath"
-    return [PSCustomObject]@{ Health = $Health; Backup = "$Health.bak"; Leaf = (Split-Path -Path $Health -Leaf) }
+    return "\\$Server\C`$\inetpub"
 }
 
 # Lines of a list file (TargetFolders.txt / Urls.txt format): trimmed; blank
@@ -1950,65 +1953,121 @@ function Get-F5WarmTargets {
     return $Out.ToArray()
 }
 
-# BOTH / InPool / DRAINED (only the .bak) / NoHealthFile
-function Get-F5FileState {
+# Per listed folder: InPool (only the alive file) / Drained (only the drained
+# file) / Both / Missing (neither).
+function Get-F5FolderStates {
     param([string]$Server)
-    $P = Get-F5Paths -Server $Server
-    $HasHealth = Test-Path -LiteralPath $P.Health
-    $HasBackup = Test-Path -LiteralPath $P.Backup
-    if ($HasHealth -and $HasBackup) { return 'BOTH' }
-    if ($HasHealth) { return 'InPool' }
-    if ($HasBackup) { return 'DRAINED' }
-    return 'NoHealthFile'
+    $Root = Get-F5Root -Server $Server
+    foreach ($F in $F5Folders) {
+        $Dir = Join-Path $Root $F
+        $A = Test-Path -LiteralPath (Join-Path $Dir $F5AliveFile)
+        $D = Test-Path -LiteralPath (Join-Path $Dir $F5DrainedFile)
+        $S = if ($A -and $D) { 'Both' } elseif ($A) { 'InPool' } elseif ($D) { 'Drained' } else { 'Missing' }
+        [PSCustomObject]@{ Folder = $F; State = $S }
+    }
 }
 
-# Returns $true when the restore step applies after the reboot: the node is out
-# of the pool (live), or would be (dry run - Exit-F5Drain then only logs).
+# Folders (relative to the root, up to 3 levels deep) that hold the alive file
+# but are not in the list: such a site would stay in the pool during the reboot.
+function Find-F5UnlistedAlive {
+    param([string]$Server)
+    $Root   = Get-F5Root -Server $Server
+    $Listed = @{}
+    foreach ($F in $F5Folders) { $Listed[$F.ToLowerInvariant()] = $true }
+    $Found = New-Object System.Collections.Generic.List[string]
+    $Level = @($Root)
+    for ($Depth = 1; $Depth -le 3; $Depth++) {
+        $Next = New-Object System.Collections.Generic.List[string]
+        foreach ($D in $Level) {
+            foreach ($Sub in @(Get-ChildItem -LiteralPath $D -Directory -Force -ErrorAction SilentlyContinue)) {
+                $Rel = $Sub.FullName.Substring($Root.Length).TrimStart('\')
+                if (-not $Listed.ContainsKey($Rel.ToLowerInvariant()) -and (Test-Path -LiteralPath (Join-Path $Sub.FullName $F5AliveFile))) { $Found.Add($Rel) }
+                $Next.Add($Sub.FullName)
+            }
+        }
+        $Level = $Next.ToArray()
+    }
+    return $Found.ToArray()
+}
+
+# Whole server: BOTH (a folder has both files) / NotFound (no listed folder
+# found) / DRAINED (a folder is out of the pool) / InPool.
+function Get-F5FileState {
+    param([string]$Server)
+    $States = @(Get-F5FolderStates -Server $Server | ForEach-Object { $_.State })
+    if ($States -contains 'Both') { return 'BOTH' }
+    if (@($States | Where-Object { $_ -ne 'Missing' }).Count -eq 0) { return 'NotFound' }
+    if ($States -contains 'Drained') { return 'DRAINED' }
+    return 'InPool'
+}
+
+# Takes every listed site of the server out of the pool, then waits the drain
+# time. Throws - with nothing left renamed by this call - when it cannot.
+# Returns $true: the restore step applies after the reboot (in a dry run
+# Exit-F5Drain then only logs).
 function Enter-F5Drain {
     param([string]$Server, $St)
-    $P = Get-F5Paths -Server $Server
-    $HasHealth = Test-Path -LiteralPath $P.Health
-    $HasBackup = Test-Path -LiteralPath $P.Backup
-    Write-Log "[F5 DRAIN][$Server] $($P.Leaf) present: $HasHealth | $($P.Leaf).bak present: $HasBackup | path $($P.Health)" 'DEBUG' -Code 'f5.check'
-
-    if ($HasHealth -and $HasBackup) {
-        throw "Both $($P.Leaf) and $($P.Leaf).bak exist. Resolve manually before rebooting this node."
+    $Root   = Get-F5Root -Server $Server
+    $States = @(Get-F5FolderStates -Server $Server)
+    Write-Log "[F5 DRAIN][$Server] $(($States | ForEach-Object { "$($_.Folder)=$($_.State)" }) -join ', ')" 'DEBUG' -Code 'f5.check'
+    $Both = @($States | Where-Object { $_.State -eq 'Both' } | ForEach-Object { $_.Folder })
+    if ($Both.Count -gt 0) { throw "Both $F5AliveFile and $F5DrainedFile exist in: $($Both -join ', '). Resolve manually before rebooting this node." }
+    if (@($States | Where-Object { $_.State -ne 'Missing' }).Count -eq 0) { throw "No listed folder has $F5AliveFile or $F5DrainedFile - the node cannot be drained, so it is not rebooted." }
+    foreach ($M in @($States | Where-Object { $_.State -eq 'Missing' })) {
+        Write-Log "[F5 DRAIN][$Server] $($M.Folder): neither $F5AliveFile nor $F5DrainedFile - folder left out." 'WARN' -Code 'f5.folder.missing'
     }
-    if ($HasBackup) {
-        Write-Log "[F5 DRAIN][$Server] Already drained ($($P.Leaf).bak left by an earlier run). It will be restored after the reboot." 'WARN'
-        return $true
-    }
-    if (-not $HasHealth) {
-        Write-Log "[F5 DRAIN][$Server] $($P.Leaf) not found - node cannot be drained. Rebooting without drain." 'WARN'
-        return $false
-    }
+    $Already = @($States | Where-Object { $_.State -eq 'Drained' } | ForEach-Object { $_.Folder })
+    if ($Already.Count -gt 0) { Write-Log "[F5 DRAIN][$Server] Already out of the pool (left by an earlier run): $($Already -join ', '). Restored after the reboot too." 'WARN' -Code 'f5.already' }
+    $ToDrain = @($States | Where-Object { $_.State -eq 'InPool' } | ForEach-Object { $_.Folder })
     if ($DryRun) {
-        Write-Log "[DRY-RUN][F5 DRAIN][$Server] Would rename $($P.Leaf) -> $($P.Leaf).bak and wait $F5DrainSeconds s."
+        Write-Log "[DRY-RUN][F5 DRAIN][$Server] Would rename $F5AliveFile -> $F5DrainedFile in $($ToDrain.Count) folder(s) and wait $F5DrainSeconds s."
         return $true
     }
 
-    Invoke-Timed "rename $($P.Leaf) -> .bak on $Server" { Rename-Item -LiteralPath $P.Health -NewName "$($P.Leaf).bak" -ErrorAction Stop }
-    Add-Timeline $St 'f5.drained' "$($P.Leaf) renamed, waiting $F5DrainSeconds s"
-    Write-Log "[F5 DRAIN][$Server] $($P.Leaf) renamed. Draining connections for $F5DrainSeconds s..."
+    $Done = New-Object System.Collections.Generic.List[string]
+    foreach ($F in $ToDrain) {
+        try {
+            Rename-Item -LiteralPath (Join-Path (Join-Path $Root $F) $F5AliveFile) -NewName $F5DrainedFile -ErrorAction Stop
+            $Done.Add($F)
+        } catch {
+            $Msg  = Get-InnermostMessage $_.Exception
+            $Back = 0
+            foreach ($B in $Done) {
+                try { Rename-Item -LiteralPath (Join-Path (Join-Path $Root $B) $F5DrainedFile) -NewName $F5AliveFile -ErrorAction Stop; $Back++ }
+                catch { Write-LogError "[F5 DRAIN][$Server] $B could not be renamed back: $(Get-InnermostMessage $_.Exception). THIS SITE IS STILL OUT OF THE POOL." $_ }
+            }
+            throw "F5 drain failed at $F`: $Msg. $Back of the $($Done.Count) folder(s) renamed by this run were renamed back; the server was not rebooted."
+        }
+    }
+    Add-Timeline $St 'f5.drained' "$($Done.Count) folder(s) renamed, waiting $F5DrainSeconds s"
+    Write-Log "[F5 DRAIN][$Server] $F5AliveFile renamed in $($Done.Count) folder(s)$(if ($Already.Count) { " ($($Already.Count) already out)" }). Draining connections for $F5DrainSeconds s..."
     Start-Sleep -Seconds $F5DrainSeconds
     Add-Timeline $St 'f5.drain.wait.done'
     return $true
 }
 
+# Puts every drained listed folder back into the pool. A folder with both files
+# is left alone (WARN). Throws when a rename fails, naming the folders.
 function Exit-F5Drain {
     param([string]$Server, $St)
-    $P = Get-F5Paths -Server $Server
     if ($DryRun) {
-        Write-Log "[DRY-RUN][F5 RECOVERY][$Server] Would rename $($P.Leaf).bak -> $($P.Leaf)."
+        Write-Log "[DRY-RUN][F5 RECOVERY][$Server] Would rename $F5DrainedFile -> $F5AliveFile in every drained folder."
         return
     }
-    if (Test-Path -LiteralPath $P.Health) {
-        Write-Log "[F5 RECOVERY][$Server] $($P.Leaf) already present; leaving $($P.Leaf).bak for manual review." 'WARN'
-        return
+    $Root   = Get-F5Root -Server $Server
+    $States = @(Get-F5FolderStates -Server $Server)
+    foreach ($B in @($States | Where-Object { $_.State -eq 'Both' })) {
+        Write-Log "[F5 RECOVERY][$Server] $($B.Folder): $F5AliveFile already present; $F5DrainedFile left for manual review." 'WARN' -Code 'f5.restore.both'
     }
-    Invoke-Timed "rename $($P.Leaf).bak -> $($P.Leaf) on $Server" { Rename-Item -LiteralPath $P.Backup -NewName $P.Leaf -ErrorAction Stop }
-    if ($null -ne $St) { Add-Timeline $St 'f5.restored' }
-    Write-Log "[F5 RECOVERY][$Server] $($P.Leaf) restored. Node returning to pool."
+    $ToRestore = @($States | Where-Object { $_.State -eq 'Drained' } | ForEach-Object { $_.Folder })
+    $Failed = New-Object System.Collections.Generic.List[string]
+    foreach ($F in $ToRestore) {
+        try { Rename-Item -LiteralPath (Join-Path (Join-Path $Root $F) $F5DrainedFile) -NewName $F5AliveFile -ErrorAction Stop }
+        catch { $Failed.Add("$F ($(Get-InnermostMessage $_.Exception))") }
+    }
+    if ($Failed.Count -gt 0) { throw "F5 restore failed in: $($Failed -join ', ')" }
+    if ($null -ne $St) { Add-Timeline $St 'f5.restored' "$($ToRestore.Count) folder(s)" }
+    Write-Log "[F5 RECOVERY][$Server] $($ToRestore.Count) folder(s) restored. Node returning to pool."
 }
 
 # ------------------------------------------------------------------------------
@@ -3864,6 +3923,11 @@ function Invoke-Wave {
             Write-Log "[PowerCycle][$Server] SKIPPED - $($PowerCycleSkip[$Server]). Not restarted at all: a normal reboot would not apply the VMware change." 'WARN' -Code 'server.skip.powercycle'
             continue
         }
+        if ($F5Skip.ContainsKey($Server)) {
+            $St.Action = "Skipped (F5: $($F5Skip[$Server]))"
+            Write-Log "[F5][$Server] SKIPPED - $($F5Skip[$Server]). Not rebooted: a site would stay in the F5 pool while the server is down." 'WARN' -Code 'server.skip.f5'
+            continue
+        }
         if ($ClusterSkip.ContainsKey($Server)) {
             $St.Action = 'Skipped (SQL cluster check)'
             $St.Error  = $ClusterSkip[$Server]
@@ -3951,7 +4015,7 @@ function Invoke-Wave {
             Write-LogError "[Reboot][$Server] ERROR: $($_.Exception.Message)" $_ 'ERROR' 'server.error'
             if ($Drained) {
                 try { Exit-F5Drain -Server $Server -St $St }
-                catch { Write-LogError "[F5 RECOVERY][$Server] FAILED to restore health file: $($_.Exception.Message). NODE IS STILL OUT OF THE POOL." $_ }
+                catch { Write-LogError "[F5 RECOVERY][$Server] FAILED to put the sites back: $($_.Exception.Message). NODE IS STILL OUT OF THE POOL." $_ }
             }
             if ($St.SqlPaused) {
                 try { Resume-SqlClusterNode -Server $Server -St $St }
@@ -3999,7 +4063,7 @@ function Invoke-Wave {
                 $WaveStop = "$Server failed the app check after its reboot ($($St.AppAfter))"
                 if ($IsSql -and -not $script:SqlStopReason) { $script:SqlStopReason = $WaveStop }
                 if ($Drained) {
-                    Write-Log "[F5][$Server] NOT returned to the F5 pool: the app check failed. The health file stays renamed (.bak) - restore it by hand once the app works (readme section 12)." 'ERROR' -Code 'f5.kept.out'
+                    Write-Log "[F5][$Server] NOT returned to the F5 pool: the app check failed. The listed folders keep $F5DrainedFile - rename it back to $F5AliveFile by hand once the app works (readme section 6f)." 'ERROR' -Code 'f5.kept.out'
                     $Drained = $false
                 }
                 Write-Log "[$Server] The other nodes of wave '$WaveName' are not touched in this run; the other waves continue." 'ERROR' -Code 'wave.stopped'
@@ -4007,7 +4071,7 @@ function Invoke-Wave {
             if ($Drained) {
                 try { Exit-F5Drain -Server $Server -St $St }
                 catch {
-                    Write-LogError "[F5 RECOVERY][$Server] FAILED to restore health file: $($_.Exception.Message)" $_
+                    Write-LogError "[F5 RECOVERY][$Server] FAILED to put the sites back: $($_.Exception.Message)" $_
                     throw "Aborting: $Server rebooted but could not be returned to the F5 pool; not draining further nodes."
                 }
                 Write-Log "[F5][$Server] Waiting $F5MonitorSettleSeconds s for the F5 monitor to mark the node up..."
@@ -4191,7 +4255,7 @@ function Write-HtmlReport {
         & $Add "<tr class=wave><td colspan=$($Cols.Count)>$WaveNo. $(& $Enc $W) <span class=small>($($Members.Count) server$(if ($Members.Count -ne 1) { 's' }))</span>$Tag</td></tr>`n"
         foreach ($Server in $Members) {
             $R   = $ByServer[$Server]
-            $Bad = ($R.Status -in @('Unreachable', 'NOT REBOOTED')) -or ($R.Action -in (@('Error', 'Skipped (reboot state unknown)', 'Skipped (locked by another run)', 'Skipped (wave stopped)', 'Not reached') + $SqlSkipActions + $SccmSkipActions)) -or ($R.Action -like 'Skipped (power cycle:*') -or ($R.Action -match $InstallBadPattern) -or
+            $Bad = ($R.Status -in @('Unreachable', 'NOT REBOOTED')) -or ($R.Action -in (@('Error', 'Skipped (reboot state unknown)', 'Skipped (locked by another run)', 'Skipped (wave stopped)', 'Not reached') + $SqlSkipActions + $SccmSkipActions)) -or ($R.Action -like 'Skipped (power cycle:*') -or ($R.Action -like 'Skipped (F5:*') -or ($R.Action -match $InstallBadPattern) -or
                    $R.BuildAttention -or $R.SqlAttention -or ($R.F5State -eq 'DRAINED') -or $R.AppAttention -or ($R.FailBack -match $FailBackBadPattern)
             $RowClass = if ($Bad) { 'bad' } elseif ($R.Status -eq 'Rebooted') { 'good' } else { '' }
             $CheckClass = if ($R.BuildCheck -eq 'OK') { 'ok' } elseif ($R.BuildAttention) { 'badt' } else { 'warnt' }
@@ -4384,7 +4448,7 @@ try {
     Write-Log "Run $RunId environment" 'DEBUG' -Code 'run.environment' -Data (Get-RunEnvironment)
     Write-Log "Parameters and settings" 'DEBUG' -Code 'run.parameters' -Data ([ordered]@{
         CsvPath = $CsvPath; Live = [bool]$Live; RebootAll = [bool]$RebootAll; Force = [bool]$Force
-        DomainSuffix = $DomainSuffix; DomainSuffixSource = $DomainSuffixSource; OutputDir = $OutputDir; F5HealthRelPath = $F5HealthRelPath
+        DomainSuffix = $DomainSuffix; DomainSuffixSource = $DomainSuffixSource; OutputDir = $OutputDir
         RebootTimeoutMinutes = $RebootTimeoutMinutes; F5DrainSeconds = $F5DrainSeconds
         F5MonitorSettleSeconds = $F5MonitorSettleSeconds; SqlSyncTimeoutMinutes = $SqlSyncTimeoutMinutes
         ClusterDrainTimeoutMinutes = $ClusterDrainTimeoutMinutes
@@ -4514,7 +4578,8 @@ try {
             AppBefore    = ''       # app check result at the pre-check
             AppAfter     = ''       # ... after the reboot
             AppOk        = $null    # $false = failed after the reboot
-            F5Before     = ''       # health file at the pre-check: InPool / DRAINED / NoHealthFile / BOTH
+            F5Before     = ''       # IsAlive folders at the pre-check: InPool / DRAINED / NotFound / BOTH
+            F5Detail     = ''       # ... "<in pool>/<listed> in pool"
             Access       = ''       # pre-check access probe, one line
             Timing       = [ordered]@{}
             Timeline     = New-Object System.Collections.Generic.List[object]
@@ -4531,6 +4596,9 @@ try {
     # Natural sort: Wave2 before Wave10
     $SortedWaves = @($WaveGroups.Keys | Sort-Object { [regex]::Replace($_, '\d+', { $args[0].Value.PadLeft(10, '0') }) })
     if ($State.Count -eq 0) { Stop-Run "CSV file $CsvPath contains no usable server rows. Nothing was changed." }
+    if (-not $InstallOnly -and -not $F5FolderMode -and @($State.Values | Where-Object { $_.Wave -like $F5WaveTag }).Count -gt 0) {
+        Stop-Run "F5_Drain waves need -F5FoldersFile (the IsAlive folders, TargetFolders.txt format). Nothing was changed."
+    }
 
     # --- Power cycle (VMware): which servers ---
     if ($PowerCycleAsked) {
@@ -4826,7 +4894,13 @@ try {
             $St.SccmMissing = @($Sccm.Updates).Count
             if ($Sccm.State -ne 'Ready') { Write-Log "[Pre-Check][$Server] $($Sccm.Text)" $(if ($Sccm.State -eq 'NoClient') { 'INFO' } else { 'WARN' }) -Code 'precheck.sccm' }
             if ($St.Wave -like $F5WaveTag -and -not $InstallOnly) {
-                $St.F5Before = Get-F5FileState -Server $Server
+                $F5States     = @(Get-F5FolderStates -Server $Server)
+                $St.F5Before  = Get-F5FileState -Server $Server
+                $St.F5Detail  = "$(@($F5States | Where-Object { $_.State -eq 'InPool' }).Count)/$($F5States.Count) in pool"
+                $F5Unlisted   = @(Find-F5UnlistedAlive -Server $Server)
+                if ($St.F5Before -eq 'NotFound') { $F5Skip[$Server] = "no listed $F5AliveFile folder found" }
+                elseif ($F5Unlisted.Count -gt 0) { $F5Skip[$Server] = "$F5AliveFile outside the list: $($F5Unlisted -join ', ')" }
+                Write-Log "[Pre-Check][$Server] F5: $(($F5States | ForEach-Object { "$($_.Folder)=$($_.State)" }) -join ', ')$(if ($F5Unlisted.Count) { " | NOT in the list: $($F5Unlisted -join ', ')" })" $(if ($F5Skip.ContainsKey($Server) -or $St.F5Before -ne 'InPool') { 'WARN' } else { 'DEBUG' }) -Code 'precheck.f5'
             }
             if ((Test-HasAppCheck $St) -and -not $InstallOnly) {
                 $App = Get-AppHealth -Server $Server -St $St
@@ -4881,9 +4955,9 @@ try {
             if ($null -eq $Pre.NeedsReboot) { $Bad += 'pending reboot not readable (Remote Registry, WinRM and WMI failed)' }
         }
         if ($St.F5Before) {
-            $Parts += "F5 file $($St.F5Before)"
-            if ($St.F5Before -eq 'NoHealthFile') { $Bad += "F5 health file not found ($F5HealthRelPath) - would be rebooted WITHOUT drain" }
-            if ($St.F5Before -eq 'BOTH') { $Bad += 'F5 health file AND its .bak exist - fix by hand first' }
+            $Parts += "F5 folders $($St.F5Detail)"
+            if ($F5Skip.ContainsKey($Server)) { $Bad += "F5: $($F5Skip[$Server]) - this server would be SKIPPED" }
+            if ($St.F5Before -eq 'BOTH') { $Bad += "F5: $F5AliveFile AND $F5DrainedFile in the same folder - fix by hand first" }
         }
         if ($St.AppBefore) {
             $Parts += "app $($St.AppBefore)"
@@ -5037,7 +5111,7 @@ try {
                 $F5State = 'Unknown'
             } else {
                 $F5State = Get-F5FileState -Server $Server
-                if ($F5State -eq 'BOTH') { $F5State = 'InPool' }   # the health file is there
+                if ($F5State -eq 'BOTH') { $F5State = 'InPool' }   # the alive file is there
             }
         }
 
@@ -5215,6 +5289,7 @@ try {
     $SccmSkipped  = @($Summary | Where-Object { $_.Action -in $SccmSkipActions })
     $LockSkipped  = @($Summary | Where-Object { $_.Action -eq 'Skipped (locked by another run)' })
     $PcSkipped    = @($Summary | Where-Object { $_.Action -like 'Skipped (power cycle:*' })
+    $F5Skipped    = @($Summary | Where-Object { $_.Action -like 'Skipped (F5:*' })
     $AppProblems  = @($Summary | Where-Object { $_.AppAttention -eq $true })
     $WaveStopped  = @($Summary | Where-Object { $_.Action -eq 'Skipped (wave stopped)' })
     $PreFlightBad = if ($DryRun) { @($AccessProblems) } else { @() }   # live: their effects are listed anyway
@@ -5230,7 +5305,7 @@ try {
     $BuildOk      = @($Summary | Where-Object { $_.BuildCheck -eq 'OK' }).Count
     $BuildProblems = @($Summary | Where-Object { $_.BuildAttention -eq $true })
 
-    $NeedsAttention = $AbortReason -or $NotRebooted -or $Unreachable -or $Errors -or $SkipUnknown.Count -or $SqlSkipped.Count -or $SqlStopReason -or $StillDrained.Count -or $SqlProblems.Count -or $BuildProblems.Count -or @($ClusterLayoutProblems).Count -or $SccmSkipped.Count -or $LockSkipped.Count -or $InstallBad.Count -or $AppProblems.Count -or $WaveStopped.Count -or $PreFlightBad.Count -or $FailBackBad.Count -or $PcSkipped.Count
+    $NeedsAttention = $AbortReason -or $NotRebooted -or $Unreachable -or $Errors -or $SkipUnknown.Count -or $SqlSkipped.Count -or $SqlStopReason -or $StillDrained.Count -or $SqlProblems.Count -or $BuildProblems.Count -or @($ClusterLayoutProblems).Count -or $SccmSkipped.Count -or $LockSkipped.Count -or $InstallBad.Count -or $AppProblems.Count -or $WaveStopped.Count -or $PreFlightBad.Count -or $FailBackBad.Count -or $PcSkipped.Count -or $F5Skipped.Count
 
     # Per-server timelines (debug log only)
     foreach ($St in $State.Values) {
@@ -5253,6 +5328,7 @@ try {
     Write-Log "  Skipped (SCCM still installing): $($SccmSkipped.Count)"
     Write-Log "  Skipped (another run on it)    : $($LockSkipped.Count)"
     if ($PowerCycleSet.Count -gt 0) { Write-Log "  Skipped (power cycle problem)  : $($PcSkipped.Count)" }
+    if ($F5Skipped.Count -gt 0) { Write-Log "  Skipped (F5 not drainable)     : $($F5Skipped.Count)" }
     if ($InstallOnly) {
         Write-Log "  Update installed (-InstallOnly): $Installed"
         Write-Log "  Install failed / not finished  : $($InstallBad.Count)"
@@ -5278,6 +5354,9 @@ try {
     foreach ($S in $PcSkipped) {
         $Attention.Add("Power cycle $($S.Server): $($S.Action -replace '^Skipped \(power cycle: (.*)\)$', '$1') - NOT restarted at all")
     }
+    foreach ($S in $F5Skipped) {
+        $Attention.Add("F5 $($S.Server): $($S.Action -replace '^Skipped \(F5: (.*)\)$', '$1') - NOT rebooted")
+    }
     foreach ($S in $SccmSkipped) {
         $Attention.Add("SCCM $($S.Server): still installing updates, NOT rebooted$(if ($S.Error) { " - $($S.Error)" } elseif ($S.SccmAfter) { " - $($S.SccmAfter)" })")
     }
@@ -5297,7 +5376,7 @@ try {
         $Attention.Add("SQL_AG maintenance stopped for the rest of the run: $SqlStopReason")
     }
     if ($StillDrained.Count -gt 0) {
-        $Attention.Add("Restore health file manually on: $(($StillDrained | ForEach-Object { $_.Server }) -join ', ')")
+        $Attention.Add("Rename $F5DrainedFile back to $F5AliveFile by hand (in the listed folders) on: $(($StillDrained | ForEach-Object { $_.Server }) -join ', ')")
     }
     foreach ($S in @($SqlProblems | Where-Object { $SqlSkipped -notcontains $_ })) {   # skipped ones are listed above
         $Attention.Add("SQL $($S.Server): cluster node $($S.ClusterNodeState) | $($S.SqlAfter)")
@@ -5331,6 +5410,7 @@ try {
         'Skipped - SCCM installing'  = @{ N = $SccmSkipped.Count; Warn = $true }
         'Skipped - other run'        = @{ N = $LockSkipped.Count; Warn = $true }
         'Skipped - power cycle'      = @{ N = $PcSkipped.Count; Warn = $true }
+        'Skipped - F5 not drainable' = @{ N = $F5Skipped.Count; Warn = $true }
         'Update installed'           = @{ N = $Installed }
         'Install failed'             = @{ N = $InstallBad.Count; Warn = $true }
         'Errors'                     = @{ N = $Errors; Warn = $true }

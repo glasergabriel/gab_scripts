@@ -97,7 +97,7 @@ function Remove-InstallFiles { param([string]$Server, [string]$Kb) Write-Log "TE
 # App check and access probe (T_APPFAIL: app check fails on matching servers
 # after their reboot - before it too with T_APPFAILBEFORE; T_BLOCKED: list of
 # short-name:port that do not answer, e.g. "sql-01:1433,web-02:5985";
-# T_F5DIR: folder with <short name>\health.txt for F5_Drain waves)
+# T_F5DIR: folder with <short name>\<IsAlive folder>\IsAlive.aspx for F5_Drain waves)
 $AppCheckMinutes     = 0.05
 $AppCheckPollSeconds = 1
 function Test-TcpPorts { param([object[]]$Targets, [int]$TimeoutMs)
@@ -109,9 +109,7 @@ function Get-AppHealth { param([string]$Server, $St)
     $Fail = $env:T_APPFAIL -and $Server -like "$($env:T_APPFAIL)*" -and ($Ctx.Stage -eq 'STAGE2' -or $env:T_APPFAILBEFORE)
     if ($Fail) { return [PSCustomObject]@{ Ok = $false; Text = 'FAILED: W3SVC Stopped' } }
     [PSCustomObject]@{ Ok = $true; Text = 'OK: W3SVC Running' } }
-function Get-F5Paths { param([string]$Server)
-    $Health = Join-Path $env:T_F5DIR "$(($Server -split '\.')[0])\health.txt"
-    [PSCustomObject]@{ Health = $Health; Backup = "$Health.bak"; Leaf = 'health.txt' } }
+function Get-F5Root { param([string]$Server) Join-Path $env:T_F5DIR (($Server -split '\.')[0]) }
 
 # Power cycle (VMware) - T_VCENTERFAIL: vCenter refuses the connection;
 # T_VMMISSING / T_VMNOTOOLS: VM not found / VMware Tools not running for

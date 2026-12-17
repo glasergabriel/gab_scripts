@@ -255,6 +255,18 @@ param(
     [ValidateRange(5, 240)]  [int]$RebootTimeoutMinutes   = 30,   # max wait for a wave (or one serial node) to come back rebooted
     [ValidateRange(0, 3600)] [int]$F5DrainSeconds         = 450,  # wait after pulling health.txt before rebooting the node
     [ValidateRange(0, 600)]  [int]$F5MonitorSettleSeconds = 60,   # wait after restoring health.txt before the next node
+
+    # F5 drain over IsAlive folders (readme section 6f): one folder per line under
+    # \\<server>\C$\inetpub (TargetFolders.txt format). Warm-up before the restore,
+    # run ON the server over WinRM: the exe, then every URL (Urls.txt format,
+    # localhost -> server name) and http://localhost:<port>/health-check must answer 200.
+    [string]$F5FoldersFile,
+    [string]$F5AliveFile   = 'IsAlive.aspx',                       # F5 monitor file in each folder
+    [string]$F5DrainedFile = 'IsAliveFalse.aspx',                  # its name while the node is out of the pool
+    [string]$F5WarmUrlsFile,
+    [string[]]$F5HealthPorts,                                      # comma lists are fine
+    [string]$F5WakeUpExe,                                          # local path on the servers
+    [string]$F5WakeUpArgs,
     [ValidateRange(5, 480)]  [int]$SqlSyncTimeoutMinutes  = 30,   # max wait for all AGs to be HEALTHY after a SQL node returns
     [ValidateRange(1, 120)]  [int]$ClusterDrainTimeoutMinutes = 10, # max wait for a paused SQL cluster node to drain its roles
 
@@ -1872,6 +1884,70 @@ function Get-F5Paths {
     param([string]$Server)
     $Health = "\\$Server\$F5HealthRelPath"
     return [PSCustomObject]@{ Health = $Health; Backup = "$Health.bak"; Leaf = (Split-Path -Path $Health -Leaf) }
+}
+
+# Lines of a list file (TargetFolders.txt / Urls.txt format): trimmed; blank
+# lines and lines starting with # left out; duplicates (any case) dropped,
+# the first spelling kept.
+function Read-ListFile {
+    param([string]$Path)
+    $Seen = @{}
+    $Out  = New-Object System.Collections.Generic.List[string]
+    foreach ($Line in [System.IO.File]::ReadAllLines($Path)) {
+        $T = $Line.Trim()
+        if (-not $T -or $T.StartsWith('#')) { continue }
+        $K = $T.ToLowerInvariant()
+        if ($Seen.ContainsKey($K)) { continue }
+        $Seen[$K] = $true
+        $Out.Add($T)
+    }
+    return $Out.ToArray()
+}
+
+# One line of the IsAlive folder list -> folder under C$\inetpub (no leading or
+# trailing backslash). Throws on anything that is not a plain relative path.
+function ConvertTo-F5Folder {
+    param([string]$Line)
+    $F = "$Line".Trim().Trim('\').Trim()
+    if (-not $F -or $F -match '\.\.' -or $F -notmatch '^[A-Za-z0-9_.$ -]+(\\[A-Za-z0-9_.$ -]+)*$') {
+        throw "bad folder '$Line' (a folder under C`$\inetpub, e.g. CRM\CRM)"
+    }
+    return $F
+}
+
+# Port numbers from comma lists (powershell.exe -File passes "9001,9002" as
+# ONE string). Trimmed, duplicates dropped, order kept. Throws unless 1-65535.
+function Split-PortList {
+    param([string[]]$Values)
+    $Out = New-Object System.Collections.Generic.List[int]
+    foreach ($V in @($Values)) {
+        foreach ($Part in ("$V" -split ',')) {
+            $P = $Part.Trim()
+            if (-not $P) { continue }
+            $N = 0
+            if (-not [int]::TryParse($P, [ref]$N) -or $N -lt 1 -or $N -gt 65535) { throw "bad port '$P' (1-65535)" }
+            if (-not $Out.Contains($N)) { $Out.Add($N) }
+        }
+    }
+    return $Out.ToArray()
+}
+
+# What the warm-up checks on one server: every URL with the host "localhost"
+# replaced by the server name (like the application team's script), then
+# http://localhost:<port>/health-check per port. Duplicates (any case) dropped.
+function Get-F5WarmTargets {
+    param([string]$Server, [string[]]$Urls, [int[]]$Ports)
+    $All = @(foreach ($U in @($Urls | Where-Object { $_ })) { $U -replace '(?i)^(https?://)localhost(?=[:/]|$)', "`${1}$Server" })
+    $All += @(foreach ($P in @($Ports | Where-Object { $_ })) { "http://localhost:$P/health-check" })
+    $Seen = @{}
+    $Out  = New-Object System.Collections.Generic.List[string]
+    foreach ($T in $All) {
+        $K = $T.ToLowerInvariant()
+        if ($Seen.ContainsKey($K)) { continue }
+        $Seen[$K] = $true
+        $Out.Add($T)
+    }
+    return $Out.ToArray()
 }
 
 # BOTH / InPool / DRAINED (only the .bak) / NoHealthFile
@@ -4312,6 +4388,8 @@ try {
         RebootTimeoutMinutes = $RebootTimeoutMinutes; F5DrainSeconds = $F5DrainSeconds
         F5MonitorSettleSeconds = $F5MonitorSettleSeconds; SqlSyncTimeoutMinutes = $SqlSyncTimeoutMinutes
         ClusterDrainTimeoutMinutes = $ClusterDrainTimeoutMinutes
+        F5FoldersFile = $F5FoldersFile; F5AliveFile = $F5AliveFile; F5DrainedFile = $F5DrainedFile; F5WarmUrlsFile = $F5WarmUrlsFile
+        F5HealthPorts = @($F5HealthPorts); F5WakeUpExe = $F5WakeUpExe; F5WakeUpArgs = $F5WakeUpArgs
         ExpectedBuildsPath = $ExpectedBuildsPath
         LogLevel = $LogLevel; ShutdownGraceSeconds = $ShutdownGraceSeconds; PollIntervalSeconds = $PollIntervalSeconds; ParallelChecks = $ParallelChecks
         PollTimeoutSeconds = $PollTimeoutSeconds; BootStableSeconds = $BootStableSeconds
@@ -4328,6 +4406,33 @@ try {
     if ($InstallOnly -and $PowerCycleAsked) { Stop-Run "-InstallOnly never reboots: leave out -PowerCycle / -PowerCycleAll. Nothing was changed." }
     if ($PowerCycleAll -and $PowerCycleNames.Count -gt 0) { Stop-Run "Give -PowerCycle <servers> or -PowerCycleAll, not both. Nothing was changed." }
     if ($PowerCycleAsked -and $VCenterList.Count -eq 0) { Stop-Run "-PowerCycle needs -VCenter (the vCenter server(s) of these VMs). Nothing was changed." }
+
+    # --- F5 drain: IsAlive folders and the warm-up lists ---
+    $F5Folders = @(); $F5WarmUrls = @(); $F5Ports = @()
+    $F5WarmAsked = [bool]$F5WarmUrlsFile -or @($F5HealthPorts | Where-Object { $_ }).Count -gt 0 -or [bool]$F5WakeUpExe
+    if ($F5WarmAsked -and -not $F5FoldersFile) { Stop-Run "-F5WarmUrlsFile, -F5HealthPorts and -F5WakeUpExe need -F5FoldersFile (the IsAlive folders). Nothing was changed." }
+    foreach ($N in @($F5AliveFile, $F5DrainedFile)) {
+        if ($N -notmatch '^[A-Za-z0-9_.-]{1,100}$') { Stop-Run "-F5AliveFile / -F5DrainedFile: '$N' is not a plain file name. Nothing was changed." }
+    }
+    if ($F5AliveFile -eq $F5DrainedFile) { Stop-Run "-F5AliveFile and -F5DrainedFile must differ. Nothing was changed." }
+    if ($F5FoldersFile) {
+        if (-not (Test-Path -LiteralPath $F5FoldersFile -PathType Leaf)) { Stop-Run "-F5FoldersFile not found: $F5FoldersFile. Nothing was changed." }
+        try { $F5Folders = @(Read-ListFile $F5FoldersFile | ForEach-Object { ConvertTo-F5Folder $_ } | Sort-Object -Unique) }
+        catch { Stop-Run "-F5FoldersFile $F5FoldersFile`: $($_.Exception.Message). Nothing was changed." }
+        if ($F5Folders.Count -eq 0) { Stop-Run "-F5FoldersFile $F5FoldersFile has no folder in it. Nothing was changed." }
+    }
+    if ($F5WarmUrlsFile) {
+        if (-not (Test-Path -LiteralPath $F5WarmUrlsFile -PathType Leaf)) { Stop-Run "-F5WarmUrlsFile not found: $F5WarmUrlsFile. Nothing was changed." }
+        $F5WarmUrls = @(Read-ListFile $F5WarmUrlsFile)
+        $BadUrl = @($F5WarmUrls | Where-Object { $_ -notmatch '^https?://[^/\s]' -or $_ -match '\s' }) | Select-Object -First 1
+        if ($BadUrl) { Stop-Run "-F5WarmUrlsFile $F5WarmUrlsFile`: not a URL: '$BadUrl'. Nothing was changed." }
+    }
+    try { $F5Ports = @(Split-PortList $F5HealthPorts) } catch { Stop-Run "-F5HealthPorts: $($_.Exception.Message). Nothing was changed." }
+    if ($F5WakeUpExe -and ($F5WakeUpExe -notmatch '^[A-Za-z]:\\[^"]+\.exe$' -or $F5WakeUpExe -match '\.\.')) { Stop-Run "-F5WakeUpExe must be a local path on the servers, e.g. C:\Tools\WakeUp.exe. Nothing was changed." }
+    $F5FolderMode = $F5Folders.Count -gt 0
+    if ($F5FolderMode) {
+        Write-Log "F5 drain: $($F5Folders.Count) IsAlive folder(s), $($F5WarmUrls.Count) URL(s), $($F5Ports.Count) health port(s)$(if ($F5WakeUpExe) { ', WakeUp exe' })" 'INFO' -Code 'f5.config' -Data ([ordered]@{ folders = $F5Folders; urls = $F5WarmUrls.Count; ports = $F5Ports; exe = $F5WakeUpExe; alive = $F5AliveFile; drained = $F5DrainedFile })
+    }
     if ($DomainSuffixSource -eq 'none') {
         Write-Log "No -DomainSuffix and no DomainSuffix in $SettingsPath`: short names in the CSV are used as they are, and the AD domain is NOT masked in the debug bundle. Create that file (see Staged-Reboot.settings.example.psd1)." 'WARN' -Code 'run.domainsuffix.none'
     }

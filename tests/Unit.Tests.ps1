@@ -727,3 +727,23 @@ Assert-That ($St.Verified -and $St.Timing['BootTimeAfter'] -eq $B1.AddSeconds(2)
 $St = Invoke-FakeWait @((New-DownPoll 'no answer within 30 s (during net use)' $true 'net use'), (New-UpPoll $B1))
 Assert-That ($St.Verified -and @($Logged | Where-Object { $_ -eq 'DEBUG [Poll #1][web-01] no answer within 30 s (during net use)' }).Count -eq 1) 'timed-out check: logged at DEBUG with its step, waiting goes on' (($Logged | Select-Object -First 4) -join ' | ')
 Assert-That (@($Logged | Where-Object { $_ -like 'DEBUG `[Wait`]`[web-01`] still waiting *Last: poll #1: no answer within 30 s (during net use)*' }).Count -ge 1) 'still-waiting line at DEBUG names the last check' (($Logged | Where-Object { $_ -like '*Wait*' }) -join ' | ')
+
+Write-Host '=== F5 drain: lists (2.24.0)'
+. ([scriptblock]::Create((Get-FunctionText 'Read-ListFile', 'ConvertTo-F5Folder', 'Split-PortList', 'Get-F5WarmTargets')))
+$ListDir = New-TestDir 'f5lists'
+$ListFile = Join-Path $ListDir 'list.txt'
+[System.IO.File]::WriteAllText($ListFile, "a`r`n`r`n  B  `r`n# x`r`nb`r`nc")
+$L = @(Read-ListFile $ListFile)
+Assert-That (($L -join '|') -eq 'a|B|c') 'Read-ListFile: trimmed, blank and # lines dropped, duplicates (any case) dropped, first spelling kept' ($L -join '|')
+Assert-That ((ConvertTo-F5Folder '  CRM\CRM\ ') -eq 'CRM\CRM') 'ConvertTo-F5Folder: trimmed, trailing \ dropped' (ConvertTo-F5Folder '  CRM\CRM\ ')
+Assert-That ((ConvertTo-F5Folder '\wwwroot\Config\') -eq 'wwwroot\Config') 'ConvertTo-F5Folder: leading \ dropped'
+$Thrown = 0
+foreach ($Bad in @('..\x', 'C:\x', 'a"b', '')) { try { $null = ConvertTo-F5Folder $Bad } catch { $Thrown++ } }
+Assert-That ($Thrown -eq 4) 'ConvertTo-F5Folder: .., drive, quote and empty refused' "$Thrown of 4 thrown"
+$Ports = @(Split-PortList @('9001, 9002', '9001'))
+Assert-That (($Ports -join ',') -eq '9001,9002') 'Split-PortList: comma lists split, duplicates dropped' ($Ports -join ',')
+$Thrown = 0
+foreach ($Bad in @('0', '70000', 'x')) { try { $null = Split-PortList @($Bad) } catch { $Thrown++ } }
+Assert-That ($Thrown -eq 3) 'Split-PortList: 0, 70000 and x refused' "$Thrown of 3 thrown"
+$T = @(Get-F5WarmTargets 'web-01.corp.example' @('http://localhost:84/A/B.svc', 'http://LOCALHOST:84/a/b.svc', 'http://other:80/x?localhost=1') @(9001))
+Assert-That (($T -join '|') -eq 'http://web-01.corp.example:84/A/B.svc|http://other:80/x?localhost=1|http://localhost:9001/health-check') 'Get-F5WarmTargets: localhost host -> server, case duplicates dropped, health ports on localhost' ($T -join '|')

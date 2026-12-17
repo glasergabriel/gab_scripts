@@ -4,6 +4,10 @@ Newest first. The version is the date and time of the InfraPortal commit it
 was built from. Each version has a tag (infraportal-v<version>) and a
 release with the script attached.
 
+## 2026.12.18.0034 (commit 420ce49)
+
+- Windows Update: fix parallel status reads (engine 2.29.1)
+
 ## 2026.12.18.0025 (commit 2467cd8)
 
 - Windows Update: reboot only for Windows Update (engine 2.29.0)

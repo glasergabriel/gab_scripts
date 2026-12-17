@@ -390,6 +390,17 @@ were confirmed on the first boot, seconds before the second restart.
 
 
 ------------------------------------------------------------------------------
+17. F5 drain over IsAlive folders (2.24.0)                          [NEW]
+------------------------------------------------------------------------------
+The engine now drains like the team's Safe-INSTALLER script (readme 6f):
+IsAlive.aspx -> IsAliveFalse.aspx in every listed folder, warm-up over
+WinRM before the restore. health.txt mode removed.
+  [ ] test-plan F6 (dry run, one server, the real TargetFolders.txt)
+  [ ] test-plan F7 (dry run with Urls.txt, the ports and the WakeUp exe)
+  [ ] test-plan F8 (first live F5 wave, someone watching the F5)
+
+
+------------------------------------------------------------------------------
 Open on the script side (Claude, later)
 ------------------------------------------------------------------------------
   * Faster status checks: reuse one WinRM / event log connection per server

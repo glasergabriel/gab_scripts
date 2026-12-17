@@ -188,8 +188,11 @@ C1. msite dry run, with the debug mail
           "... SQL port TCP 1433 not reachable" -> see B1.
           "... pending reboot not readable" -> Remote Registry, WinRM and
             WMI all fail on it (todo.txt section 1).
-          "... F5 health file not found" -> wrong -F5HealthRelPath, or the
-            server is not really behind the F5.
+          "... F5: no listed IsAlive.aspx folder found" -> wrong folder list,
+            or the server is not really behind the F5 (readme 6f).
+          "... F5: IsAlive.aspx outside the list: <folders>" -> add them to
+            the folder list.
+          "... WinRM not reachable" -> the F5 warm-up would fail (G/6a).
           "... app check already fails" -> see E.
           No mail: open <run folder>\LOCAL_ONLY_real_names\debug_mail_result.txt
             (same text as the console line, plus SMTP server, addresses
@@ -306,13 +309,14 @@ E3. Dry run shows the check
 
 E4. First live F5 wave (non-critical pool, someone watching the F5)
   DO      A CSV with one F5_Drain wave of 2 nodes, -Live.
-  EXPECT  Per node: "[F5 DRAIN] health.txt renamed", reboot confirmed,
-          "[App][web-01] OK: W3SVC Running, URL 200", "health.txt restored",
-          then the next node. At the end F5State InPool for both.
+  EXPECT  Per node: "[F5 DRAIN] IsAlive.aspx renamed in <n> folder(s)", reboot
+          confirmed, "[App][web-01] OK: W3SVC Running", "[F5 WARM] OK: <n> of
+          <n> answered 200", "<n> folder(s) restored", then the next node.
+          At the end F5State InPool for both.
   IF NOT  "[App] App check FAILED ... NOT returned to the F5 pool": the node
           stays out, the second node is "Skipped (wave stopped)". Fix the
-          app, then put it back by hand:
-            Rename-Item \\web-01.corp.example\C$\inetpub\wwwroot\health.txt.bak -NewName health.txt
+          app, then put it back by hand, in every listed folder:
+            Rename-Item \\web-01.corp.example\C$\inetpub\CRM\CRM\IsAliveFalse.aspx -NewName IsAlive.aspx
 
 
 ------------------------------------------------------------------------------
@@ -358,6 +362,30 @@ F5. Reboot wait with an update that restarts twice (2.23.0)
           that ran out of time: "[Poll #n][server] no answer within 30 s
           (during <step>)". No server takes 14 min any more.
   IF NOT  Send the debug bundle: the poll lines say which step hung.
+
+F6. F5 folder list on one server (2.24.0, dry run)
+  DO      Dry run with -F5FoldersFile (TargetFolders.txt), a CSV with ONE
+          F5 server in an F5_Drain wave.
+  EXPECT  "[Pre-Check][server] F5: CRM\CRM=InPool, ..." for all 15 folders;
+          Access "F5 folders 15/15 in pool"; no "!! Pre-flight" line.
+          "[DRY-RUN][F5 DRAIN] Would rename IsAlive.aspx -> IsAliveFalse.aspx
+          in 15 folder(s)".
+  IF NOT  "outside the list" -> the server has a site the list does not
+          name; "Missing" folders -> that site is not on this server.
+
+F7. Warm-up from the admin host (2.24.0, dry run)
+  DO      F6 again with -F5WarmUrlsFile (Urls.txt), -F5HealthPorts and
+          -F5WakeUpExe.
+  EXPECT  No "WinRM not reachable"; "[DRY-RUN][F5 WARM] Would run <exe>
+          and check <n> target(s)".
+  IF NOT  WinRM blocked from the admin host -> firewall TCP 5985.
+
+F8. First live F5 wave with IsAlive folders (someone watching the F5)
+  DO      E4 with the F6/F7 parameters, -Live.
+  EXPECT  As E4; the F5 shows each site down during the reboot and up
+          after "[F5 WARM] OK". AppAfter "OK: ...", F5State InPool.
+  IF NOT  "[F5 WARM] FAILED: k of n not OK: <targets>" -> the node stayed
+          out; check those URLs on the server, then readme 6f / 12.
 
 
 ------------------------------------------------------------------------------
@@ -458,7 +486,8 @@ I2. Install the worker (once, elevated, on the portal host)
   NOTE    Never Install-StagedRebootTask.ps1 on the portal host as well.
 
 I3. Settings tab
-  DO      Domain suffix, SCCM site server, F5 health path, timeouts. Per
+  DO      Domain suffix, SCCM site server, F5 IsAlive folders and warm-up
+          lists (URLs, ports, WakeUp exe), timeouts. Per
           environment: the SQL credential file, or EMPTY.
   EXPECT  Saved. With the gMSA's own SQL logins (readme 6a), leave the
           SQL credential file empty: a credential file only works for the
@@ -601,6 +630,9 @@ RESULTS (fill in)
   E4
   F1
   F3
+  F6
+  F7
+  F8
   G3
   I2
   I4

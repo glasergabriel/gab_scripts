@@ -24,7 +24,7 @@
       D1  Update-ExpectedBuilds -NoWrite - only with -SiteServer
       D3  -InstallOnly DRY RUN per CSV
       G1  KDS root key, G3 last result of the Staged-Reboot scheduled tasks
-    By hand (listed at the end): B2, C4, D2, D4, D5, E1, E4, F1-F5, G2, G4 -
+    By hand (listed at the end): B2, C4, D2, D4, D5, E1, E4, F1-F8, G2, G4 -
     they reboot, install, write a file or need a password.
 
     The console and the result file show NO real server name, domain or IP:
@@ -496,7 +496,7 @@ foreach ($Tk in $Tasks) {
 Write-Part 'BY HAND (reboot, install, write a file or need a password - see test-plan.txt)'
 foreach ($M in @('D4  first live install on ONE server', 'D5  reboot it with the normal run',
                  'E1  service names and URL by hand', 'E4  first live F5 wave', 'F1  two non-critical servers live', 'F3  SQL_AG wave live',
-                 'F4  the full monthly run', 'F5  reboot wait, update that restarts twice', 'G2  create the gMSA + task', 'G4  LIVE task', 'J2  first power cycle (VMware)')) {
+                 'F4  the full monthly run', 'F5  reboot wait, update that restarts twice', 'F6  F5 folder list (dry run)', 'F7  F5 warm-up (dry run)', 'F8  first live F5 wave with IsAlive folders', 'G2  create the gMSA + task', 'G4  LIVE task', 'J2  first power cycle (VMware)')) {
     Write-Host "  $M" -ForegroundColor Gray
 }
 

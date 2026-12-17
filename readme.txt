@@ -1,5 +1,5 @@
 ==============================================================================
- Staged-Reboot.ps1  -  version 2.23.0
+ Staged-Reboot.ps1  -  version 2.24.0
  Monthly Windows Update automation: staged, verified reboot of servers in
  waves, with F5 drain, SQL Server Always On maintenance, a check that the
  latest build is installed, and sanitized debug logging.
@@ -17,6 +17,7 @@ CONTENTS
   6c. Servers not in the domain (Invoke-LocalUpdate.ps1)
   6d. Running it from InfraPortal (web UI)
   6e. Power cycle instead of reboot (VMware)
+  6f. F5 drain over IsAlive folders
   7.  What happens in each wave type
   7a. Build check - is the latest update installed?
   7b. App check after the reboot
@@ -203,9 +204,11 @@ SQL with another domain account (-SqlCredential / -SqlCredentialFile)
   port is blocked (a TCP timeout is a network/firewall problem).
 
 F5 waves
-  * A health file on each web server, by default
-    C:\inetpub\wwwroot\health.txt (change with -F5HealthRelPath). The F5
-    monitor must mark the node down when the file is missing.
+  * The list of site folders under C:\inetpub whose IsAlive.aspx the F5
+    monitors ask for (-F5FoldersFile, section 6f). The F5 monitor must
+    mark a site down when its IsAlive.aspx is missing.
+  * For the warm-up checks: WinRM (TCP 5985) from the admin host to each
+    F5 server - they run ON the server.
 
 
 ------------------------------------------------------------------------------
@@ -316,13 +319,20 @@ the top shows every wave in run order with its servers.
                                  and the domain is not masked (WARN).
   -OutputDir <folder>            Where run folders and zips go.
                                  Default C:\Scripts\stage-reboot
-  -F5HealthRelPath <path>        Health file path under \\server\.
-                                 Default C$\inetpub\wwwroot\health.txt
+  -F5FoldersFile <file>          The IsAlive folders (section 6f), one per
+                                 line, e.g. CRM\CRM. Required when the CSV
+                                 has an F5_Drain wave.
+  -F5AliveFile <name>            Default IsAlive.aspx
+  -F5DrainedFile <name>          Default IsAliveFalse.aspx
+  -F5WarmUrlsFile <file>         Warm-up URLs, one per line (section 6f).
+  -F5HealthPorts <list>          Ports for http://localhost:<port>/health-check
+  -F5WakeUpExe <path>            Exe run once on the server after the reboot.
+  -F5WakeUpArgs <text>           Its arguments.
   -RebootTimeoutMinutes <n>      Max wait for a wave (or one serial node)
                                  to come back rebooted. Default 30 (5-240).
-  -F5DrainSeconds <n>            Wait after removing health.txt before the
+  -F5DrainSeconds <n>            Wait after renaming IsAlive.aspx before the
                                  reboot. Default 450 (0-3600).
-  -F5MonitorSettleSeconds <n>    Wait after restoring health.txt before the
+  -F5MonitorSettleSeconds <n>    Wait after renaming it back before the
                                  next node. Default 60 (0-600).
   -SqlSyncTimeoutMinutes <n>     Max wait for all AGs to be HEALTHY after a
                                  SQL node returns. Default 30 (5-480).
@@ -369,10 +379,10 @@ Open PowerShell as administrator on the admin host.
 
 0) The day before a live run: the dry run below IS the pre-flight check.
    It tests from this host, on every server, TCP 445 (SMB), 135 (RPC/WMI),
-   5985 (WinRM) and the SQL port of SQL_AG nodes, the F5 health file and
+   5985 (WinRM) and the SQL port of SQL_AG nodes, the F5 IsAlive folders and
    the app check, and shows one [Access] line per server. Anything that
    would stop the script on a server (SMB or SQL port closed, status not
-   readable, F5 health file missing, app check already failing) is listed
+   readable, F5 not drainable, app check already failing) is listed
    as "!! Pre-flight ..." and the dry run ends with exit code 3. WinRM or
    RPC closed alone is shown but is no blocker (the script has fallbacks).
    Give the blocked ports to the firewall team in time.
@@ -639,7 +649,8 @@ What the UI covers
   Staged-Reboot.ps1          Dry run and live run (-Live -Force, after
                              typing REBOOT / INSTALL), reboot or
                              -InstallOnly, -RebootAll, the wave plan
-                             (-CsvPath), -DomainSuffix, -F5HealthRelPath,
+                             (-CsvPath), -DomainSuffix, the F5 folder /
+                             warm-up lists (section 6f),
                              the four timeouts, -ExpectedBuildsPath and
                              -SqlCredentialFile (one per environment).
   Update-ExpectedBuilds.ps1  "Preview from SCCM" (-NoWrite) and "Update
@@ -720,6 +731,64 @@ Selected".
 
 
 ------------------------------------------------------------------------------
+6f. F5 DRAIN OVER ISALIVE FOLDERS
+------------------------------------------------------------------------------
+The F5 monitors ask each site on a web server for its IsAlive.aspx. To take
+the server out of the pool the script renames IsAlive.aspx to
+IsAliveFalse.aspx in every listed site folder, and back after the reboot -
+the same steps as the team's Safe-INSTALLER script, done one node at a time.
+
+Lists (plain text, one item per line; blank lines and lines starting with
+# are ignored, duplicates in any case are dropped):
+  -F5FoldersFile   site folders under \\<server>\C$\inetpub, the
+                   TargetFolders.txt format:  CRM\CRM   wwwroot\ConfigParams
+                   Same list for every F5 server. Up to 50 lines from the
+                   portal.
+  -F5WarmUrlsFile  warm-up URLs, the Urls.txt format. "localhost" is
+                   replaced by the server's name:
+                     http://localhost:81/CRM/Service.svc
+  -F5HealthPorts   9001,9002,... -> http://localhost:<port>/health-check
+  -F5WakeUpExe / -F5WakeUpArgs  e.g.
+                     C:\Customs\Utils\WakeUpLocalhost\ConsoleApp1.exe
+                   run once on the server after the reboot.
+
+Before the drain (pre-check, every run):
+  * A folder with BOTH files -> error, the server is not rebooted.
+  * No listed folder found at all -> the server is SKIPPED, not rebooted
+    ("Skipped (F5: no listed IsAlive.aspx folder found)").
+  * An IsAlive.aspx in a folder that is NOT in the list (up to 3 levels
+    under inetpub) -> SKIPPED: that site would stay in the pool while the
+    server is down. Add the folder to the list (or remove the file).
+  * Some listed folders missing -> WARN, the others are drained.
+  * Folders already IsAliveFalse.aspx (an earlier run) -> WARN; they are
+    renamed back after the reboot too.
+  * If a rename fails half-way, the folders renamed so far are renamed
+    back and the server is not rebooted.
+
+After the reboot (live run):
+  1. The app check (section 7b, W3SVC by default).
+  2. The warm-up, over WinRM on the server itself: the WakeUp exe once
+     (exit code not 0 -> WARN only), then every URL and health port must
+     answer 200 (GET, no credentials, redirects followed, 60 s per call,
+     no proxy). Failed ones are asked again every AppCheckPollSeconds,
+     up to 10 min (AppCheckMinutes). The exe does not run again.
+  3. All green -> IsAlive.aspx back in every folder, wait
+     F5MonitorSettleSeconds, next node.
+     Still red, or WinRM down -> the node stays OUT of the pool, the
+     other nodes of the wave are not touched (exit code 3). AppAfter
+     says which targets failed (up to 10 named).
+Without URLs, ports or exe there is no warm-up: drain and restore only.
+
+Dry run: the pre-check above, plus a WinRM test on every F5 server when
+there is a warm-up ("WinRM not reachable" is a pre-flight blocker). Report
+column Access: "F5 folders 15/15 in pool".
+
+Putting a node back by hand (after you fixed the app): in every listed
+folder of that server
+  Rename-Item \\<server>\C$\inetpub\<folder>\IsAliveFalse.aspx -NewName IsAlive.aspx
+
+
+------------------------------------------------------------------------------
 7. WHAT HAPPENS IN EACH WAVE TYPE
 ------------------------------------------------------------------------------
 Before every server: a fresh status check. If it does not need a reboot
@@ -737,20 +806,22 @@ Normal wave (parallel)
      the run stops.
 
 F5_Drain wave (one at a time)
-  1. Rename health.txt -> health.txt.bak (the F5 takes the node out).
+  1. Rename IsAlive.aspx -> IsAliveFalse.aspx in every listed folder
+     (section 6f; the F5 takes the node out).
   2. Wait F5DrainSeconds for open connections to finish.
   3. Reboot, wait for a confirmed new boot time.
   3b. App check (section 7b): W3SVC / services / URL up again. If not
      within 10 min: the node stays OUT of the pool and the rest of the
      wave is skipped.
-  4. Rename health.txt.bak -> health.txt (node back in the pool).
+  3c. Warm-up (section 6f): WakeUp exe, URLs, health ports - all 200,
+     same 10 min limit and the same result when it fails.
+  4. Rename IsAliveFalse.aspx -> IsAlive.aspx (node back in the pool).
   5. Wait F5MonitorSettleSeconds, then the next node.
-  Special cases: health.txt missing -> rebooted without drain (warning).
-  Only health.txt.bak present (left by an earlier run) -> treated as
-  drained and restored after the reboot. Both files present -> error, the
-  node is not touched.
-  If the reboot command fails, health.txt is restored at once. If the
-  restore fails or the node does not come back, the run stops.
+  Special cases (section 6f): no listed folder or an unlisted IsAlive.aspx
+  -> skipped, not rebooted. Both files in a folder -> error, the node is
+  not touched. Folders left drained by an earlier run are restored too.
+  If the reboot command fails, the folders are renamed back at once. If
+  the restore fails or the node does not come back, the run stops.
 
 SQL_AG wave (one at a time)
   1. Health gate: every AG on the node must be HEALTHY (asked from the AG's
@@ -958,10 +1029,10 @@ When it passes: the node goes back into the F5 pool (F5 waves), and the
 wave goes on. Report column AppAfter "OK: W3SVC Running, URL 200".
 
 When it still fails after 10 min:
-  * F5_Drain wave: the node is NOT put back into the pool (health.txt
-    stays renamed to health.txt.bak) and the other nodes of that wave are
+  * F5_Drain wave: the node is NOT put back into the pool (the listed
+    folders keep IsAliveFalse.aspx) and the other nodes of that wave are
     not touched ("Skipped (wave stopped)") - the pool never loses a second
-    node. The other waves run. Restore the health file by hand once the
+    node. The other waves run. Rename the files back by hand once the
     app works (section 12).
   * SQL_AG wave: as an error after a change - no further SQL_AG node.
   * Normal wave: listed under ATTENTION, the run goes on.
@@ -997,7 +1068,7 @@ check that already fails is a pre-flight blocker.
     whose app does not come up stays out of the pool, and no further node
     of that wave is taken out.
   * Pre-flight: the dry run lists every server the script could not work
-    on (ports, health file, app check) as ATTENTION (section 6, step 0).
+    on (ports, F5 folders, app check) as ATTENTION (section 6, step 0).
   * Dry run unless -Live is given. A live run asks you to type REBOOT in
     capitals; anything else aborts. -Force is required when unattended.
   * The plan (waves and servers, in run order) is shown before anything
@@ -1177,13 +1248,13 @@ What the debug log records
 First look at the console summary and at Reboot_Summary_Report.csv
 (LOCAL_ONLY_real_names). Every "!!" line names what needs fixing.
 
-F5 node still DRAINED (health.txt.bak present, health.txt missing)
-  After an app check failure: first make the app work (AppAfter in the
-  report says what failed), then restore the file, then reboot the
-  skipped nodes of that wave (a CSV with only them).
-  Rename-Item \\<server>\C$\inetpub\wwwroot\health.txt.bak -NewName health.txt
-  If BOTH files exist, the script will not touch the node: delete or merge
-  them by hand first.
+F5 node still DRAINED (IsAliveFalse.aspx in its folders)
+  After an app check or warm-up failure: first make the app work (AppAfter
+  in the report says what failed), then rename the files back, then reboot
+  the skipped nodes of that wave (a CSV with only them). Per listed folder:
+  Rename-Item \\<server>\C$\inetpub\<folder>\IsAliveFalse.aspx -NewName IsAlive.aspx
+  If BOTH files exist in a folder, the script will not touch the node:
+  delete one of them by hand first.
 
 SQL cluster node still Paused
   Resume-ClusterNode -Name <node> -Cluster <node> -Failback NoFailback
@@ -1284,6 +1355,14 @@ Server "Skipped (SCCM busy)" or "Deferred (SCCM busy)"
 ------------------------------------------------------------------------------
 14. CHANGE HISTORY
 ------------------------------------------------------------------------------
+  2.24.0 F5 drain over IsAlive folders (section 6f), to match the team's
+         Safe-INSTALLER script: IsAlive.aspx -> IsAliveFalse.aspx in every
+         listed site folder, unlisted IsAlive.aspx and undrainable servers
+         skipped, a half-done drain undone; after the reboot a warm-up on
+         the server over WinRM (WakeUp exe, URLs, /health-check ports, all
+         200) before the node goes back. The single health.txt mode and
+         -F5HealthRelPath are removed: an F5_Drain wave now needs
+         -F5FoldersFile.
   2.23.0 Reboot wait (live run 2026-12-16: 20 servers, 1 h 36 min).
          The update restarted every server twice: the reboot, then a
          second restart 15-45 s after the first boot. (1) A check that

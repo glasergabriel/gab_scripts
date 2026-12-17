@@ -1,4 +1,4 @@
-# Staged-Reboot.ps1 - version 2.26.1   (keep in sync with $ScriptVersion below)
+# Staged-Reboot.ps1 - version 2.27.0   (keep in sync with $ScriptVersion below)
 
 <#
 .SYNOPSIS
@@ -155,7 +155,18 @@
 
 .PARAMETER VCenter
     vCenter server(s) of the VMs (comma list). Signed in as the account
-    running the script (no stored password). PowerCLI must be installed.
+    running the script (no stored password), unless -VCenterCredentialFile
+    is given. PowerCLI must be installed.
+
+.PARAMETER VCenterCredentialFile
+    The vCenter account for the power cycle, from a file, when vCenter does
+    not accept the Windows sign-in of the account that runs the script
+    ("Could not determine user name and/or password"). Save it once with
+    New-CredentialFile.ps1 as the account that runs the script, on this
+    host (-RunAs <gMSA> for a gMSA). Encrypted with Windows DPAPI: only that
+    Windows user on this computer can read it. The password stays a
+    SecureString; the account name shows as VCACCOUNT in the debug bundle.
+    Readme section 6e.
 
 .PARAMETER PowerOffTimeoutMinutes
     Max wait for PoweredOff after the guest shutdown. Default 30 (5-120).
@@ -313,6 +324,10 @@ param(
     [switch]$PowerCycleAll,
     [switch]$PowerCycleThenRestart,                                # then one more Windows restart (KB 423893)
     [string[]]$VCenter,                                            # vCenter server(s) of those VMs
+    # The vCenter account from a file (New-CredentialFile.ps1); without it the
+    # Windows account running the script signs in.
+    [ValidateScript({ if (Test-Path -LiteralPath $_ -PathType Leaf) { $true } else { throw "vCenter credential file not found: $_" } })]
+    [string]$VCenterCredentialFile,
     [ValidateRange(5, 120)] [int]$PowerOffTimeoutMinutes = 30      # max wait for PoweredOff after the guest shutdown
 )
 
@@ -378,7 +393,7 @@ $ConfirmPreference     = "None"
 # stops at this record, so only this run's errors reach the debug log.
 $ErrorMarker = if ($Error.Count -gt 0) { $Error[0] } else { $null }
 
-$ScriptVersion = '2.26.1'
+$ScriptVersion = '2.27.0'
 
 # >>> EXECUTION SETTINGS (from parameters - see Get-Help .\Staged-Reboot.ps1 -Full) <<<
 $DryRun         = -not $Live           # no -Live = simulate only, NOTHING is changed on servers
@@ -4022,13 +4037,30 @@ function Get-BitLockerStatus {
     catch { return "Unknown: $(Get-InnermostMessage $_.Exception)" }
 }
 
+# -VCenterCredentialFile: the vCenter account (Export-Clixml, DPAPI). The name
+# is masked as VCACCOUNT in the debug bundle; the password stays a
+# SecureString and only goes to Connect-VIServer. Throws a readable message.
+function Read-VCenterCredential {
+    param([string]$Path)
+    try { $Cred = Import-Clixml -LiteralPath $Path -ErrorAction Stop }
+    catch { throw "vCenter credential file could not be read: $(Get-InnermostMessage $_.Exception) (only the Windows user that saved it, on the same computer, can read it - New-CredentialFile.ps1, readme section 6e)" }
+    if ($Cred -isnot [System.Management.Automation.PSCredential]) { throw 'vCenter credential file does not hold a credential (save it with New-CredentialFile.ps1, readme section 6e)' }
+    $User = $Cred.UserName
+    $null = Register-Alias -Name $User -Kind 'ACCOUNT' -Alias 'VCACCOUNT'
+    $Bare = ($User -replace '^[^\\]+\\', '') -replace '@.*$', ''
+    if ($Bare.Length -ge 3) { $null = Register-Alias -Name $Bare -Kind 'ACCOUNT' -Alias 'VCACCOUNT' }
+    Write-Log "vCenter sign-in: credential file, account $User" 'DEBUG' -Code 'powercycle.cred'
+    return $Cred
+}
+
 # The only functions that call PowerCLI (tests\Stubs.ps1 replaces them).
-# Signed in as the account running this script: no stored password.
+# Signed in as the account running this script, or with -VCenterCredentialFile.
 function Connect-VCenter {
-    param([string[]]$Servers)
+    param([string[]]$Servers, [System.Management.Automation.PSCredential]$Credential)
     Import-Module VMware.VimAutomation.Core -ErrorAction Stop
     $null = Set-PowerCLIConfiguration -Scope Session -ParticipateInCeip $false -Confirm:$false -ErrorAction SilentlyContinue
-    $null = Connect-VIServer -Server $Servers -ErrorAction Stop
+    if ($Credential) { $null = Connect-VIServer -Server $Servers -Credential $Credential -ErrorAction Stop }
+    else { $null = Connect-VIServer -Server $Servers -ErrorAction Stop }
 }
 
 # The server's VM: by VM name = short server name, else by the guest host name.
@@ -5042,16 +5074,24 @@ try {
         foreach ($Vc in $VCenterList) {
             if (Test-IsIpAddress $Vc) { $null = Register-Alias -Name $Vc -Kind 'SRV' } else { $null = Register-HostAlias -Name $Vc }
         }
-        $VcError = ''
-        try {
-            Connect-VCenter -Servers $VCenterList
-            $VCenterConnected = $true
-            Write-Log "Power cycle: connected to vCenter $($VCenterList -join ', ')." 'INFO' -Code 'powercycle.connect'
-        } catch {
-            $VcError = Get-InnermostMessage $_.Exception
+        $VcError = ''; $VcCred = $null; $VcFileError = $false
+        if ($VCenterCredentialFile) {
+            try { $VcCred = Read-VCenterCredential -Path $VCenterCredentialFile }
+            catch { $VcError = Get-InnermostMessage $_.Exception; $VcFileError = $true }
+        }
+        if (-not $VcError) {
+            try {
+                Connect-VCenter -Servers $VCenterList -Credential $VcCred
+                $VCenterConnected = $true
+                Write-Log "Power cycle: connected to vCenter $($VCenterList -join ', ') (sign-in: $(if ($VcCred) { 'vCenter credential file' } else { 'this Windows account' }))." 'INFO' -Code 'powercycle.connect'
+            } catch {
+                $VcError = Get-InnermostMessage $_.Exception
+                # PowerCLI's answer when vCenter takes no Windows (SSPI) sign-in
+                if (-not $VcCred -and $VcError -match 'user name and/or password') { $VcError += ' - vCenter does not accept the Windows sign-in of this account: save a vCenter credential file (New-CredentialFile.ps1) and pass -VCenterCredentialFile, readme section 6e' }
+            }
         }
         if ($VcError) {
-            if ($Live) { Stop-Run "Power cycle: vCenter not reachable ($($VCenterList -join ', ')): $VcError. Is PowerCLI installed for Windows PowerShell 5.1, and may this account sign in to vCenter? Nothing was changed." }
+            if ($Live) { Stop-Run "Power cycle: vCenter not reachable ($($VCenterList -join ', ')): $VcError.$(if (-not $VcFileError) { ' Is PowerCLI installed for Windows PowerShell 5.1, and may this account sign in to vCenter?' }) Nothing was changed." }
             Write-Log "Power cycle: vCenter not reachable ($($VCenterList -join ', ')): $VcError. A LIVE run will refuse to start." 'WARN' -Code 'powercycle.connect.error'
             foreach ($S in @($PowerCycleSet.Keys)) { $PowerCycleSkip[$S] = 'vCenter not reachable' }
         } else {
@@ -5069,6 +5109,8 @@ try {
                 }
             }
         }
+    } elseif ($VCenterCredentialFile) {
+        Write-Log 'vCenter credential file given, but no power cycle in this run - not used.' 'INFO' -Code 'powercycle.cred.unused'
     }
 
     # --- WinRM to a domain without Kerberos (e.g. reached over an external trust) ---

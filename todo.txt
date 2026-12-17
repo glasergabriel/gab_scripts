@@ -421,6 +421,16 @@ Physical servers boot in about 20 min; they now get
 
 
 ------------------------------------------------------------------------------
+20. vCenter credential file (2.27.0)                                [NEW]
+------------------------------------------------------------------------------
+The 2026-12-17 dry run of mdev skipped every power cycle: vCenter does not
+take the Windows sign-in ("Could not determine user name and/or password").
+  [ ] vCenter account with power off/on rights (VI team)
+  [ ] New-CredentialFile.ps1 for the account that runs the script / the gMSA
+  [ ] test-plan J8 (dry run, one VM), then J5
+
+
+------------------------------------------------------------------------------
 Open on the script side (Claude, later)
 ------------------------------------------------------------------------------
   * Faster status checks: reuse one WinRM / event log connection per server

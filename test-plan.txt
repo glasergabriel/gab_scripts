@@ -579,6 +579,20 @@ J7. Physical servers - hardware check and reboot wait (2.26.0)
   IF NOT  "Unknown: registry ...; WMI (DCOM) ..." -> neither channel reads
           the BIOS key; the server still gets the longer wait.
 
+J8. vCenter credential file (2.27.0)
+  DO      Save the file for the account that runs the script
+          (New-CredentialFile.ps1; -RunAs <gMSA> for the task or the
+          portal worker), then a dry run with one VM:
+            .\Staged-Reboot.ps1 -CsvPath <csv> -PowerCycle <vm> -VCenter <vc> -VCenterCredentialFile C:\Scripts\stage-reboot\vcenter.cred
+  EXPECT  "Power cycle: connected to vCenter ... (sign-in: vCenter
+          credential file)" and the VM line "PoweredOn, VMware Tools
+          running"; VCACCOUNT, not the account, in the debug bundle.
+  IF NOT  "could not be read" -> the file was saved by another account or
+          on another computer: save it again for the right one. "Cannot
+          complete login due to an incorrect user name or password" ->
+          the account or password in the file; check it in the vSphere
+          Client.
+
 
 RESULTS (fill in)
 ------------------------------------------------------------------------------

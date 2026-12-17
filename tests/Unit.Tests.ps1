@@ -876,3 +876,39 @@ try {
 } finally {
     Stop-Job $WarmJob; Remove-Job $WarmJob -Force
 }
+
+Write-Host '=== New-CredentialFile.ps1 (2.27.0)'
+$CredScript = Join-Path (Split-Path -Path $PSScriptRoot -Parent) 'New-CredentialFile.ps1'
+$CredWork = Join-Path ([IO.Path]::GetTempPath()) ("credtest_" + [guid]::NewGuid().ToString('N'))
+$null = New-Item -Path $CredWork -ItemType Directory -Force
+try {
+    $TestCred = New-Object System.Management.Automation.PSCredential('CORP\vcsvc', (ConvertTo-SecureString 'TestOnly-P@ss 1' -AsPlainText -Force))
+    # This account: plain Export-Clixml, read back with the same password
+    $Plain = Join-Path $CredWork 'own.cred'
+    $Out = & $CredScript -Path $Plain -Credential $TestCred 6>&1 | Out-String
+    $Back = Import-Clixml -LiteralPath $Plain
+    Assert-That ($Back.UserName -eq 'CORP\vcsvc' -and $Back.GetNetworkCredential().Password -eq 'TestOnly-P@ss 1') 'own account: file reads back with the same account and password'
+    Assert-That ($Out -notmatch 'TestOnly') 'own account: password never printed' $Out
+    # gMSA hand-over: machine-protected input -> the task-side save -> a normal credential file
+    . ([scriptblock]::Create((Get-FunctionText 'Protect-CredentialForMachine', 'Save-ProtectedCredential' -Path $CredScript)))
+    $Hand = Join-Path $CredWork 'hand'; $null = New-Item -Path $Hand -ItemType Directory
+    $Target = Join-Path $CredWork 'gmsa.cred'
+    Protect-CredentialForMachine -Credential $TestCred -Target $Target | Export-Clixml -LiteralPath (Join-Path $Hand 'input.xml')
+    Assert-That ([IO.File]::ReadAllText((Join-Path $Hand 'input.xml')) -notmatch 'TestOnly') 'hand-over file holds no clear-text password'
+    Save-ProtectedCredential -Folder $Hand
+    $Result = [IO.File]::ReadAllText((Join-Path $Hand 'result.txt')).Trim()
+    $Back = Import-Clixml -LiteralPath $Target
+    Assert-That ($Result -like 'OK *' -and $Back.GetNetworkCredential().Password -eq 'TestOnly-P@ss 1' -and $Back.UserName -eq 'CORP\vcsvc') 'task side: saves the credential, result OK' $Result
+    Assert-That (-not (Test-Path -LiteralPath (Join-Path $Hand 'input.xml'))) 'task side: hand-over file deleted'
+    # A failing save is reported in result.txt, not lost
+    $Hand2 = Join-Path $CredWork 'hand2'; $null = New-Item -Path $Hand2 -ItemType Directory
+    Protect-CredentialForMachine -Credential $TestCred -Target (Join-Path $CredWork 'no\such\folder\x.cred') | Export-Clixml -LiteralPath (Join-Path $Hand2 'input.xml')
+    Save-ProtectedCredential -Folder $Hand2
+    $Result = [IO.File]::ReadAllText((Join-Path $Hand2 'result.txt')).Trim()
+    Assert-That ($Result -like 'ERROR *' -and -not (Test-Path -LiteralPath (Join-Path $Hand2 'input.xml'))) 'task side: error written to result.txt, hand-over file deleted' $Result
+    # -RunAs must be a gMSA name (trailing $)
+    $Out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "try { & '$CredScript' -Path '$(Join-Path $CredWork 'x.cred')' -RunAs 'CORP\someuser' -Credential (New-Object PSCredential('a', (ConvertTo-SecureString 'b' -AsPlainText -Force))) } catch { `$_.Exception.Message }" 2>&1 | Out-String
+    Assert-That ($Out -match 'trailing \$') '-RunAs without a trailing $: refused' $Out
+} finally {
+    Remove-Item -LiteralPath $CredWork -Recurse -Force -ErrorAction SilentlyContinue
+}

@@ -1,5 +1,5 @@
 #Requires -Version 5.1
-# Invoke-TestPlan.ps1 - version 1.1.4
+# Invoke-TestPlan.ps1 - version 1.1.5
 <#
 .SYNOPSIS
     Runs every test of test-plan.txt that changes NOTHING on a server, in
@@ -92,7 +92,7 @@ param(
 )
 
 $ErrorActionPreference = 'Continue'
-$PlanVersion  = '1.1.4'
+$PlanVersion  = '1.1.5'
 $Here         = $PSScriptRoot
 if (-not $OutputDir) { $OutputDir = Join-Path $Here 'logs' }
 $MainScript   = Join-Path $Here 'Staged-Reboot.ps1'
@@ -498,7 +498,7 @@ foreach ($Tk in $Tasks) {
 Write-Part 'BY HAND (reboot, install, write a file or need a password - see test-plan.txt)'
 foreach ($M in @('D4  first live install on ONE server', 'D5  reboot it with the normal run',
                  'E1  service names and URL by hand', 'E4  first live F5 wave', 'F1  two non-critical servers live', 'F3  SQL_AG wave live',
-                 'F4  the full monthly run', 'F5  reboot wait, update that restarts twice', 'F6  F5 folder list (dry run)', 'F7  F5 warm-up (dry run)', 'F8  first live F5 wave with IsAlive folders', 'G2  create the gMSA + task', 'G4  LIVE task', 'J2  first power cycle (VMware)', 'J6  power cycle + restart, Secure Boot PK VM', 'J7  physical server: hardware + reboot wait')) {
+                 'F4  the full monthly run', 'F5  reboot wait, update that restarts twice', 'F6  F5 folder list (dry run)', 'F7  F5 warm-up (dry run)', 'F8  first live F5 wave with IsAlive folders', 'G2  create the gMSA + task', 'G4  LIVE task', 'J2  first power cycle (VMware)', 'J6  power cycle + restart, Secure Boot PK VM', 'J7  physical server: hardware + reboot wait', 'J8  vCenter credential file')) {
     Write-Host "  $M" -ForegroundColor Gray
 }
 

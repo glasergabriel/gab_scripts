@@ -298,6 +298,27 @@ $R = Invoke-TestRun 'pc-vcfail-live' @{ T_VCENTERFAIL = '1' } -Extra "-Live -For
 Assert-That ($R.Code -ne 0 -and $R.Console -match 'vCenter not reachable' -and $R.Console -notmatch 'TEST: REBOOT') 'live, vCenter not reachable: stops before any change' "exit $($R.Code)"
 $R = Invoke-TestRun 'pc-vcfail-dry' @{ T_VCENTERFAIL = '1' } -Extra "-PowerCycle web-01 $VcArg"
 Assert-That ($R.Rows['web-01'].Action -eq 'Skipped (power cycle: vCenter not reachable)' -and $R.Code -eq 3) 'dry run, vCenter not reachable: shown per server, exit 3' "$($R.Rows['web-01'].Action), exit $($R.Code)"
+$R = Invoke-TestRun 'pc-sso-hint' @{ T_VCENTERFAIL = 'Could not determine user name and/or password for server vc-01.' } -Extra "-PowerCycle web-01 $VcArg"
+Assert-That (($R.Console -replace '\s+', ' ') -match 'save a vCenter credential file.*-VCenterCredentialFile') 'Windows sign-in refused by vCenter: says to use a credential file'
+
+Write-Host '=== Power cycle: vCenter credential file (2.27.0)'
+$VcCredFile = Join-Path $Work 'vc.cred'
+New-Object System.Management.Automation.PSCredential('CORP\vcsvc', (ConvertTo-SecureString 'TestOnly-1' -AsPlainText -Force)) | Export-Clixml -LiteralPath $VcCredFile
+$R = Invoke-TestRun 'pc-cred' -Extra "-PowerCycle web-01 $VcArg -VCenterCredentialFile '$VcCredFile'"
+Assert-That ($R.Code -eq 0 -and $R.Console -match 'TEST: connected to vc-01\S* with credential CORP\\vcsvc') 'credential file: vCenter signed in with its account' "exit $($R.Code)"
+Assert-That ($R.Log -notmatch 'vcsvc|TestOnly' -and $R.Log -match 'VCACCOUNT') 'vCenter account sanitized in the debug log (VCACCOUNT), password never logged'
+$BadCred = Join-Path $Work 'vc-bad.cred'
+'not a credential' | Export-Clixml -LiteralPath $BadCred
+$R = Invoke-TestRun 'pc-cred-bad-live' -Extra "-Live -Force -PowerCycle web-01 $VcArg -VCenterCredentialFile '$BadCred'"
+$Flat = $R.Console -replace '\s+', ' '
+Assert-That ($R.Code -ne 0 -and $Flat -match 'vCenter credential file does not hold a credential' -and $Flat -notmatch 'Is PowerCLI installed' -and $R.Console -notmatch 'TEST: REBOOT') 'live, bad credential file: stops before any change, says why' "exit $($R.Code)"
+$R = Invoke-TestRun 'pc-cred-bad-dry' -Extra "-PowerCycle web-01 $VcArg -VCenterCredentialFile '$BadCred'"
+Assert-That ($R.Rows['web-01'].Action -eq 'Skipped (power cycle: vCenter not reachable)' -and $R.Console -notmatch 'TEST: connected') 'dry run, bad credential file: no sign-in, shown per server' $R.Rows['web-01'].Action
+$R = Invoke-TestRun 'pc-cred-missing' -Extra "-PowerCycle web-01 $VcArg -VCenterCredentialFile '$(Join-Path $Work 'nope.cred')'"
+Assert-That ($R.Console -match 'vCenter credential file not found' -and $R.Console -notmatch 'TEST: connected') 'credential file missing: refused'
+$R = Invoke-TestRun 'pc-cred-unused' -Extra "-VCenterCredentialFile '$VcCredFile'"
+Assert-That ($R.Code -eq 0 -and $R.Log -match 'vCenter credential file given, but no power cycle') 'credential file without a power cycle: not used' "exit $($R.Code)"
+
 $R = Invoke-TestRun 'pc-novc' -Extra '-PowerCycle web-01'
 Assert-That ($R.Code -ne 0 -and $R.Console -match 'needs -VCenter') 'no -VCenter: refused'
 $R = Invoke-TestRun 'pc-unknown' -Extra "-PowerCycle web-01,web-09 $VcArg"

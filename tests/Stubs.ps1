@@ -139,9 +139,9 @@ function Test-F5WinRm { param([string]$Server) if ($env:T_WINRMPRE -and $Server 
 # Power cycle (VMware) - T_VCENTERFAIL: vCenter refuses the connection;
 # T_VMMISSING / T_VMNOTOOLS: VM not found / VMware Tools not running for
 # matching servers. VM name = vm-<short name> (not the server name: aliased).
-function Connect-VCenter { param([string[]]$Servers)
-    if ($env:T_VCENTERFAIL) { throw 'TEST: vCenter refused' }
-    Write-Log "TEST: connected to $($Servers -join ', ')" 'WARN' }
+function Connect-VCenter { param([string[]]$Servers, [System.Management.Automation.PSCredential]$Credential)
+    if ($env:T_VCENTERFAIL) { throw $(if ($env:T_VCENTERFAIL -eq '1') { 'TEST: vCenter refused' } else { $env:T_VCENTERFAIL }) }
+    Write-Log "TEST: connected to $($Servers -join ', ') $(if ($Credential) { "with credential $($Credential.UserName)" } else { 'as this account' })" 'WARN' }
 function Get-VmInfo { param([string]$Server)
     $Short = ($Server -split '\.')[0]
     if ($env:T_VMMISSING -and $Server -like "$($env:T_VMMISSING)*") { return [PSCustomObject]@{ Count = 0; Name = ''; PowerState = ''; ToolsRunning = $false; Vm = $null } }

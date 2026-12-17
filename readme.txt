@@ -1,5 +1,5 @@
 ==============================================================================
- Staged-Reboot.ps1  -  version 2.26.1
+ Staged-Reboot.ps1  -  version 2.27.0
  Monthly Windows Update automation: staged, verified reboot of servers in
  waves, with F5 drain, SQL Server Always On maintenance, a check that the
  latest build is installed, and sanitized debug logging.
@@ -80,6 +80,8 @@ reboots every server in the CSV.
   Install-StagedRebootTask.ps1
                              Sets up a gMSA and a scheduled task that runs
                              the script as that account (section 6a).
+  New-CredentialFile.ps1     Saves a credential file (vCenter or SQL) for
+                             you or, with -RunAs, for a gMSA (section 6e).
   Staged-Reboot.settings.example.psd1
                              Example of the LOCAL settings file (domain,
                              mail for -Debug). Copy it to
@@ -302,6 +304,9 @@ the top shows every wave in run order with its servers.
                                  power-cycled server (Secure Boot Platform
                                  Key, KB 423893). See section 6e.
   -VCenter <servers>             vCenter server(s) of those VMs.
+  -VCenterCredentialFile <path>  The vCenter account from a credential file
+                                 (New-CredentialFile.ps1), when vCenter does
+                                 not take the Windows sign-in. Section 6e.
   -PowerOffTimeoutMinutes <n>    Max wait for PoweredOff after the guest
                                  shutdown. Default 30 (5-120).
   -LogLevel Info|Debug|Trace     Detail in the debug bundle. Default Trace.
@@ -766,10 +771,30 @@ When it cannot be done
 Needs
   * PowerCLI for Windows PowerShell 5.1 on the admin host, for all users
     (the gMSA too): Install-Module VMware.PowerCLI -Scope AllUsers
-  * vCenter accepts Windows sign-in (an AD identity source) for the
-    account that runs the script - the gMSA from the portal, the admin by
-    hand - with a role that has Virtual machine > Interaction > Power off
-    and Power on (and read access to the VMs).
+  * A vCenter account with a role that has Virtual machine > Interaction >
+    Power off and Power on (and read access to the VMs). Either:
+    - Windows sign-in: vCenter accepts the account that runs the script
+      (the gMSA from the portal, the admin by hand) through an AD identity
+      source. Nothing to store. When vCenter does not take it, the run
+      says "Could not determine user name and/or password" - use:
+    - a credential file (2.27.0): a vCenter account (local, e.g.
+      svc-reboot@vsphere.local, or an AD account) saved once, on the host
+      that runs the script, FOR the account that runs it:
+        # by hand, as yourself:
+        .\New-CredentialFile.ps1 -Path C:\Scripts\stage-reboot\vcenter.cred -UserName svc-reboot@vsphere.local
+        # for a gMSA (scheduled task, or the InfraPortal worker - run it on
+        # the portal server, elevated):
+        .\New-CredentialFile.ps1 -Path C:\Scripts\stage-reboot\vcenter.cred -RunAs CORP\gmsa-reboot$
+      then run with -VCenterCredentialFile C:\Scripts\stage-reboot\vcenter.cred
+      (InfraPortal: "vCenter credential file" in the Settings tab, per
+      environment or as the default). A gMSA cannot log on to save the
+      file itself, so -RunAs hands it to a one-time scheduled task as the
+      gMSA (needs "Log on as a batch job" and Modify on the folder) and
+      removes the task afterwards. Same DPAPI protection as the SQL file
+      (section 3): only that account on that computer can read it; the
+      password is never logged, the account shows as VCACCOUNT in the
+      debug bundle. A file that cannot be read stops a LIVE run before any
+      change; a dry run shows every picked server as skipped.
   * vCenter's certificate trusted by the admin host, or once by an admin:
       Set-PowerCLIConfiguration -InvalidCertificateAction Ignore -Scope AllUsers
 From InfraPortal: each environment has its vCenter (Settings tab); the new
@@ -1440,6 +1465,14 @@ Server "Skipped (SCCM busy)" or "Deferred (SCCM busy)"
 ------------------------------------------------------------------------------
 14. CHANGE HISTORY
 ------------------------------------------------------------------------------
+  2.27.0 -VCenterCredentialFile (section 6e): the vCenter account for the
+         power cycle from a DPAPI credential file, for a vCenter that does
+         not take the Windows sign-in ("Could not determine user name
+         and/or password" - the run now says to use the file). New
+         New-CredentialFile.ps1 saves such a file for yourself or, with
+         -RunAs, for a gMSA (one-time task as the gMSA). The account shows
+         as VCACCOUNT in the debug bundle. Invoke-TestPlan.ps1 1.1.5 lists
+         J8 among the by-hand tests.
   2.26.1 Run folders, zips and task transcripts go to the logs folder next
          to the script (C:\Scripts\stage-reboot\logs) instead of the
          script folder itself; -OutputDir still overrides it. Also the

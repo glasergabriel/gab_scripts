@@ -96,6 +96,9 @@ if ($ScriptArguments -match '(^|\s)-Live\b' -and $ScriptArguments -notmatch '(^|
 if ($ScriptArguments -match '-SqlCredential') {
     Write-Warning 'With a gMSA the SQL connections use the gMSA itself: -SqlCredential / -SqlCredentialFile are not needed (and the gMSA cannot read a credential file another account saved).'
 }
+if ($ScriptArguments -match '-VCenterCredentialFile') {
+    Write-Warning 'The vCenter credential file must be saved FOR the gMSA, on this host: .\New-CredentialFile.ps1 -Path <file> -RunAs <DOMAIN\gmsa$> (readme 6e). A file you saved for yourself cannot be read by the gMSA.'
+}
 if ($ScriptArguments -match "['`"]") { throw '-ScriptArguments must not contain quotes. Use paths without spaces.' }
 if (-not (Get-Module -ListAvailable -Name ActiveDirectory)) {
     throw 'The ActiveDirectory module is missing on this host: Install-WindowsFeature RSAT-AD-PowerShell'

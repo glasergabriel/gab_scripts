@@ -6,7 +6,7 @@
 function Write-Log { param($Message, $Level = 'INFO', $Code, $Data) $script:LogLines.Add("[$Level] $Message") }
 $script:LogLines = New-Object System.Collections.Generic.List[string]
 
-. ([scriptblock]::Create((Get-FunctionText 'New-AliasName', 'Register-Alias', 'Test-IsIpAddress', 'ConvertTo-Fqdn', 'Get-ShortName', 'Register-HostAlias', 'Update-AliasRegex', 'Protect-Text', 'Get-InnermostMessage', 'Get-SqlOpenErrorText', 'Test-SqlClusterLayout', 'Get-FailedClusterRoles', 'Get-ClusterRolesOnNode', 'Wait-ClusterDrain','New-Stopwatch', 'Format-Time', 'Get-TcpAddresses', 'Start-TcpConnect', 'Connect-TcpAny', 'Test-TcpPort', 'Get-SqlTcpTarget', 'Invoke-SqlQuery', 'Get-ErrorDetail', 'Get-LockPath', 'Read-RunLock', 'Lock-Server', 'Unlock-AllServers', 'ConvertTo-SccmState', 'Send-DebugMail')))
+. ([scriptblock]::Create((Get-FunctionText 'New-AliasName', 'Register-Alias', 'Test-IsIpAddress', 'ConvertTo-Fqdn', 'Get-ShortName', 'Register-HostAlias', 'Update-AliasRegex', 'Protect-Text', 'Get-InnermostMessage', 'Get-SqlOpenErrorText', 'Test-SqlClusterLayout', 'Get-FailedClusterRoles', 'Get-ClusterRolesOnNode', 'Wait-ClusterDrain','New-Stopwatch', 'Format-Time', 'Get-TcpAddresses', 'Start-TcpConnect', 'Connect-TcpAny', 'Test-TcpPort', 'Get-SqlTcpTarget', 'Invoke-SqlQuery', 'Get-ErrorDetail', 'Get-LockPath', 'Read-RunLock', 'Lock-Server', 'Unlock-AllServers', 'ConvertTo-SccmState', 'Send-DebugMail', 'Format-CommandLine')))
 . ([scriptblock]::Create((Get-AssignmentText 'SccmEvalStates')))
 . ([scriptblock]::Create((Get-AssignmentText 'SccmBusyStates')))
 
@@ -165,7 +165,7 @@ Assert-That ($script:Mails.Count -eq 0) 'mail settings missing: no mail'
 $LocalSettings = @{ MailSmtpServer = 'smtp.test'; MailFrom = 'from@test'; MailTo = 'to@test' }; Send-DebugMail -Clean $true
 $M = $script:Mails[0]
 Assert-That ($script:Mails.Count -eq 1 -and @($M.Attachments).Count -eq 2 -and @($M.Attachments | Where-Object { $_ -like '*.zip' }).Count -eq 0) 'clean run with -Debug: each bundle file attached, no zip'
-Assert-That ($M.Subject -like '*ATTENTION REQUIRED' -and $M.Port -eq 25 -and "$($M.To)" -eq 'to@test') 'subject has the result, port 25, address from the settings file' $M.Subject
+Assert-That ($M.Subject -like '*ATTENTION REQUIRED | Staged-Reboot.ps1' -and $M.Port -eq 25 -and "$($M.To)" -eq 'to@test') 'subject has the result, port 25, address from the settings file' $M.Subject
 $Text = [System.IO.File]::ReadAllText($MailResult)
 Assert-That ($Text -match 'missing in' -and $Text -match 'leak check' -and $Text -match 'debug files mailed' -and $Text -match 'SMTP server: smtp\.test port 25') 'each mail result also written to debug_mail_result.txt (local only)' $Text
 function Send-MailMessage { param($SmtpServer, $Port, $From, $To, $Subject, $Body, $Attachments, [switch]$UseSsl, $ErrorAction) throw (New-Object System.Net.Mail.SmtpException ([System.Net.Mail.SmtpStatusCode]::MailboxUnavailable), 'Mailbox unavailable. 5.7.1 Unable to relay') }

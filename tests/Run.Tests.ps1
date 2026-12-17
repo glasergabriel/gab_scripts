@@ -1,6 +1,9 @@
 # Full-run tests: a temporary copy of Staged-Reboot.ps1 with the stubs of
 # Stubs.ps1 (fake servers, no reboot, no SQL, no mail) runs complete LIVE and
 # dry runs; the tests check the summary report and the log of each run.
+# -Sections: run only the sections with these exact titles (Invoke-Tests.ps1
+# -Only Short); a section may use variables of an earlier one, so list both.
+param([string[]]$Sections)
 . "$PSScriptRoot\TestKit.ps1"
 
 $Work = New-TestDir 'run'
@@ -44,6 +47,24 @@ function Invoke-TestRun {
 }
 function Get-Actions { param($R, [string[]]$Names = @('web-01', 'web-02', 'sql-01', 'sql-02')) ($Names | ForEach-Object { "$_=$($R.Rows[$_].Action)" }) -join ', ' }
 
+# Only some sections: cut this file's text at the section titles and run the
+# chosen ones, then the clean-up. The markers are split in the code below so
+# that only the real marker lines match.
+if ($Sections) {
+    $All = [System.IO.File]::ReadAllText($PSCommandPath)
+    $From = $All.IndexOf('# ---- SECTIONS' + ' START ----'); $To = $All.IndexOf('# ---- SECTIONS' + ' END ----')
+    $Run = @()
+    foreach ($Chunk in [regex]::Split($All.Substring($From, $To - $From), "(?m)^(?=Write-Host '=== )")) {
+        $Title = [regex]::Match($Chunk, "^Write-Host '=== ([^']*)'").Groups[1].Value
+        if ($Title -and $Sections -contains $Title) { $Run += $Title; . ([scriptblock]::Create($Chunk)) }
+    }
+    $Missing = @($Sections | Where-Object { $Run -notcontains $_ })
+    Assert-That ($Missing.Count -eq 0) 'every section asked for exists' ($Missing -join '; ')
+    . ([scriptblock]::Create($All.Substring($To)))
+    return
+}
+
+# ---- SECTIONS START ----
 Write-Host '=== Normal LIVE run'
 $R = Invoke-TestRun 'basic'
 Assert-That ($R.Code -eq 0) 'exit code 0' "exit $($R.Code)"
@@ -117,6 +138,7 @@ Assert-That ($null -ne $Mail) 'mail sent' ($R.Console -split "`n" | Where-Object
 Assert-That ($Mail -and @($Mail.Attachments) -contains 'run.log' -and @($Mail.Attachments) -contains 'summary_report.html' -and -not (@($Mail.Attachments) -match '\.zip$')) 'each bundle file attached, no zip' "$($Mail.Attachments -join ', ')"
 Assert-That ($Mail -and $Mail.Subject -notmatch 'web-|sql-|corp\.example') 'subject without real names' $Mail.Subject
 Assert-That ($Mail -and $Mail.Subject -match ' \| Staged-Reboot\.ps1 -CsvPath \S+ .*-Live -Force -Debug$') 'subject ends with the command line that was run (2.27.0)' $Mail.Subject
+Assert-That ($R.Log -match 'INFO  \[INIT\] Command line: Staged-Reboot\.ps1 -CsvPath \S+ .*-Live -Force -Debug') 'log: the command line at the start' (($R.Log -split "`n" | Select-Object -First 8) -join ' / ')
 $R = Invoke-TestRun 'f5alive-path' -Extra '-F5AliveFile .\urls.txt -Debug'
 $Mail = if (Test-Path -LiteralPath $R.MailFile) { Get-Content -LiteralPath $R.MailFile -Raw | ConvertFrom-Json } else { $null }
 Assert-That (($R.Console -replace '\s+', ' ') -match 'warm-up URL list is -F5WarmUrlsFile') 'a list file given as -F5AliveFile: names -F5WarmUrlsFile' $R.Console
@@ -406,5 +428,6 @@ Assert-That ($R.Rows['web-01'].Action -eq 'Skipped (power cycle: physical server
 $R = Invoke-TestRun 'pc-basic'
 Assert-That (@($R.Rows.Values | Where-Object { $_.RebootMethod -eq 'Reboot' }).Count -eq 4) 'no power cycle asked: RebootMethod Reboot for all' (($R.Rows.Values | ForEach-Object { $_.RebootMethod }) -join ',')
 
+# ---- SECTIONS END ----
 if ($global:TestResults.Failed -eq 0) { Remove-Item -LiteralPath $Work -Recurse -Force -ErrorAction SilentlyContinue }
 else { Write-Host "  Test files kept for review: $Work" -ForegroundColor Yellow }

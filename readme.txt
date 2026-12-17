@@ -89,7 +89,9 @@ reboots every server in the CSV.
   tests\                     Tests (no server needed):
                                powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Invoke-Tests.ps1
                              Run them after every change; exit code 0 =
-                             all passed. Unit.Tests.ps1 tests single
+                             all passed. Quick check (about a minute):
+                             add -Only Short (unit tests plus the dry run,
+                             run mail/log and power cycle sections). Unit.Tests.ps1 tests single
                              functions, Run.Tests.ps1 runs the whole script
                              against fake servers (Stubs.ps1),
                              LocalUpdate.Tests.ps1 tests
@@ -1478,6 +1480,8 @@ Server "Skipped (SCCM busy)" or "Deferred (SCCM busy)"
          The run mail's subject (and body, and the log) shows the command
          line that was run. A .txt file given as -F5AliveFile (it names the
          IsAlive page) now says the URL list is -F5WarmUrlsFile.
+         tests\Invoke-Tests.ps1 -Only Short: unit tests plus a few full-run
+         sections, about a minute (All takes about 6).
   2.26.1 Run folders, zips and task transcripts go to the logs folder next
          to the script (C:\Scripts\stage-reboot\logs) instead of the
          script folder itself; -OutputDir still overrides it. Also the

@@ -4650,6 +4650,7 @@ function Write-HtmlReport {
 # single quotes, a credential never shown. Sanitized by the caller.
 function Format-CommandLine {
     param([System.Collections.IDictionary]$Bound)
+    if (-not $Bound) { return 'Staged-Reboot.ps1' }
     $Parts = foreach ($K in @($Bound.Keys)) {
         $V = $Bound[$K]
         if ($V -is [System.Management.Automation.SwitchParameter]) { if ($V.IsPresent) { "-$K" } else { "-$K`:`$false" }; continue }

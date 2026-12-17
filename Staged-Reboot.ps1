@@ -3714,6 +3714,121 @@ function Wait-AppHealthy {
 }
 
 # ------------------------------------------------------------------------------
+# F5 warm-up: before an F5 node goes back into the pool, its WakeUp exe runs
+# once and every warm-up URL / health port must answer 200 - all run ON the
+# server over WinRM (the URLs name localhost, and the ports may be firewalled)
+# ------------------------------------------------------------------------------
+# Runs on the server. Time budget in seconds (not a deadline: the two clocks
+# may differ). Never throws: every problem is in the result.
+$F5WarmScript = {
+    param([string]$Exe, [string]$ExeArgs, [string[]]$Targets, [int]$Seconds, [int]$TimeoutSec)
+    $Deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
+    $ExeExit = $null; $ExeError = ''
+    if ($Exe) {
+        try {
+            $Psi = New-Object System.Diagnostics.ProcessStartInfo
+            $Psi.FileName = $Exe; $Psi.Arguments = $ExeArgs
+            $Psi.UseShellExecute = $false; $Psi.CreateNoWindow = $true
+            $P = [System.Diagnostics.Process]::Start($Psi)
+            $Ms = [int][Math]::Max(0, ($Deadline - [DateTime]::UtcNow).TotalMilliseconds)
+            if ($P.WaitForExit($Ms)) { $ExeExit = $P.ExitCode } else { $ExeError = 'still running at the deadline' }
+        } catch { $ExeError = "$($_.Exception.Message)" }
+    }
+    $Results = foreach ($T in @($Targets)) {
+        if ([DateTime]::UtcNow -ge $Deadline) { [PSCustomObject]@{ Target = $T; Code = $null; Error = 'not checked (deadline)' }; continue }
+        $Code = $null; $Err = ''
+        try {
+            $Req = [System.Net.HttpWebRequest]::Create($T)
+            $Req.Method = 'GET'; $Req.AllowAutoRedirect = $true; $Req.UseDefaultCredentials = $false
+            $Req.Proxy = $null; $Req.Timeout = $TimeoutSec * 1000; $Req.ReadWriteTimeout = $TimeoutSec * 1000
+            $Resp = $Req.GetResponse()
+            $Code = [int]$Resp.StatusCode
+            $Resp.Close()
+        } catch {
+            $E = $_.Exception
+            while ($E.InnerException -and $E -isnot [System.Net.WebException]) { $E = $E.InnerException }
+            if ($E -is [System.Net.WebException] -and $E.Response) { $Code = [int]$E.Response.StatusCode; $E.Response.Close() }
+            else { $Err = "$($E.Message)" }
+        }
+        [PSCustomObject]@{ Target = $T; Code = $Code; Error = $Err }
+    }
+    [PSCustomObject]@{ ExeExit = $ExeExit; ExeError = $ExeError; Results = @($Results) }
+}
+
+function Invoke-F5WarmRemote {
+    param([string]$Server, [string]$Exe, [string]$ExeArgs, [string[]]$Targets, [int]$Seconds)
+    $Opt = New-PSSessionOption -OpenTimeout 15000 -OperationTimeout ([int](($Seconds + 60) * 1000)) -NoMachineProfile
+    return Invoke-Command -ComputerName $Server -SessionOption $Opt -ErrorAction Stop -ScriptBlock $F5WarmScript -ArgumentList $Exe, $ExeArgs, @(,[string[]]$Targets), $Seconds, 60
+}
+
+# '' when WinRM answers, else the error.
+function Test-F5WinRm {
+    param([string]$Server)
+    try { $null = Invoke-Command -ComputerName $Server -SessionOption $WinRmOptions -ErrorAction Stop -ScriptBlock { 1 }; return '' }
+    catch { return (Get-InnermostMessage $_.Exception) }
+}
+
+# Result of one or more warm-up rounds -> Ok / Text / Failed (target names).
+# Total: the number of targets in the whole check (a later round asks only the
+# failed ones).
+function ConvertTo-WarmHealth {
+    param($Result, [int]$Total = 0)
+    $Rows = @($Result.Results)
+    if ($Total -le 0) { $Total = $Rows.Count }
+    $Bad = @($Rows | Where-Object { $_.Code -ne 200 })
+    if ($Bad.Count -eq 0) { return [PSCustomObject]@{ Ok = $true; Text = "OK: $Total of $Total answered 200"; Failed = @() } }
+    $Named = @($Bad | Select-Object -First 10 | ForEach-Object { "$($_.Target) ($(if ($null -ne $_.Code) { $_.Code } else { $_.Error }))" })
+    $More  = if ($Bad.Count -gt 10) { " (+$($Bad.Count - 10) more)" } else { '' }
+    return [PSCustomObject]@{ Ok = $false; Text = "FAILED: $($Bad.Count) of $Total not OK: $($Named -join ', ')$More"; Failed = @($Bad | ForEach-Object { $_.Target }) }
+}
+
+function Test-F5WarmOn { return ($F5FolderMode -and ($F5WarmUrls.Count -gt 0 -or $F5Ports.Count -gt 0 -or $F5WakeUpExe)) }
+
+# After the reboot and the app check of an F5 node: WakeUp exe once, then every
+# target until all answer 200, at most $AppCheckMinutes. $true = all green.
+function Wait-F5Warm {
+    param([string]$Server, $St)
+    $Targets  = @(Get-F5WarmTargets -Server $Server -Urls $F5WarmUrls -Ports $F5Ports)
+    $Total    = $Targets.Count
+    $Deadline = (Get-Date).AddMinutes($AppCheckMinutes)
+    $Exe      = $F5WakeUpExe
+    $Left     = $Targets
+    $Text     = ''
+    Write-Log "[F5 WARM][$Server] $(if ($Exe) { "Running $Exe, then c" } else { 'C' })hecking $Total target(s), up to $AppCheckMinutes min..." 'INFO' -Code 'f5.warm'
+    while ($true) {
+        $Seconds = [int][Math]::Max(1, ($Deadline - (Get-Date)).TotalSeconds)
+        try {
+            $R = Invoke-F5WarmRemote -Server $Server -Exe $Exe -ExeArgs $F5WakeUpArgs -Targets $Left -Seconds $Seconds
+            if ($Exe) {
+                if ($R.ExeError) { Write-Log "[F5 WARM][$Server] $Exe`: $($R.ExeError)" 'WARN' -Code 'f5.warm.exe' }
+                elseif ($R.ExeExit -ne 0) { Write-Log "[F5 WARM][$Server] $Exe ended with exit code $($R.ExeExit)." 'WARN' -Code 'f5.warm.exe' }
+            }
+            $Exe = ''
+            $H = ConvertTo-WarmHealth $R -Total $Total
+            if ($H.Ok) { $Text = "OK: $Total of $Total answered 200"; break }
+            $Left = @($H.Failed)
+            $Text = $H.Text
+        } catch {
+            $Text = "FAILED: WinRM to $Server`: $(Get-InnermostMessage $_.Exception)"
+        }
+        Write-Log "[F5 WARM][$Server] $Text" 'DEBUG' -Code 'f5.warm.round'
+        if ((Get-Date) -ge $Deadline) { break }
+        Start-Sleep -Seconds $AppCheckPollSeconds
+    }
+    if ($Text -like 'OK:*') {
+        Add-Timeline $St 'f5.warm.ok' $Text
+        Write-Log "[F5 WARM][$Server] $Text" 'INFO' -Code 'f5.warm.ok'
+        return $true
+    }
+    $St.AppOk    = $false
+    $St.AppAfter = "F5 warm-up $Text"
+    if (-not $St.Error) { $St.Error = $St.AppAfter }
+    Add-Timeline $St 'f5.warm.failed' $Text
+    Write-Log "[F5 WARM][$Server] $Text - still failing $AppCheckMinutes min after the reboot." 'ERROR' -Code 'f5.warm.failed'
+    return $false
+}
+
+# ------------------------------------------------------------------------------
 # Power cycle (VMware) instead of a reboot
 # ------------------------------------------------------------------------------
 # Names from comma lists: powershell.exe -File passes "-PowerCycle a,b" as ONE
@@ -4036,6 +4151,7 @@ function Invoke-Wave {
 
         if ($DryRun) {
             if (Test-HasAppCheck $St) { Write-Log "[DRY-RUN][App][$Server] Would wait up to $AppCheckMinutes min after the reboot for: $(Get-AppCheckText $St)$(if ($Drained) { ' - only then back into the F5 pool' })." }
+            if ($Drained -and (Test-F5WarmOn)) { Write-Log "[DRY-RUN][F5 WARM][$Server] Would run $(if ($F5WakeUpExe) { $F5WakeUpExe } else { 'no exe' }) and check $(@(Get-F5WarmTargets -Server $Server -Urls $F5WarmUrls -Ports $F5Ports).Count) target(s) for up to $AppCheckMinutes min before the restore." }
             if ($Drained) { Exit-F5Drain -Server $Server -St $St }
             if ($IsSql) { Write-Log "[DRY-RUN][SQL][$Server] Would wait for reboot, resume the cluster node and wait until all AGs are HEALTHY." }
             continue
@@ -4057,9 +4173,12 @@ function Invoke-Wave {
                     Write-Log "[SQL][$Server] No further SQL_AG node is touched in this run; the other waves continue." 'ERROR' -Code 'sql.stopped'
                 }
             }
-            # App check: services / URL up again? If not, the node stays out of
-            # the F5 pool and no further node of this wave is touched.
-            if (@(Wait-AppHealthy -Servers @($Server)).Count -gt 0) {
+            # App check: services / URL up again? Then, for an F5 node, the
+            # warm-up. If not, the node stays out of the F5 pool and no further
+            # node of this wave is touched.
+            $AppFailed = @(Wait-AppHealthy -Servers @($Server)).Count -gt 0
+            if (-not $AppFailed -and $Drained -and (Test-F5WarmOn)) { $AppFailed = -not (Wait-F5Warm -Server $Server -St $St) }
+            if ($AppFailed) {
                 $WaveStop = "$Server failed the app check after its reboot ($($St.AppAfter))"
                 if ($IsSql -and -not $script:SqlStopReason) { $script:SqlStopReason = $WaveStop }
                 if ($Drained) {
@@ -4580,6 +4699,7 @@ try {
             AppOk        = $null    # $false = failed after the reboot
             F5Before     = ''       # IsAlive folders at the pre-check: InPool / DRAINED / NotFound / BOTH
             F5Detail     = ''       # ... "<in pool>/<listed> in pool"
+            F5WinRm      = ''       # pre-check: WinRM error when the F5 warm-up needs it
             Access       = ''       # pre-check access probe, one line
             Timing       = [ordered]@{}
             Timeline     = New-Object System.Collections.Generic.List[object]
@@ -4898,6 +5018,7 @@ try {
                 $St.F5Before  = Get-F5FileState -Server $Server
                 $St.F5Detail  = "$(@($F5States | Where-Object { $_.State -eq 'InPool' }).Count)/$($F5States.Count) in pool"
                 $F5Unlisted   = @(Find-F5UnlistedAlive -Server $Server)
+                if ((Test-F5WarmOn) -and $St.F5Before -ne 'NotFound') { $St.F5WinRm = Test-F5WinRm -Server $Server }
                 if ($St.F5Before -eq 'NotFound') { $F5Skip[$Server] = "no listed $F5AliveFile folder found" }
                 elseif ($F5Unlisted.Count -gt 0) { $F5Skip[$Server] = "$F5AliveFile outside the list: $($F5Unlisted -join ', ')" }
                 Write-Log "[Pre-Check][$Server] F5: $(($F5States | ForEach-Object { "$($_.Folder)=$($_.State)" }) -join ', ')$(if ($F5Unlisted.Count) { " | NOT in the list: $($F5Unlisted -join ', ')" })" $(if ($F5Skip.ContainsKey($Server) -or $St.F5Before -ne 'InPool') { 'WARN' } else { 'DEBUG' }) -Code 'precheck.f5'
@@ -4958,6 +5079,7 @@ try {
             $Parts += "F5 folders $($St.F5Detail)"
             if ($F5Skip.ContainsKey($Server)) { $Bad += "F5: $($F5Skip[$Server]) - this server would be SKIPPED" }
             if ($St.F5Before -eq 'BOTH') { $Bad += "F5: $F5AliveFile AND $F5DrainedFile in the same folder - fix by hand first" }
+            if ($St.F5WinRm) { $Bad += "WinRM not reachable ($($St.F5WinRm)) - the F5 warm-up would fail and the server would stay out of F5" }
         }
         if ($St.AppBefore) {
             $Parts += "app $($St.AppBefore)"

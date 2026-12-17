@@ -234,6 +234,35 @@ $R = Invoke-TestRun 'f5f-dry' @{ T_F5DIR = $Dir } -Extra $F5Arg -CsvFile $F5Csv 
 Assert-That ($R.Log -match '\[DRY-RUN\]\[F5 DRAIN\]\[[^\]]+\] Would rename IsAlive\.aspx -> IsAliveFalse\.aspx in 2 folder\(s\)' -and (Get-F5Files $Dir 'web-01') -eq $F5InPool) 'dry run: announced, nothing renamed' (Get-F5Files $Dir 'web-01')
 Assert-That ($R.Rows['web-01'].Access -match 'F5 folders 2/2 in pool') 'Access column: folders in pool' $R.Rows['web-01'].Access
 
+Write-Host '=== F5 warm-up passes'
+$WarmExtra = "$F5Extra -F5HealthPorts 9001,9002"
+$Dir = Join-Path $Work 'f5w_ok'
+$R = Invoke-TestRun 'f5w-ok' @{ T_F5DIR = $Dir } -Extra $WarmExtra -CsvFile $F5Csv -Before $F5Setup
+Assert-That ($R.Console -match 'TEST: WARM web-01\S* exe=False targets=2' -and (Get-F5Files $Dir 'web-01') -eq $F5InPool -and $R.Code -eq 0) 'warm-up on the server, then back in the pool, exit 0' "exit $($R.Code)"
+
+Write-Host '=== F5 warm-up: one target fails the first round'
+$Dir = Join-Path $Work 'f5w_flaky'
+$R = Invoke-TestRun 'f5w-flaky' @{ T_F5DIR = $Dir; T_WARMFLAKY = 'web-01' } -Extra "$WarmExtra -F5WakeUpExe C:\x\w.exe" -CsvFile $F5Csv -Before $F5Setup
+Assert-That ($R.Console -match 'TEST: WARM web-01\S* exe=True targets=2' -and $R.Console -match 'TEST: WARM web-01\S* exe=False targets=1') 'exe only once; the second round asks only the failed target'
+Assert-That ($R.Rows['web-01'].F5State -eq 'InPool' -and (Get-F5Files $Dir 'web-01') -eq $F5InPool) 'passes in the second round: back in the pool'
+
+Write-Host '=== F5 warm-up fails'
+$Dir = Join-Path $Work 'f5w_fail'
+$R = Invoke-TestRun 'f5w-fail' @{ T_F5DIR = $Dir; T_WARMFAIL = 'web-01' } -Extra $WarmExtra -CsvFile $F5Csv -Before $F5Setup
+Assert-That ($R.Rows['web-01'].Status -eq 'Rebooted' -and $R.Rows['web-01'].F5State -eq 'DRAINED' -and $R.Rows['web-01'].AppAfter -like 'F5 warm-up FAILED: 2 of 2 not OK*') 'rebooted, kept OUT of the pool, says why' "$($R.Rows['web-01'].F5State) / $($R.Rows['web-01'].AppAfter)"
+Assert-That ($R.Rows['web-02'].Action -eq 'Skipped (wave stopped)' -and $R.Code -eq 3 -and (Get-F5Files $Dir 'web-01') -eq 'CRM\CRM\IsAliveFalse.aspx|wwwroot\Config\IsAliveFalse.aspx') 'wave stopped, exit 3, folders stay IsAliveFalse.aspx' "$($R.Rows['web-02'].Action) / exit $($R.Code)"
+
+Write-Host '=== F5 warm-up: WinRM down after the reboot'
+$Dir = Join-Path $Work 'f5w_winrm'
+$R = Invoke-TestRun 'f5w-winrm' @{ T_F5DIR = $Dir; T_WARMWINRM = 'web-01' } -Extra $WarmExtra -CsvFile $F5Csv -Before $F5Setup
+Assert-That ($R.Rows['web-01'].F5State -eq 'DRAINED' -and $R.Rows['web-01'].AppAfter -match 'WinRM' -and $R.Rows['web-02'].Action -eq 'Skipped (wave stopped)') 'kept OUT of the pool, names WinRM, wave stopped' $R.Rows['web-01'].AppAfter
+
+Write-Host '=== F5 warm-up: dry run'
+$Dir = Join-Path $Work 'f5w_pre'
+$R = Invoke-TestRun 'f5w-pre' @{ T_F5DIR = $Dir; T_WINRMPRE = 'web-02' } -Extra "$F5Arg -F5HealthPorts 9001" -CsvFile $F5Csv -Before $F5Setup
+Assert-That ($R.Console -match 'Pre-flight web-02.*WinRM not reachable' -and $R.Code -eq 3) 'WinRM down found in the dry run' "exit $($R.Code)"
+Assert-That ($R.Log -match '\[DRY-RUN\]\[F5 WARM\]' -and $R.Console -notmatch 'TEST: WARM') 'dry run: warm-up announced, not run'
+
 Write-Host '=== F5 folders: start checks'
 $R = Invoke-TestRun 'f5f-needlist' -Extra '' -CsvFile $F5Csv
 Assert-That ($R.Console -match 'F5_Drain waves need -F5FoldersFile') 'F5_Drain wave without the folder list: refused'

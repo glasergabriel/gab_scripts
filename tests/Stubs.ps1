@@ -110,6 +110,20 @@ function Get-AppHealth { param([string]$Server, $St)
     if ($Fail) { return [PSCustomObject]@{ Ok = $false; Text = 'FAILED: W3SVC Stopped' } }
     [PSCustomObject]@{ Ok = $true; Text = 'OK: W3SVC Running' } }
 function Get-F5Root { param([string]$Server) Join-Path $env:T_F5DIR (($Server -split '\.')[0]) }
+# F5 warm-up (T_WARMFAIL: every target answers 500 on matching servers;
+# T_WARMFLAKY: the first target answers 500 on the first call only;
+# T_WARMWINRM: WinRM refused after the reboot; T_WINRMPRE: the pre-check's WinRM test fails)
+$WarmCalls = @{}
+function Invoke-F5WarmRemote { param([string]$Server, [string]$Exe, [string]$ExeArgs, [string[]]$Targets, [int]$Seconds)
+    $script:WarmCalls[$Server] = 1 + [int]$script:WarmCalls[$Server]
+    Write-Log "TEST: WARM $Server exe=$([bool]$Exe) targets=$(@($Targets).Count)" 'WARN'
+    if ($env:T_WARMWINRM -and $Server -like "$($env:T_WARMWINRM)*") { throw 'TEST: WinRM refused' }
+    $All   = $env:T_WARMFAIL -and $Server -like "$($env:T_WARMFAIL)*"
+    $First = $env:T_WARMFLAKY -and $Server -like "$($env:T_WARMFLAKY)*" -and $script:WarmCalls[$Server] -eq 1
+    $I = 0
+    $Rows = @(foreach ($T in $Targets) { $I++; [PSCustomObject]@{ Target = $T; Code = $(if ($All -or ($First -and $I -eq 1)) { 500 } else { 200 }); Error = '' } })
+    [PSCustomObject]@{ ExeExit = $(if ($Exe) { 0 } else { $null }); ExeError = ''; Results = $Rows } }
+function Test-F5WinRm { param([string]$Server) if ($env:T_WINRMPRE -and $Server -like "$($env:T_WINRMPRE)*") { 'TEST: no WinRM' } else { '' } }
 
 # Power cycle (VMware) - T_VCENTERFAIL: vCenter refuses the connection;
 # T_VMMISSING / T_VMNOTOOLS: VM not found / VMware Tools not running for

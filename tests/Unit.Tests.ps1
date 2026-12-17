@@ -784,3 +784,49 @@ $Ok = Enter-F5Drain -Server 'web-01' -St $null
 Assert-That ($Ok -and (Get-StateText) -eq 'A\A=Drained|E\E=Drained|F\F=Drained') 'Enter-F5Drain: every listed folder out of the pool' (Get-StateText)
 Exit-F5Drain -Server 'web-01' -St $null
 Assert-That ((Get-StateText) -eq 'A\A=InPool|E\E=InPool|F\F=InPool') 'Exit-F5Drain: every folder back in the pool' (Get-StateText)
+
+Write-Host '=== F5 warm-up: results and the remote script (2.24.0)'
+. ([scriptblock]::Create((Get-FunctionText 'ConvertTo-WarmHealth')))
+. ([scriptblock]::Create((Get-AssignmentText 'F5WarmScript')))
+function New-WarmRow { param($T, $C, $E = '') [PSCustomObject]@{ Target = $T; Code = $C; Error = $E } }
+$H = ConvertTo-WarmHealth ([PSCustomObject]@{ Results = @((New-WarmRow 'a' 200), (New-WarmRow 'b' 200), (New-WarmRow 'c' 200)) })
+Assert-That ($H.Ok -and $H.Text -eq 'OK: 3 of 3 answered 200') 'ConvertTo-WarmHealth: all 200 = OK' $H.Text
+$Rows = @(1..12 | ForEach-Object { New-WarmRow "u$_" 500 }) + @(New-WarmRow 'v' $null 'Unable to connect')
+$H = ConvertTo-WarmHealth ([PSCustomObject]@{ Results = $Rows }) -Total 20
+Assert-That (-not $H.Ok -and @($H.Failed).Count -eq 13 -and $H.Text -like 'FAILED: 13 of 20 not OK: u1 (500), u2 (500)*' -and $H.Text -like '*u10 (500) (+3 more)' -and $H.Text -notmatch 'u11') 'ConvertTo-WarmHealth: at most 10 failures named, then a count; total from -Total' $H.Text
+
+# Fake web server: /ok = 200, /redir = 302 to /ok, anything else = 500
+$WarmPort = 19000 + ($PID % 1000)
+$WarmJob = Start-Job -ArgumentList $WarmPort -ScriptBlock {
+    param($Port)
+    $L = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, $Port)
+    $L.Start()
+    while ($true) {
+        # Pending() + sleep, not a blocking accept: Stop-Job waits 120 s for a job blocked in AcceptTcpClient
+        if (-not $L.Pending()) { Start-Sleep -Milliseconds 50; continue }
+        $C = $L.AcceptTcpClient()
+        try {
+            $S = $C.GetStream(); $R = New-Object IO.StreamReader($S)
+            $First = $R.ReadLine()
+            while ($true) { $H = $R.ReadLine(); if ([string]::IsNullOrEmpty($H)) { break } }
+            $Path = $First.Split(' ')[1]
+            $Head = if ($Path -eq '/ok') { "HTTP/1.1 200 OK`r`nContent-Length: 2`r`nConnection: close`r`n`r`nok" }
+                    elseif ($Path -eq '/redir') { "HTTP/1.1 302 Found`r`nLocation: http://127.0.0.1:$Port/ok`r`nContent-Length: 0`r`nConnection: close`r`n`r`n" }
+                    else { "HTTP/1.1 500 Internal Server Error`r`nContent-Length: 0`r`nConnection: close`r`n`r`n" }
+            $B = [Text.Encoding]::ASCII.GetBytes($Head); $S.Write($B, 0, $B.Length); $S.Flush()
+        } catch {} finally { $C.Close() }
+    }
+}
+$Base = "http://127.0.0.1:$WarmPort"
+foreach ($I in 1..40) { $Tc = New-Object Net.Sockets.TcpClient; try { $Tc.Connect('127.0.0.1', $WarmPort); break } catch { Start-Sleep -Milliseconds 250 } finally { $Tc.Close() } }
+try {
+    $R = & $F5WarmScript -Exe '' -ExeArgs '' -Targets @("$Base/ok", "$Base/redir", "$Base/bad", 'http://127.0.0.1:1/x') -Seconds 60 -TimeoutSec 5
+    $Codes = (@($R.Results) | ForEach-Object { "$($_.Code)" }) -join ','
+    Assert-That ($Codes -eq '200,200,500,' -and @($R.Results)[3].Error) 'F5WarmScript: 200, redirect followed, 500 read from the answer, no answer = error' "$Codes / $(@($R.Results)[3].Error)"
+    $R = & $F5WarmScript -Exe "$env:ComSpec" -ExeArgs '/c exit 3' -Targets @() -Seconds 60 -TimeoutSec 5
+    Assert-That ($R.ExeExit -eq 3 -and -not $R.ExeError) 'F5WarmScript: the exe runs, its exit code comes back' "exit $($R.ExeExit) $($R.ExeError)"
+    $R = & $F5WarmScript -Exe '' -ExeArgs '' -Targets @("$Base/ok") -Seconds 0 -TimeoutSec 5
+    Assert-That (@($R.Results)[0].Error -eq 'not checked (deadline)' -and $null -eq @($R.Results)[0].Code) 'F5WarmScript: nothing called after the deadline' @($R.Results)[0].Error
+} finally {
+    Stop-Job $WarmJob; Remove-Job $WarmJob -Force
+}

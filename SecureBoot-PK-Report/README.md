@@ -31,6 +31,8 @@ The Platform Key Firmware device only appears after a full power-on on an upgrad
 
 When the device is missing and the power-on isn't verified, `NextStep` says to power-cycle. If the window doesn't reach back to the host upgrades, raise `-EventDays`.
 
+When the device is there but has an error (a yellow warning in Device Manager, e.g. code 10), KB 423893 asks for one more normal reboot, not a power cycle. `NextStep` says so; repair VMware Tools only if the error is still there after that reboot.
+
 vCenter times (`HostBootTime`, `VMBootTime`, `LastPowerOn`, `VCEvents`) are UTC with a `Z` suffix. Guest times are guest local time; `GuestUtcOffset` gives the offset in hours.
 
 `-Action` labels the run. Rerun after each step to build a timeline.

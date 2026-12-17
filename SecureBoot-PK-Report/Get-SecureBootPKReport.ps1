@@ -251,7 +251,7 @@ $report = foreach ($vm in $vms) {
         elseif (-not $toolsOk) { 'Install CU (July 2026+), then upgrade Tools' }
         elseif ($g.PKDevice -eq 'Missing' -and $po.AfterHostBoot -ne $true) { 'Full shutdown and power on (not restart), then restart and recheck' }
         elseif ($g.PKDevice -eq 'Missing') { 'Missing after a real power-on: repair Tools, reboot; if still missing, escalate' }
-        elseif ($g.PKDevice -ne 'OK') { 'Device error: reboot, then repair Tools; see Detailed columns' }
+        elseif ($g.PKDevice -ne 'OK') { 'Device error (e.g. code 10): reboot once more (KB 423893), then recheck; if the error stays, repair Tools' }
         else { 'Device OK: reboot once more, then recheck' }
 
     [pscustomobject]@{

@@ -420,6 +420,7 @@ if (-not $PSBoundParameters.ContainsKey('DomainSuffix')) {
 # at every Write-Debug of a module and wait for a key - fatal in a scheduled
 # task - so it is set back to SilentlyContinue.
 $MailDebug = $PSBoundParameters.ContainsKey('Debug') -and [bool]$PSBoundParameters['Debug']
+$ScriptBound = $PSBoundParameters   # for Format-CommandLine (log and run mail subject)
 if ($MailDebug) { $DebugPreference = 'SilentlyContinue' }
 $DomainSuffix   = "$DomainSuffix".Trim()
 if ($DomainSuffix -and -not $DomainSuffix.StartsWith('.')) { $DomainSuffix = ".$DomainSuffix" }
@@ -4644,6 +4645,22 @@ function Write-HtmlReport {
 # Settings (Staged-Reboot.settings.psd1): MailSmtpServer, MailFrom, MailTo,
 # optional MailPort (25) and MailUseSsl. Never throws.
 # ------------------------------------------------------------------------------
+# The parameters as given, on one line (the run mail's subject, the log):
+# switches by name, lists joined with ",", values with a space or quote in
+# single quotes, a credential never shown. Sanitized by the caller.
+function Format-CommandLine {
+    param([System.Collections.IDictionary]$Bound)
+    $Parts = foreach ($K in @($Bound.Keys)) {
+        $V = $Bound[$K]
+        if ($V -is [System.Management.Automation.SwitchParameter]) { if ($V.IsPresent) { "-$K" } else { "-$K`:`$false" }; continue }
+        if ($V -is [System.Management.Automation.PSCredential]) { "-$K <credential>"; continue }
+        $T = (@($V) | ForEach-Object { "$_" }) -join ','
+        if ($T -eq '' -or $T -match "[\s']") { $T = "'" + ($T -replace "'", "''") + "'" }
+        "-$K $T"
+    }
+    return ((@('Staged-Reboot.ps1') + @($Parts)) -join ' ')
+}
+
 function Send-DebugMail {
     param([bool]$Clean)
     if (-not $MailDebug) { return }
@@ -4678,8 +4695,10 @@ function Send-DebugMail {
             if ($Sum + $F.Length -le 20MB) { $Attach.Add($F.FullName); $Sum += $F.Length } else { $Left.Add("$($F.Name) ($([math]::Round($F.Length / 1MB, 1)) MB)") }
         }
         $Result = if (-not $script:RunCompleted) { 'INCOMPLETE' } elseif ($script:ExitCode -eq 3) { 'ATTENTION REQUIRED' } else { 'SUCCESS' }
+        $CmdLine = Format-CommandLine $ScriptBound
         $Body = @(
             "Staged-Reboot $ScriptVersion - run $RunId"
+            "Command: $CmdLine"
             "Mode: $RunMode | CSV: $CsvTag | Result: $Result | Exit code: $($script:ExitCode)"
             ("Duration: {0:hh\:mm\:ss}" -f $RunWatch.Elapsed)
             "Attached: $(@($Attach | ForEach-Object { Split-Path -Path $_ -Leaf }) -join ', ')"
@@ -4690,7 +4709,7 @@ function Send-DebugMail {
             Port        = if ($LocalSettings.MailPort) { [int]$LocalSettings.MailPort } else { 25 }
             From        = [string]$LocalSettings.MailFrom
             To          = @($LocalSettings.MailTo)
-            Subject     = Protect-Text "Staged-Reboot $RunMode $CsvTag $RunId - $Result"
+            Subject     = Protect-Text "Staged-Reboot $RunMode $CsvTag $RunId - $Result | $CmdLine"
             Body        = Protect-Text ($Body -join "`r`n")
             Attachments = $Attach.ToArray()
             ErrorAction = 'Stop'
@@ -4795,6 +4814,7 @@ try {
     Write-Log "STAGED REBOOT CONTROLLER $ScriptVersion | Mode: $(if ($DryRun) { 'DRY-RUN (no changes)' } else { 'LIVE' })$(if ($InstallOnly) { ' INSTALL ONLY' }) | ForceRebootAll: $ForceRebootAll | LogLevel: $LogLevel"
     Write-Log "=================================================================="
     Write-Log "Run $RunId environment" 'DEBUG' -Code 'run.environment' -Data (Get-RunEnvironment)
+    Write-Log "Command line: $(Format-CommandLine $ScriptBound)" 'INFO' -Code 'run.cmdline'
     Write-Log "Parameters and settings" 'DEBUG' -Code 'run.parameters' -Data ([ordered]@{
         CsvPath = $CsvPath; Live = [bool]$Live; RebootAll = [bool]$RebootAll; Force = [bool]$Force
         DomainSuffix = $DomainSuffix; DomainSuffixSource = $DomainSuffixSource; OutputDir = $OutputDir
@@ -4826,7 +4846,10 @@ try {
     $F5WarmAsked = [bool]$F5WarmUrlsFile -or @($F5HealthPorts | Where-Object { $_ }).Count -gt 0 -or [bool]$F5WakeUpExe
     if ($F5WarmAsked -and -not $F5FoldersFile) { Stop-Run "-F5WarmUrlsFile, -F5HealthPorts and -F5WakeUpExe need -F5FoldersFile (the IsAlive folders). Nothing was changed." }
     foreach ($N in @($F5AliveFile, $F5DrainedFile)) {
-        if ($N -notmatch '^[A-Za-z0-9_.-]{1,100}$') { Stop-Run "-F5AliveFile / -F5DrainedFile: '$N' is not a plain file name. Nothing was changed." }
+        if ($N -notmatch '^[A-Za-z0-9_.-]{1,100}$' -or $N -match '\.txt$') {
+            # These name the IsAlive page (IsAlive.aspx / IsAliveFalse.aspx), not a list file
+            Stop-Run "-F5AliveFile / -F5DrainedFile: '$N' is not the name of the IsAlive page (default IsAlive.aspx / IsAliveFalse.aspx; leave them out). The warm-up URL list is -F5WarmUrlsFile, the folder list -F5FoldersFile. Nothing was changed."
+        }
     }
     if ($F5AliveFile -eq $F5DrainedFile) { Stop-Run "-F5AliveFile and -F5DrainedFile must differ. Nothing was changed." }
     if ($F5FoldersFile) {

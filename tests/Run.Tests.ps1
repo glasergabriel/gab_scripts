@@ -116,6 +116,11 @@ $Mail = if (Test-Path -LiteralPath $R.MailFile) { Get-Content -LiteralPath $R.Ma
 Assert-That ($null -ne $Mail) 'mail sent' ($R.Console -split "`n" | Where-Object { $_ -match 'Debug:' } | Out-String)
 Assert-That ($Mail -and @($Mail.Attachments) -contains 'run.log' -and @($Mail.Attachments) -contains 'summary_report.html' -and -not (@($Mail.Attachments) -match '\.zip$')) 'each bundle file attached, no zip' "$($Mail.Attachments -join ', ')"
 Assert-That ($Mail -and $Mail.Subject -notmatch 'web-|sql-|corp\.example') 'subject without real names' $Mail.Subject
+Assert-That ($Mail -and $Mail.Subject -match ' \| Staged-Reboot\.ps1 -CsvPath \S+ .*-Live -Force -Debug$') 'subject ends with the command line that was run (2.27.0)' $Mail.Subject
+$R = Invoke-TestRun 'f5alive-path' -Extra '-F5AliveFile .\urls.txt -Debug'
+$Mail = if (Test-Path -LiteralPath $R.MailFile) { Get-Content -LiteralPath $R.MailFile -Raw | ConvertFrom-Json } else { $null }
+Assert-That (($R.Console -replace '\s+', ' ') -match 'warm-up URL list is -F5WarmUrlsFile') 'a list file given as -F5AliveFile: names -F5WarmUrlsFile' $R.Console
+Assert-That ($Mail -and $Mail.Subject -match 'INCOMPLETE \| Staged-Reboot\.ps1 .*-F5AliveFile \.\\urls\.txt') 'run stopped at the start: the subject still shows the command line' $Mail.Subject
 
 Write-Host '=== -InstallOnly (no SCCM client / SCCM error)'
 $Msu = Join-Path $Work 'windows11.0-kb5099999-x64.msu'

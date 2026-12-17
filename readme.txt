@@ -362,7 +362,9 @@ the top shows every wave in run order with its servers.
                                  and .html, sanitizer_check.txt) as separate
                                  attachments, no zip - only when the leak
                                  check is CLEAN. Mail settings in the LOCAL
-                                 file Staged-Reboot.settings.psd1:
+                                 file Staged-Reboot.settings.psd1 (the
+                                 subject ends with the command line that
+                                 was run, sanitized like the files):
                                    MailSmtpServer = 'relay.corp.example'
                                    MailFrom       = 'staged-reboot@corp.example'
                                    MailTo         = 'you@example.com'
@@ -1473,6 +1475,9 @@ Server "Skipped (SCCM busy)" or "Deferred (SCCM busy)"
          -RunAs, for a gMSA (one-time task as the gMSA). The account shows
          as VCACCOUNT in the debug bundle. Invoke-TestPlan.ps1 1.1.5 lists
          J8 among the by-hand tests.
+         The run mail's subject (and body, and the log) shows the command
+         line that was run. A .txt file given as -F5AliveFile (it names the
+         IsAlive page) now says the URL list is -F5WarmUrlsFile.
   2.26.1 Run folders, zips and task transcripts go to the logs folder next
          to the script (C:\Scripts\stage-reboot\logs) instead of the
          script folder itself; -OutputDir still overrides it. Also the

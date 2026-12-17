@@ -877,6 +877,14 @@ try {
     Stop-Job $WarmJob; Remove-Job $WarmJob -Force
 }
 
+Write-Host '=== Command line for the run mail subject (2.27.0)'
+. ([scriptblock]::Create((Get-FunctionText 'Format-CommandLine')))
+$B = [ordered]@{ CsvPath = '.\msite_waves.appl.csv'; Live = [System.Management.Automation.SwitchParameter]$true; PowerCycle = @('web-01', 'web-02'); OutputDir = "C:\My Logs\it's"; RebootTimeoutMinutes = 45
+                 SqlCredential = (New-Object System.Management.Automation.PSCredential('CORP\sqlsvc', (ConvertTo-SecureString 'x' -AsPlainText -Force))); RebootAll = [System.Management.Automation.SwitchParameter]$false }
+$Cl = Format-CommandLine $B
+Assert-That ($Cl -eq "Staged-Reboot.ps1 -CsvPath .\msite_waves.appl.csv -Live -PowerCycle web-01,web-02 -OutputDir 'C:\My Logs\it''s' -RebootTimeoutMinutes 45 -SqlCredential <credential> -RebootAll:`$false") 'parameters as typed: switches, lists, quoted spaces, no credential' $Cl
+Assert-That ((Format-CommandLine ([ordered]@{})) -eq 'Staged-Reboot.ps1') 'no parameters: the script name alone' (Format-CommandLine ([ordered]@{}))
+
 Write-Host '=== New-CredentialFile.ps1 (2.27.0)'
 $CredScript = Join-Path (Split-Path -Path $PSScriptRoot -Parent) 'New-CredentialFile.ps1'
 $CredWork = Join-Path ([IO.Path]::GetTempPath()) ("credtest_" + [guid]::NewGuid().ToString('N'))

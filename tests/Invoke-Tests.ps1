@@ -21,7 +21,7 @@ $Sw = [System.Diagnostics.Stopwatch]::StartNew()
 if ($Only -in 'All', 'Short', 'Unit') { Write-Host "`n##### Unit tests" -ForegroundColor Cyan; & "$PSScriptRoot\Unit.Tests.ps1" }
 if ($Only -eq 'Short') {
     Write-Host "`n##### Full-run tests (short: some sections)" -ForegroundColor Cyan
-    & "$PSScriptRoot\Run.Tests.ps1" -Sections 'Dry run', '-Debug mails the debug files', 'Power cycle: start checks', 'Power cycle: vCenter credential file (2.27.0)'
+    & "$PSScriptRoot\Run.Tests.ps1" -Sections 'Dry run', '-Debug mails the debug files', 'Power cycle: start checks', 'Power cycle: vCenter credential file (2.27.0)', 'ExpectedBuildsPath from the settings file', 'F5 folders: backup copies are ignored (2.28.0)'
 }
 if ($Only -in 'All', 'Local') { Write-Host "`n##### Invoke-LocalUpdate tests" -ForegroundColor Cyan; & "$PSScriptRoot\LocalUpdate.Tests.ps1" }
 if ($Only -in 'All', 'Run')  { Write-Host "`n##### Full-run tests" -ForegroundColor Cyan; & "$PSScriptRoot\Run.Tests.ps1" }

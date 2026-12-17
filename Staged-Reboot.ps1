@@ -1,4 +1,4 @@
-# Staged-Reboot.ps1 - version 2.27.1   (keep in sync with $ScriptVersion below)
+# Staged-Reboot.ps1 - version 2.28.0   (keep in sync with $ScriptVersion below)
 
 <#
 .SYNOPSIS
@@ -294,6 +294,10 @@ param(
     [string[]]$F5HealthPorts,                                      # comma lists are fine
     [string]$F5WakeUpExe,                                          # local path on the servers
     [string]$F5WakeUpArgs,
+    # IsAlive folders that are backup copies: an IsAlive.aspx in an unlisted
+    # folder whose name (any level) matches is never renamed and does not skip
+    # the server - a warning names it. '' = no exception list.
+    [string[]]$F5IgnoreFolders = @('*Copy*', '*Backup*'),
     [ValidateRange(5, 480)]  [int]$SqlSyncTimeoutMinutes  = 30,   # max wait for all AGs to be HEALTHY after a SQL node returns
     [ValidateRange(1, 120)]  [int]$ClusterDrainTimeoutMinutes = 10, # max wait for a paused SQL cluster node to drain its roles
 
@@ -393,7 +397,7 @@ $ConfirmPreference     = "None"
 # stops at this record, so only this run's errors reach the debug log.
 $ErrorMarker = if ($Error.Count -gt 0) { $Error[0] } else { $null }
 
-$ScriptVersion = '2.27.1'
+$ScriptVersion = '2.28.0'
 
 # >>> EXECUTION SETTINGS (from parameters - see Get-Help .\Staged-Reboot.ps1 -Full) <<<
 $DryRun         = -not $Live           # no -Live = simulate only, NOTHING is changed on servers
@@ -2018,6 +2022,34 @@ function ConvertTo-F5Folder {
 
 # Port numbers from comma lists (powershell.exe -File passes "9001,9002" as
 # ONE string). Trimmed, duplicates dropped, order kept. Throws unless 1-65535.
+# -F5IgnoreFolders: comma lists allowed; trimmed, blanks and duplicates (any
+# case) dropped. Each pattern is one folder name with * / ?, no path; a
+# pattern of only wildcards (it would ignore every folder) is refused.
+function Split-F5IgnoreList {
+    param([string[]]$Values)
+    $Out = New-Object System.Collections.Generic.List[string]
+    foreach ($V in @($Values)) {
+        foreach ($Part in ("$V" -split ',')) {
+            $P = $Part.Trim()
+            if (-not $P) { continue }
+            if ($P -notmatch '^[A-Za-z0-9 _.()*?-]{1,100}$') { throw "'$P' is not a folder name pattern (letters, digits, space, _ . ( ) -, and * ?; no path)" }
+            if ($P -notmatch '[^*?]') { throw "'$P' is only wildcards: it would ignore every folder" }
+            if (@($Out | Where-Object { $_ -eq $P }).Count -eq 0) { $Out.Add($P) }
+        }
+    }
+    if ($Out.Count -gt 20) { throw 'more than 20 patterns' }
+    return $Out.ToArray()
+}
+
+# The first pattern any level of the relative folder matches, '' for none.
+function Test-F5IgnoredFolder {
+    param([string]$Rel, [string[]]$Patterns)
+    foreach ($Seg in ($Rel -split '\\')) {
+        foreach ($P in @($Patterns)) { if ($P -and $Seg -like $P) { return $P } }
+    }
+    return ''
+}
+
 function Split-PortList {
     param([string[]]$Values)
     $Out = New-Object System.Collections.Generic.List[int]
@@ -4825,7 +4857,7 @@ try {
         F5MonitorSettleSeconds = $F5MonitorSettleSeconds; SqlSyncTimeoutMinutes = $SqlSyncTimeoutMinutes
         ClusterDrainTimeoutMinutes = $ClusterDrainTimeoutMinutes
         F5FoldersFile = $F5FoldersFile; F5AliveFile = $F5AliveFile; F5DrainedFile = $F5DrainedFile; F5WarmUrlsFile = $F5WarmUrlsFile
-        F5HealthPorts = @($F5HealthPorts); F5WakeUpExe = $F5WakeUpExe; F5WakeUpArgs = $F5WakeUpArgs
+        F5HealthPorts = @($F5HealthPorts); F5WakeUpExe = $F5WakeUpExe; F5WakeUpArgs = $F5WakeUpArgs; F5IgnoreFolders = @($F5IgnoreFolders)
         ExpectedBuildsPath = $ExpectedBuildsPath
         LogLevel = $LogLevel; ShutdownGraceSeconds = $ShutdownGraceSeconds; PollIntervalSeconds = $PollIntervalSeconds; ParallelChecks = $ParallelChecks
         PollTimeoutSeconds = $PollTimeoutSeconds; BootStableSeconds = $BootStableSeconds
@@ -4868,10 +4900,11 @@ try {
         if ($BadUrl) { Stop-Run "-F5WarmUrlsFile $F5WarmUrlsFile`: not a URL: '$BadUrl'. Nothing was changed." }
     }
     try { $F5Ports = @(Split-PortList $F5HealthPorts) } catch { Stop-Run "-F5HealthPorts: $($_.Exception.Message). Nothing was changed." }
+    try { $F5Ignore = @(Split-F5IgnoreList $F5IgnoreFolders) } catch { Stop-Run "-F5IgnoreFolders: $($_.Exception.Message). Nothing was changed." }
     if ($F5WakeUpExe -and ($F5WakeUpExe -notmatch '^[A-Za-z]:\\[^"]+\.exe$' -or $F5WakeUpExe -match '\.\.')) { Stop-Run "-F5WakeUpExe must be a local path on the servers, e.g. C:\Tools\WakeUp.exe. Nothing was changed." }
     $F5FolderMode = $F5Folders.Count -gt 0
     if ($F5FolderMode) {
-        Write-Log "F5 drain: $($F5Folders.Count) IsAlive folder(s), $($F5WarmUrls.Count) URL(s), $($F5Ports.Count) health port(s)$(if ($F5WakeUpExe) { ', WakeUp exe' })" 'INFO' -Code 'f5.config' -Data ([ordered]@{ folders = $F5Folders; urls = $F5WarmUrls.Count; ports = $F5Ports; exe = $F5WakeUpExe; alive = $F5AliveFile; drained = $F5DrainedFile })
+        Write-Log "F5 drain: $($F5Folders.Count) IsAlive folder(s), $($F5WarmUrls.Count) URL(s), $($F5Ports.Count) health port(s)$(if ($F5WakeUpExe) { ', WakeUp exe' }), ignored folder names: $(if ($F5Ignore.Count) { $F5Ignore -join ', ' } else { 'none' })" 'INFO' -Code 'f5.config' -Data ([ordered]@{ folders = $F5Folders; urls = $F5WarmUrls.Count; ports = $F5Ports; exe = $F5WakeUpExe; alive = $F5AliveFile; drained = $F5DrainedFile; ignore = $F5Ignore })
     }
     if ($DomainSuffixSource -eq 'none') {
         Write-Log "No -DomainSuffix and no DomainSuffix in $SettingsPath`: short names in the CSV are used as they are, and the AD domain is NOT masked in the debug bundle. Create that file (see Staged-Reboot.settings.example.psd1)." 'WARN' -Code 'run.domainsuffix.none'
@@ -4957,6 +4990,7 @@ try {
             F5Before     = ''       # IsAlive folders at the pre-check: InPool / DRAINED / NotFound / BOTH
             F5Detail     = ''       # ... "<in pool>/<listed> in pool"
             F5WinRm      = ''       # pre-check: WinRM error when the F5 warm-up needs it
+            F5Ignored    = ''       # pre-check: unlisted IsAlive folders matching -F5IgnoreFolders
             Access       = ''       # pre-check access probe, one line
             Timing       = [ordered]@{}
             Timeline     = New-Object System.Collections.Generic.List[object]
@@ -5297,6 +5331,12 @@ try {
                 $St.F5Before  = Get-F5FileState -Server $Server
                 $St.F5Detail  = "$(@($F5States | Where-Object { $_.State -eq 'InPool' }).Count)/$($F5States.Count) in pool"
                 $F5Unlisted   = @(Find-F5UnlistedAlive -Server $Server)
+                $F5IgnoredHere = @($F5Unlisted | Where-Object { Test-F5IgnoredFolder $_ $F5Ignore })
+                if ($F5IgnoredHere.Count) {
+                    $F5Unlisted   = @($F5Unlisted | Where-Object { -not (Test-F5IgnoredFolder $_ $F5Ignore) })
+                    $St.F5Ignored = $F5IgnoredHere -join ', '
+                    foreach ($F in $F5IgnoredHere) { Write-Log "[F5][$Server] ignored, not drained (matches -F5IgnoreFolders $(Test-F5IgnoredFolder $F $F5Ignore)): $F" 'WARN' -Code 'precheck.f5ignored' }
+                }
                 if ((Test-F5WarmOn) -and $St.F5Before -ne 'NotFound') { $St.F5WinRm = Test-F5WinRm -Server $Server }
                 if ($St.F5Before -eq 'NotFound') { $F5Skip[$Server] = "no listed $F5AliveFile folder found" }
                 elseif ($F5Unlisted.Count -gt 0) { $F5Skip[$Server] = "$F5AliveFile outside the list: $($F5Unlisted -join ', ')" }
@@ -5370,6 +5410,7 @@ try {
         }
         if ($St.F5Before) {
             $Parts += "F5 folders $($St.F5Detail)"
+            if ($St.F5Ignored) { $Parts += "F5 ignored: $($St.F5Ignored)" }
             if ($F5Skip.ContainsKey($Server)) { $Bad += "F5: $($F5Skip[$Server]) - this server would be SKIPPED" }
             if ($St.F5Before -eq 'BOTH') { $Bad += "F5: $F5AliveFile AND $F5DrainedFile in the same folder - fix by hand first" }
             if ($St.F5WinRm) { $Bad += "WinRM not reachable ($($St.F5WinRm)) - the F5 warm-up would fail and the server would stay out of F5" }

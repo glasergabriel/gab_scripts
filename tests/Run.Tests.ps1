@@ -246,6 +246,20 @@ $R = Invoke-TestRun 'f5f-unlisted' @{ T_F5DIR = $Dir } -Extra $F5Extra -CsvFile 
 Assert-That ($R.Rows['web-01'].Action -eq 'Skipped (F5: IsAlive.aspx outside the list: Shop\Old)' -and $R.Rows['web-01'].Status -ne 'Rebooted') 'server skipped, not rebooted, says which folder' "$($R.Rows['web-01'].Action) / $($R.Rows['web-01'].Status)"
 Assert-That ((Get-F5Files $Dir 'web-01') -eq 'CRM\CRM\IsAlive.aspx|Shop\Old\IsAlive.aspx|wwwroot\Config\IsAlive.aspx' -and $R.Rows['web-02'].Status -eq 'Rebooted' -and $R.Code -eq 3) 'nothing renamed on it, the other node rebooted, exit 3' "$(Get-F5Files $Dir 'web-01') / exit $($R.Code)"
 
+Write-Host '=== F5 folders: backup copies are ignored (2.28.0)'
+$Dir = Join-Path $Work 'f5_copy'
+$CopySetup = { param($Lock) & $F5Setup $Lock; New-F5Site 'web-01' 'wwwroot\Config - Copy'; New-F5Site 'web-02' 'CRMCopy\CRM' }
+$R = Invoke-TestRun 'f5f-copy' @{ T_F5DIR = $Dir } -Extra $F5Extra -CsvFile $F5Csv -Before $CopySetup
+Assert-That ($R.Rows['web-01'].Status -eq 'Rebooted' -and $R.Rows['web-02'].Status -eq 'Rebooted' -and $R.Code -eq 0) 'default list (*Copy*, *Backup*): both nodes rebooted, exit 0' "$($R.Rows['web-01'].Action) / $($R.Rows['web-02'].Action) / exit $($R.Code)"
+Assert-That ((Get-F5Files $Dir 'web-01') -eq 'CRM\CRM\IsAlive.aspx|wwwroot\Config - Copy\IsAlive.aspx|wwwroot\Config\IsAlive.aspx') 'the copy''s IsAlive.aspx is never renamed' (Get-F5Files $Dir 'web-01')
+$Flat = $R.Log -replace '\s+', ' '
+Assert-That ($Flat -match 'WARN .*\[F5\]\[[^\]]+\] ignored, not drained \(matches -F5IgnoreFolders \*Copy\*\): wwwroot\\Config - Copy') 'log: the ignored folder and the pattern, as a warning' (($R.Log -split "`n" | Where-Object { $_ -match 'ignored' } | Select-Object -First 2) -join ' / ')
+Assert-That ($R.Rows['web-02'].Access -match 'F5 ignored: CRMCopy\\CRM') 'Access column: the ignored folder' $R.Rows['web-02'].Access
+$R = Invoke-TestRun 'f5f-copy-off' @{ T_F5DIR = (Join-Path $Work 'f5_copy_off') } -Extra "$F5Extra -F5IgnoreFolders ''" -CsvFile $F5Csv -Before $CopySetup
+Assert-That ($R.Rows['web-01'].Action -eq 'Skipped (F5: IsAlive.aspx outside the list: wwwroot\Config - Copy)') '-F5IgnoreFolders '''': a copy blocks the server again' $R.Rows['web-01'].Action
+$R = Invoke-TestRun 'f5f-copy-listed' @{ T_F5DIR = (Join-Path $Work 'f5_copy_listed') } -Extra "$F5Extra -F5IgnoreFolders '*'" -CsvFile $F5Csv -Before $CopySetup
+Assert-That ($R.Code -eq 1 -and ($R.Console -replace '\s+', ' ') -match '-F5IgnoreFolders: .*only wildcards') 'a pattern of only wildcards stops the run before any change' "exit $($R.Code)"
+
 Write-Host '=== F5 folders: no listed folder on the server'
 $Dir = Join-Path $Work 'f5_missing'
 $R = Invoke-TestRun 'f5f-missing' @{ T_F5DIR = $Dir } -Extra $F5Extra -CsvFile $F5Csv -Before { param($Lock) foreach ($F in 'CRM\CRM', 'wwwroot\Config') { New-F5Site 'web-02' $F } }

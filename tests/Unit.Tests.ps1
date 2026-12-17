@@ -831,6 +831,26 @@ Assert-That ($Ok -and (Get-StateText) -eq 'A\A=Drained|E\E=Drained|F\F=Drained')
 Exit-F5Drain -Server 'web-01' -St $null
 Assert-That ((Get-StateText) -eq 'A\A=InPool|E\E=InPool|F\F=InPool') 'Exit-F5Drain: every folder back in the pool' (Get-StateText)
 
+Write-Host '=== F5 drain: ignored folders (backup copies, 2.28.0)'
+$Missing = @('Split-F5IgnoreList', 'Test-F5IgnoredFolder' | Where-Object { -not ([System.IO.File]::ReadAllText($ScriptUnderTest) -match "(?m)^function $_ ") })
+Assert-That ($Missing.Count -eq 0) 'ignore-list helpers exist' ($Missing -join ', ')
+if ($Missing.Count -eq 0) {
+    . ([scriptblock]::Create((Get-FunctionText 'Split-F5IgnoreList', 'Test-F5IgnoredFolder')))
+    $L = @(Split-F5IgnoreList @('*Copy*, *Backup*', '', '*copy*'))
+    Assert-That (($L -join '|') -eq '*Copy*|*Backup*') 'Split-F5IgnoreList: comma list, blanks and duplicates (any case) dropped' ($L -join '|')
+    Assert-That (@(Split-F5IgnoreList @('')).Count -eq 0) 'Split-F5IgnoreList: an empty value = no ignore list'
+    foreach ($Bad in '*', '**?', 'a\b', 'x;y', ('a' * 101)) {
+        $Err = ''; try { $null = Split-F5IgnoreList @($Bad) } catch { $Err = $_.Exception.Message }
+        Assert-That ($Err -ne '') "Split-F5IgnoreList refuses '$(if ($Bad.Length -gt 20) { 'a x 101' } else { $Bad })'" $Err
+    }
+    $Pat = @('*Copy*', '*Backup*')
+    Assert-That ((Test-F5IgnoredFolder 'wwwroot\ConfigParams - Copy' $Pat) -eq '*Copy*') 'Test-F5IgnoredFolder: "<site> - Copy" matches'
+    Assert-That ((Test-F5IgnoredFolder 'FinanceInfrCopy\FinanceInfr' $Pat) -eq '*Copy*') 'Test-F5IgnoredFolder: any level of the path matches'
+    Assert-That ((Test-F5IgnoredFolder 'old\BACKUP_2025\CRM' $Pat) -eq '*Backup*') 'Test-F5IgnoredFolder: case does not matter'
+    Assert-That ((Test-F5IgnoredFolder 'Shop\Old' $Pat) -eq '') 'Test-F5IgnoredFolder: other folders do not match'
+    Assert-That ((Test-F5IgnoredFolder 'wwwroot\ConfigParams - Copy' @()) -eq '') 'Test-F5IgnoredFolder: empty list ignores nothing'
+}
+
 Write-Host '=== F5 warm-up: results and the remote script (2.24.0)'
 . ([scriptblock]::Create((Get-FunctionText 'ConvertTo-WarmHealth')))
 . ([scriptblock]::Create((Get-AssignmentText 'F5WarmScript')))

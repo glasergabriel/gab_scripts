@@ -1,5 +1,5 @@
 ==============================================================================
- Staged-Reboot.ps1  -  version 2.27.1
+ Staged-Reboot.ps1  -  version 2.28.0
  Monthly Windows Update automation: staged, verified reboot of servers in
  waves, with F5 drain, SQL Server Always On maintenance, a check that the
  latest build is installed, and sanitized debug logging.
@@ -340,6 +340,11 @@ the top shows every wave in run order with its servers.
   -F5HealthPorts <list>          Ports for http://localhost:<port>/health-check
   -F5WakeUpExe <path>            Exe run once on the server after the reboot.
   -F5WakeUpArgs <text>           Its arguments.
+  -F5IgnoreFolders <list>        Folder name patterns (* ?) of backup copies:
+                                 an IsAlive.aspx in an unlisted folder whose
+                                 name matches, at any level, is left alone
+                                 and does not skip the server. Default
+                                 '*Copy*','*Backup*'; '' = none (section 6f).
   -RebootTimeoutMinutes <n>      Max wait for a wave (or one serial node)
                                  to come back rebooted. Default 30 (5-240).
   -PhysicalRebootTimeoutMinutes <n>
@@ -835,6 +840,14 @@ Before the drain (pre-check, every run):
   * An IsAlive.aspx in a folder that is NOT in the list (up to 3 levels
     under inetpub) -> SKIPPED: that site would stay in the pool while the
     server is down. Add the folder to the list (or remove the file).
+    Exception (2.28.0): a folder whose name, at any level, matches
+    -F5IgnoreFolders (default *Copy* and *Backup*, e.g. "ConfigParams -
+    Copy" or "FinanceInfrCopy\FinanceInfr") is a backup copy the F5 monitor
+    never checks: its IsAlive.aspx is never renamed, the server is rebooted,
+    and a WARN line plus "F5 ignored: <folders>" in the Access column name
+    it. A folder in the list is always drained, whatever its name. Check
+    once that no real site has Copy or Backup in its folder name; if one
+    does and it is behind the F5, put it in the list.
   * Some listed folders missing -> WARN, the others are drained.
   * Folders already IsAliveFalse.aspx (an earlier run) -> WARN; they are
     renamed back after the reboot too.
@@ -1469,6 +1482,11 @@ Server "Skipped (SCCM busy)" or "Deferred (SCCM busy)"
 ------------------------------------------------------------------------------
 14. CHANGE HISTORY
 ------------------------------------------------------------------------------
+  2.28.0 -F5IgnoreFolders (default '*Copy*','*Backup*'): an IsAlive.aspx in
+         an unlisted backup-copy folder no longer skips the server - it is
+         left alone and named in a WARN line and the Access column (the
+         2026-12-17 msite dry run skipped 2 servers for "ConfigParams -
+         Copy" and "FinanceInfrCopy"). '' turns it off.
   2.27.1 -F5FoldersFile / -F5WarmUrlsFile with a relative path (.\TargetFolders.txt)
          are read from the current folder; 2.24.0-2.27.0 read them from the
          folder PowerShell was started in (the user profile) and stopped

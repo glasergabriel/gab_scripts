@@ -191,7 +191,8 @@ C1. msite dry run, with the debug mail
           "... F5: no listed IsAlive.aspx folder found" -> wrong folder list,
             or the server is not really behind the F5 (readme 6f).
           "... F5: IsAlive.aspx outside the list: <folders>" -> add them to
-            the folder list.
+            the folder list (backup copies matching -F5IgnoreFolders,
+            default *Copy* / *Backup*, are not reported, see F6).
           "... WinRM not reachable" -> the F5 warm-up would fail (G/6a).
           "... app check already fails" -> see E.
           No mail: open <run folder>\LOCAL_ONLY_real_names\debug_mail_result.txt
@@ -372,6 +373,10 @@ F6. F5 folder list on one server (2.24.0, dry run)
           in 15 folder(s)".
   IF NOT  "outside the list" -> the server has a site the list does not
           name; "Missing" folders -> that site is not on this server.
+  ALSO    (2.28.0) a server with a backup copy (e.g. "wwwroot\<site> -
+          Copy") shows "WARN [F5][server] ignored, not drained (matches
+          -F5IgnoreFolders *Copy*): <folder>" and "F5 ignored: <folder>" in
+          Access, and is NOT skipped. Confirm the folder really is a copy.
 
 F7. Warm-up from the admin host (2.24.0, dry run)
   DO      F6 again with -F5WarmUrlsFile (Urls.txt), -F5HealthPorts and

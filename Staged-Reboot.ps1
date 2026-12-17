@@ -1,4 +1,4 @@
-# Staged-Reboot.ps1 - version 2.27.0   (keep in sync with $ScriptVersion below)
+# Staged-Reboot.ps1 - version 2.27.1   (keep in sync with $ScriptVersion below)
 
 <#
 .SYNOPSIS
@@ -393,7 +393,7 @@ $ConfirmPreference     = "None"
 # stops at this record, so only this run's errors reach the debug log.
 $ErrorMarker = if ($Error.Count -gt 0) { $Error[0] } else { $null }
 
-$ScriptVersion = '2.27.0'
+$ScriptVersion = '2.27.1'
 
 # >>> EXECUTION SETTINGS (from parameters - see Get-Help .\Staged-Reboot.ps1 -Full) <<<
 $DryRun         = -not $Live           # no -Live = simulate only, NOTHING is changed on servers
@@ -1987,12 +1987,14 @@ function Get-F5Root {
 
 # Lines of a list file (TargetFolders.txt / Urls.txt format): trimmed; blank
 # lines and lines starting with # left out; duplicates (any case) dropped,
-# the first spelling kept.
+# the first spelling kept. A relative path is taken from PowerShell's current
+# folder (.NET alone would use the process's start folder, e.g. the profile).
 function Read-ListFile {
     param([string]$Path)
+    $Full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
     $Seen = @{}
     $Out  = New-Object System.Collections.Generic.List[string]
-    foreach ($Line in [System.IO.File]::ReadAllLines($Path)) {
+    foreach ($Line in [System.IO.File]::ReadAllLines($Full)) {
         $T = $Line.Trim()
         if (-not $T -or $T.StartsWith('#')) { continue }
         $K = $T.ToLowerInvariant()

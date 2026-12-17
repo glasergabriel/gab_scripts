@@ -262,6 +262,9 @@ $Dir = Join-Path $Work 'f5_dry'
 $R = Invoke-TestRun 'f5f-dry' @{ T_F5DIR = $Dir } -Extra $F5Arg -CsvFile $F5Csv -Before $F5Setup
 Assert-That ($R.Log -match '\[DRY-RUN\]\[F5 DRAIN\]\[[^\]]+\] Would rename IsAlive\.aspx -> IsAliveFalse\.aspx in 2 folder\(s\)' -and (Get-F5Files $Dir 'web-01') -eq $F5InPool) 'dry run: announced, nothing renamed' (Get-F5Files $Dir 'web-01')
 Assert-That ($R.Rows['web-01'].Access -match 'F5 folders 2/2 in pool') 'Access column: folders in pool' $R.Rows['web-01'].Access
+# Relative list path, started from the script folder (2026-12-17: read from the user's profile folder)
+$R = Invoke-TestRun 'f5f-relative' @{ T_F5DIR = (Join-Path $Work 'f5_rel') } -Extra "-F5FoldersFile .\$(Split-Path -Leaf $F5FoldersFile)" -CsvFile $F5Csv -Before $F5Setup -Prelude "Set-Location -LiteralPath '$Work'; "
+Assert-That ($R.Code -eq 0 -and $R.Rows['web-01'].Access -match 'F5 folders 2/2 in pool') 'relative -F5FoldersFile: read from the current folder' "exit $($R.Code): $(($R.Console -split "`n" | Where-Object { $_ -match 'F5FoldersFile' } | Select-Object -First 2) -join ' / ')"
 
 Write-Host '=== F5 warm-up passes'
 $WarmExtra = "$F5Extra -F5HealthPorts 9001,9002"

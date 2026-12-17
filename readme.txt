@@ -1,5 +1,5 @@
 ==============================================================================
- Staged-Reboot.ps1  -  version 2.27.0
+ Staged-Reboot.ps1  -  version 2.27.1
  Monthly Windows Update automation: staged, verified reboot of servers in
  waves, with F5 drain, SQL Server Always On maintenance, a check that the
  latest build is installed, and sanitized debug logging.
@@ -1469,6 +1469,10 @@ Server "Skipped (SCCM busy)" or "Deferred (SCCM busy)"
 ------------------------------------------------------------------------------
 14. CHANGE HISTORY
 ------------------------------------------------------------------------------
+  2.27.1 -F5FoldersFile / -F5WarmUrlsFile with a relative path (.\TargetFolders.txt)
+         are read from the current folder; 2.24.0-2.27.0 read them from the
+         folder PowerShell was started in (the user profile) and stopped
+         with "Could not find file".
   2.27.0 -VCenterCredentialFile (section 6e): the vCenter account for the
          power cycle from a DPAPI credential file, for a vCenter that does
          not take the Windows sign-in ("Could not determine user name

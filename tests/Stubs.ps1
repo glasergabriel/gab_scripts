@@ -36,7 +36,12 @@ function Get-ServerStatus {
 function Get-TestBoot { param($St) if ($St.Timing['RestartIssuedAt']) { $St.IssuedAt.AddMinutes(2) } else { $St.IssuedAt.AddSeconds(5) } }
 function Wait-ServersRebooted { param($Targets, $TimeoutMinutes)
     foreach ($K in @($Targets.Keys)) { $Targets[$K].Verified = $true; $Targets[$K].Timing['BootTimeAfter'] = Get-TestBoot $Targets[$K] }
-    Write-Log "TEST: waited for $(@($Targets.Keys) -join ', ')" 'WARN' }
+    Write-Log "TEST: waited for $(@($Targets.Keys) -join ', ') (timeout $TimeoutMinutes min)" 'WARN' }
+# T_PHYSICAL: physical hardware; T_HWFAIL: hardware not readable; else a VMware VM
+function Get-ServerHardware { param([string]$ComputerName)
+    if ($env:T_HWFAIL -and $ComputerName -like "$($env:T_HWFAIL)*") { return ConvertTo-HardwareInfo -Maker '' -Model '' -Reason 'TEST: The RPC server is unavailable.' }
+    if ($env:T_PHYSICAL -and $ComputerName -like "$($env:T_PHYSICAL)*") { return ConvertTo-HardwareInfo -Maker 'HPE' -Model 'ProLiant DL380 Gen10' }
+    ConvertTo-HardwareInfo -Maker 'VMware, Inc.' -Model 'VMware20,1' }
 # T_REBOOTFAIL: shutdown.exe fails for matching servers
 function Invoke-RemoteReboot { param($Server)
     if ($env:T_REBOOTFAIL -and $Server -like "$($env:T_REBOOTFAIL)*") { throw 'TEST: shutdown.exe exit code 5: Access is denied.' }

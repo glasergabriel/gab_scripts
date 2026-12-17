@@ -358,6 +358,19 @@ Assert-That ($R.Rows['web-02'].BitLocker -eq '' -and $R.Log -notmatch 'TEST: BIT
 Assert-That ($R.Rows['web-01'].Access -match 'BitLocker On \(C:\)') 'BitLocker in the Access column' $R.Rows['web-01'].Access
 $R = Invoke-TestRun 'pcb-dry' @{ T_BITLOCKER = 'web-01:Fail' } -Extra "-PowerCycle web-01 $VcArg"
 Assert-That ($R.Rows['web-01'].BitLocker -like 'Unknown: *' -and $R.Code -eq 0) 'dry run: read too; a failed read is Unknown, not a blocker' "$($R.Rows['web-01'].BitLocker), exit $($R.Code)"
+Write-Host '=== Hardware check and the reboot wait for physical servers (2.26.0)'
+$R = Invoke-TestRun 'hw-mix' @{ T_PHYSICAL = 'sql-01'; T_HWFAIL = 'web-02' }
+Assert-That ($R.Rows['web-01'].Hardware -eq 'VM (VMware, Inc. VMware20,1)' -and $R.Rows['sql-01'].Hardware -eq 'Physical (HPE ProLiant DL380 Gen10)' -and $R.Rows['web-02'].Hardware -like 'Unknown: *') 'report column Hardware' (($R.Rows.Values | ForEach-Object { "$($_.Server)=$($_.Hardware)" }) -join '; ')
+Assert-That ($R.Console -match 'TEST: waited for web-01[^ ]* \(timeout 30 min\)' -and $R.Console -match 'TEST: waited for sql-02[^ ]* \(timeout 30 min\)') 'VMs: the normal reboot limit' $R.Console
+Assert-That ($R.Console -match 'TEST: waited for sql-01[^ ]* \(timeout 40 min\)' -and $R.Console -match 'TEST: waited for web-02[^ ]* \(timeout 40 min\)') 'physical and unknown: the physical-server limit' $R.Console
+Assert-That ($R.Code -eq 0 -and @($R.Rows.Values | Where-Object { $_.Status -eq 'Rebooted' }).Count -eq 4) 'all rebooted' (Get-Actions $R)
+$R = Invoke-TestRun 'hw-limits' @{ T_PHYSICAL = 'sql-01' } -Extra '-Live -Force -RebootTimeoutMinutes 60 -PhysicalRebootTimeoutMinutes 45'
+Assert-That ($R.Console -match 'TEST: waited for sql-01[^ ]* \(timeout 60 min\)' -and $R.Console -match 'TEST: waited for web-01[^ ]* \(timeout 60 min\)') 'a normal limit above the physical one wins' $R.Console
+$R = Invoke-TestRun 'hw-dry' @{ T_PHYSICAL = 'web-01' } -Extra ''
+Assert-That ($R.Code -eq 0 -and $R.Rows['web-01'].Hardware -like 'Physical*' -and $R.Rows['sql-01'].Hardware -like 'VM*') 'dry run: hardware read too' "exit $($R.Code), $($R.Rows['web-01'].Hardware)"
+Assert-That ($R.Log -match 'physical or unknown hardware: up to 40 min') 'dry run: says which servers get the longer wait' ''
+$R = Invoke-TestRun 'hw-pc' @{ T_PHYSICAL = 'web-01'; T_VMMISSING = 'web-01'; T_NOPENDING = '1' } -Extra "-Live -Force -PowerCycle web-01 $VcArg"
+Assert-That ($R.Rows['web-01'].Action -eq 'Skipped (power cycle: physical server (HPE ProLiant DL380 Gen10), not a VM)' -and $R.Console -notmatch 'TEST: REBOOT web-01') 'power cycle of a physical server: skipped, named physical' $R.Rows['web-01'].Action
 $R = Invoke-TestRun 'pc-basic'
 Assert-That (@($R.Rows.Values | Where-Object { $_.RebootMethod -eq 'Reboot' }).Count -eq 4) 'no power cycle asked: RebootMethod Reboot for all' (($R.Rows.Values | ForEach-Object { $_.RebootMethod }) -join ',')
 

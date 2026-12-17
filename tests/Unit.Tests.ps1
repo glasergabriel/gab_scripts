@@ -649,6 +649,34 @@ foreach ($Case in @(
 function Get-BitLockerInfo { param([string]$Server) throw 'WinRM: Access is denied.; WMI (DCOM): The RPC server is unavailable.' }
 $Got = try { Get-BitLockerStatus -Server 'web-01' } catch { "threw: $($_.Exception.Message)" }
 Assert-That ($Got -eq 'Unknown: WinRM: Access is denied.; WMI (DCOM): The RPC server is unavailable.') 'Get-BitLockerStatus: read failed = Unknown with the reason, never throws' $Got
+Write-Host '=== Hardware: VM or physical (2.26.0)'
+. ([scriptblock]::Create((Get-FunctionText 'ConvertTo-HardwareInfo')))
+foreach ($Case in @(
+    @{ Maker = 'VMware, Inc.'; Model = 'VMware20,1'; Kind = 'VM'; Text = 'VM (VMware, Inc. VMware20,1)' }
+    @{ Maker = 'Microsoft Corporation'; Model = 'Virtual Machine'; Kind = 'VM'; Text = 'VM (Microsoft Corporation Virtual Machine)' }
+    @{ Maker = 'QEMU'; Model = 'Standard PC (Q35 + ICH9, 2009)'; Kind = 'VM'; Text = 'VM (QEMU Standard PC (Q35 + ICH9, 2009))' }
+    @{ Maker = 'Red Hat'; Model = 'KVM'; Kind = 'VM'; Text = 'VM (Red Hat KVM)' }
+    @{ Maker = 'Xen'; Model = 'HVM domU'; Kind = 'VM'; Text = 'VM (Xen HVM domU)' }
+    @{ Maker = 'Nutanix'; Model = 'AHV'; Kind = 'VM'; Text = 'VM (Nutanix AHV)' }
+    @{ Maker = 'Amazon EC2'; Model = 'm5.large'; Kind = 'VM'; Text = 'VM (Amazon EC2 m5.large)' }
+    @{ Maker = 'HPE'; Model = 'ProLiant DL380 Gen10'; Kind = 'Physical'; Text = 'Physical (HPE ProLiant DL380 Gen10)' }
+    @{ Maker = 'HPE'; Model = 'HPE ProLiant DL360 Gen11'; Kind = 'Physical'; Text = 'Physical (HPE ProLiant DL360 Gen11)' }
+    @{ Maker = 'Dell Inc.'; Model = 'PowerEdge R740'; Kind = 'Physical'; Text = 'Physical (Dell Inc. PowerEdge R740)' }
+    @{ Maker = 'Microsoft Corporation'; Model = 'Surface Pro 9'; Kind = 'Physical'; Text = 'Physical (Microsoft Corporation Surface Pro 9)' }
+    @{ Maker = ''; Model = ''; Kind = 'Unknown'; Text = 'Unknown: no maker or model' }
+    @{ Maker = ''; Model = ''; Error = 'The RPC server is unavailable.'; Kind = 'Unknown'; Text = 'Unknown: The RPC server is unavailable.' })) {
+    $Got = ConvertTo-HardwareInfo -Maker $Case.Maker -Model $Case.Model -Reason "$($Case.Error)"
+    Assert-That ($Got.Kind -eq $Case.Kind -and $Got.Text -eq $Case.Text) "ConvertTo-HardwareInfo: $($Case.Maker) / $($Case.Model) = $($Case.Text)" "$($Got.Kind) | $($Got.Text)"
+}
+. ([scriptblock]::Create((Get-FunctionText 'Get-RebootTimeout')))
+$RebootTimeoutMinutes = 30; $PhysicalRebootTimeoutMinutes = 40
+$Hw = { param($K) [pscustomobject]@{ HardwareKind = $K } }
+Assert-That ((Get-RebootTimeout @{ a = (& $Hw 'VM'); b = (& $Hw 'VM') }) -eq 30) 'Get-RebootTimeout: only VMs = 30'
+Assert-That ((Get-RebootTimeout @{ a = (& $Hw 'VM'); b = (& $Hw 'Physical') }) -eq 40) 'Get-RebootTimeout: one physical = 40'
+Assert-That ((Get-RebootTimeout @{ a = (& $Hw 'Unknown') }) -eq 40) 'Get-RebootTimeout: unknown = 40'
+Assert-That ((Get-RebootTimeout @{ a = (& $Hw '') }) -eq 40) 'Get-RebootTimeout: not read = 40'
+$RebootTimeoutMinutes = 60
+Assert-That ((Get-RebootTimeout @{ a = (& $Hw 'Physical') }) -eq 60) 'Get-RebootTimeout: never below the normal limit'
 Write-Host '=== Reboot wait: the status check says which step it is in'
 . ([scriptblock]::Create((Get-FunctionText 'Get-ServerStatus', 'Get-RemoteBootTime', 'New-Stopwatch', 'Format-Time', 'Format-Uptime', 'Format-Flag', 'Get-InnermostMessage')))
 $script:Steps = New-Object System.Collections.Generic.List[string]

@@ -160,6 +160,12 @@
 .PARAMETER PowerOffTimeoutMinutes
     Max wait for PoweredOff after the guest shutdown. Default 30 (5-120).
 
+.PARAMETER PhysicalRebootTimeoutMinutes
+    Max wait for the reboot of a physical server, or of one whose hardware
+    could not be read in the pre-check (VMs use -RebootTimeoutMinutes).
+    Default 40 (5-240); never shorter than -RebootTimeoutMinutes. A wave
+    waits as long as its slowest server may need. Readme section 6g.
+
 .PARAMETER LogLevel
     Detail written to the debug bundle (the console always shows Info):
       Info  - same lines as the console
@@ -262,6 +268,7 @@ param(
 
 
     [ValidateRange(5, 240)]  [int]$RebootTimeoutMinutes   = 30,   # max wait for a wave (or one serial node) to come back rebooted
+    [ValidateRange(5, 240)]  [int]$PhysicalRebootTimeoutMinutes = 40, # the same for physical servers / hardware not known (slow boot)
     [ValidateRange(0, 3600)] [int]$F5DrainSeconds         = 450,  # wait after taking the node's sites out of the pool, before the reboot
     [ValidateRange(0, 600)]  [int]$F5MonitorSettleSeconds = 60,   # wait after putting them back, before the next node
 
@@ -1412,6 +1419,67 @@ function Get-RemoteOsInfo {
         return [PSCustomObject]@{ Build = [int]$Matches[1]; Ubr = [int]$Matches[2]; Version = $Kernel.Trim(); Name = 'Unknown'; Source = 'ntoskrnl'; Error = $Err }
     }
     return [PSCustomObject]@{ Build = $null; Ubr = $null; Version = 'Unknown'; Name = 'Unknown'; Source = 'None'; Error = $Err }
+}
+
+# ------------------------------------------------------------------------------
+# Hardware of a server: VM or physical, from the BIOS maker and model.
+# Physical servers (and servers whose hardware is not known) get the longer
+# reboot wait (-PhysicalRebootTimeoutMinutes): a server BIOS with RAID and
+# NIC option ROMs can take 20 minutes to boot.
+# ------------------------------------------------------------------------------
+# Maker/model (or a read error) -> Kind (VM / Physical / Unknown) and the text
+# for the report, e.g. 'Physical (HPE ProLiant DL380 Gen10)'.
+function ConvertTo-HardwareInfo {
+    param([string]$Maker, [string]$Model, [string]$Reason = '')
+    $VmPattern = 'vmware|virtual machine|virtualbox|innotek|qemu|\bkvm\b|\bxen\b|bochs|parallels|nutanix|\bahv\b|amazon ec2|google compute engine|openstack'
+    $Maker = "$Maker".Trim()
+    $Model = "$Model".Trim()
+    if (-not $Maker -and -not $Model) {
+        $Why = if ($Reason) { $Reason } else { 'no maker or model' }
+        return [PSCustomObject]@{ Kind = 'Unknown'; Text = "Unknown: $Why" }
+    }
+    $Name = if ($Maker -and $Model -like "$Maker*") { $Model } else { "$Maker $Model".Trim() }
+    $Kind = if ("$Maker $Model" -match $VmPattern) { 'VM' } else { 'Physical' }
+    return [PSCustomObject]@{ Kind = $Kind; Text = "$Kind ($Name)" }
+}
+
+# Reads HKLM\HARDWARE\DESCRIPTION\System\BIOS over the remote registry, else
+# Win32_ComputerSystem over WMI (DCOM). Never throws: Kind Unknown on failure.
+function Get-ServerHardware {
+    param([string]$ComputerName)
+    $Why = ''
+    try {
+        $Hklm = [Microsoft.Win32.RegistryKey]::OpenRemoteBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, $ComputerName)
+        try {
+            $Key = $Hklm.OpenSubKey('HARDWARE\DESCRIPTION\System\BIOS')
+            if ($null -eq $Key) { throw 'key HARDWARE\DESCRIPTION\System\BIOS not found' }
+            try { $Maker = "$($Key.GetValue('SystemManufacturer'))"; $Model = "$($Key.GetValue('SystemProductName'))" } finally { $Key.Close() }
+        } finally { $Hklm.Close() }
+        if ($Maker -or $Model) { return ConvertTo-HardwareInfo -Maker $Maker -Model $Model }
+        $Why = 'registry: no maker or model'
+    } catch { $Why = "registry: $(Get-InnermostMessage $_.Exception)" }
+    $Cim = $null
+    try {
+        $Cim = New-CimSession -ComputerName $ComputerName -SessionOption $WmiOptions -OperationTimeoutSec 30 -ErrorAction Stop
+        $Cs  = Get-CimInstance -CimSession $Cim -ClassName 'Win32_ComputerSystem' -ErrorAction Stop | Select-Object -First 1
+        return ConvertTo-HardwareInfo -Maker "$($Cs.Manufacturer)" -Model "$($Cs.Model)" -Reason "$Why; WMI: no maker or model"
+    } catch {
+        return ConvertTo-HardwareInfo -Maker '' -Model '' -Reason "$Why; WMI (DCOM): $(Get-InnermostMessage $_.Exception)"
+    } finally {
+        if ($null -ne $Cim) { Remove-CimSession -CimSession $Cim -ErrorAction SilentlyContinue }
+    }
+}
+
+# Reboot wait for a set of servers (a wave batch or one serial node): the
+# longest limit any of them may need. Physical and not-known hardware get
+# -PhysicalRebootTimeoutMinutes, never less than -RebootTimeoutMinutes.
+function Get-RebootTimeout {
+    param([hashtable]$Targets)
+    $Max = $RebootTimeoutMinutes
+    foreach ($St in @($Targets.Values)) {
+        if ($St.HardwareKind -ne 'VM' -and $PhysicalRebootTimeoutMinutes -gt $Max) { $Max = $PhysicalRebootTimeoutMinutes }
+    }
+    return $Max
 }
 
 # ------------------------------------------------------------------------------
@@ -3234,6 +3302,7 @@ $CheckFunctions = @(
     'Close-RemoteSystemLog', 'Connect-TcpAny', 'ConvertTo-RemoteState', 'ConvertTo-SccmState', 'Format-Flag',
     'Format-Time', 'Format-Uptime', 'Get-ErrorDetail', 'Get-InnermostMessage', 'Get-PendingRebootState',
     'Get-RecentFailure', 'Get-RemoteBootTime', 'Get-RemoteOsInfo', 'Get-RemoteRebootEvents', 'Get-SccmUpdateState',
+    'ConvertTo-HardwareInfo', 'Get-ServerHardware',
     'Get-RpcPortBlock', 'Get-ServerStatus', 'Get-StateViaWinRm', 'Get-StateViaWmi', 'Get-TcpAddresses', 'New-Stopwatch',
     'Open-RemoteSystemLog', 'Set-RecentFailure', 'Start-TcpConnect', 'Test-TcpPort', 'Write-LogError', 'Write-RebootEvents'
 )
@@ -4115,7 +4184,7 @@ function Invoke-RestartAfterPowerCycle {
         $Issued[$S] = $St
     }
     if ($Issued.Count -gt 0) {
-        Wait-ServersRebooted -Targets $Issued -TimeoutMinutes $RebootTimeoutMinutes
+        Wait-ServersRebooted -Targets $Issued -TimeoutMinutes (Get-RebootTimeout $Issued)
         foreach ($St in $Issued.Values) {
             $St.Timing['BootAfterRestart'] = $St.Timing['BootTimeAfter']
             $St.Action = 'Power-cycled + restarted'
@@ -4275,7 +4344,7 @@ function Invoke-Wave {
             # Finish this node completely before touching the next one.
             # A timeout throws and aborts the run (the node stays drained/paused - it is down anyway).
             Write-Log "[$Server] Waiting for confirmed reboot before the next node..."
-            Wait-ServersRebooted -Targets @{ $Server = $St } -TimeoutMinutes $RebootTimeoutMinutes
+            Wait-ServersRebooted -Targets @{ $Server = $St } -TimeoutMinutes (Get-RebootTimeout @{ $Server = $St })
             $St.Action = if ($St.RebootMethod -eq 'PowerCycle') { 'Power-cycled' } else { 'Rebooted' }
             if ($PowerCycleThenRestart -and $St.RebootMethod -eq 'PowerCycle' -and @(Invoke-RestartAfterPowerCycle -Targets @{ $Server = $St }).Count -gt 0) {
                 # The node works (power-on boot verified): it still gets its
@@ -4336,7 +4405,7 @@ function Invoke-Wave {
     }
     if ($Batch.Count -gt 0) {
         Write-Log "Waiting for confirmed reboot of $($Batch.Count) server(s) in wave '$WaveName'..."
-        Wait-ServersRebooted -Targets $Batch -TimeoutMinutes $RebootTimeoutMinutes
+        Wait-ServersRebooted -Targets $Batch -TimeoutMinutes (Get-RebootTimeout $Batch)
         foreach ($St in $Batch.Values) { $St.Action = if ($St.RebootMethod -eq 'PowerCycle') { 'Power-cycled' } else { 'Rebooted' } }
         if ($PowerCycleThenRestart) {
             $Again = @{}
@@ -4694,7 +4763,7 @@ try {
     Write-Log "Parameters and settings" 'DEBUG' -Code 'run.parameters' -Data ([ordered]@{
         CsvPath = $CsvPath; Live = [bool]$Live; RebootAll = [bool]$RebootAll; Force = [bool]$Force
         DomainSuffix = $DomainSuffix; DomainSuffixSource = $DomainSuffixSource; OutputDir = $OutputDir
-        RebootTimeoutMinutes = $RebootTimeoutMinutes; F5DrainSeconds = $F5DrainSeconds
+        RebootTimeoutMinutes = $RebootTimeoutMinutes; PhysicalRebootTimeoutMinutes = $PhysicalRebootTimeoutMinutes; F5DrainSeconds = $F5DrainSeconds
         F5MonitorSettleSeconds = $F5MonitorSettleSeconds; SqlSyncTimeoutMinutes = $SqlSyncTimeoutMinutes
         ClusterDrainTimeoutMinutes = $ClusterDrainTimeoutMinutes
         F5FoldersFile = $F5FoldersFile; F5AliveFile = $F5AliveFile; F5DrainedFile = $F5DrainedFile; F5WarmUrlsFile = $F5WarmUrlsFile
@@ -4833,6 +4902,8 @@ try {
             LastPoll     = ''
             RebootMethod = ''       # Reboot / PowerCycle, once a restart was started
             BitLocker    = ''       # picked for a power cycle: BitLocker status at the pre-check
+            Hardware     = ''       # pre-check: 'VM (...)', 'Physical (...)' or 'Unknown: <reason>'
+            HardwareKind = ''       # VM / Physical / Unknown ('' = not read: treated as not known)
         }
         if (-not $WaveGroups.ContainsKey($WaveName)) {
             $WaveGroups[$WaveName] = New-Object System.Collections.Generic.List[string]
@@ -5111,6 +5182,7 @@ try {
             # events around a reboot are logged after it anyway (Stage 3)
             @{ Name = 'Events'; Command = 'Write-RebootEvents';  Params = @{ Server = $Server; Since = $Since48; Max = 15; Label = 'pre-check, last 48 h'; Level = 'TRACE' } }
             @{ Name = 'Sccm';   Command = 'Get-SccmUpdateState'; Params = @{ Server = $Server } }
+            @{ Name = 'Hardware'; Command = 'Get-ServerHardware'; Params = @{ ComputerName = $Server } }
         )
     }
     Start-ServerChecks $Steps
@@ -5141,6 +5213,14 @@ try {
             $St.SccmState  = $Sccm.State
             $St.SccmMissing = @($Sccm.Updates).Count
             if ($Sccm.State -ne 'Ready') { Write-Log "[Pre-Check][$Server] $($Sccm.Text)" $(if ($Sccm.State -eq 'NoClient') { 'INFO' } else { 'WARN' }) -Code 'precheck.sccm' }
+            $Hw = Get-ServerCheck $Server 'Hardware'
+            $St.Hardware     = $Hw.Text
+            $St.HardwareKind = $Hw.Kind
+            Write-Log "[Pre-Check][$Server] Hardware: $($Hw.Text)" $(if ($Hw.Kind -eq 'Unknown') { 'WARN' } else { 'DEBUG' }) -Code 'precheck.hardware'
+            if ($Hw.Kind -eq 'Physical' -and $PowerCycleSkip[$Server] -eq 'VM not found in vCenter') {
+                $PowerCycleSkip[$Server] = "physical server $($Hw.Text -replace '^Physical ', ''), not a VM"
+                Write-Log "[PowerCycle][$Server] will be SKIPPED, not restarted at all: $($PowerCycleSkip[$Server])" 'WARN' -Code 'powercycle.skip'
+            }
             if ($St.Wave -like $F5WaveTag -and -not $InstallOnly) {
                 $F5States     = @(Get-F5FolderStates -Server $Server)
                 $St.F5Before  = Get-F5FileState -Server $Server
@@ -5177,6 +5257,12 @@ try {
     }
     $Ctx.Server = ''
     Stop-ServerChecks
+    if ($PhysicalRebootTimeoutMinutes -gt $RebootTimeoutMinutes -and -not $InstallOnly) {
+        $Slow = @($State.Keys | Where-Object { $State[$_].HardwareKind -ne 'VM' } | Sort-Object)
+        if ($Slow.Count -gt 0) {
+            Write-Log "Reboot wait: up to $RebootTimeoutMinutes min; physical or unknown hardware: up to $PhysicalRebootTimeoutMinutes min ($($Slow.Count): $($Slow -join ', '))." 'INFO' -Code 'precheck.hardware.timeout'
+        }
+    }
 
     # Access per server: what this host can reach, and what would stop the
     # script on it. Blockers are ATTENTION in a dry run (the pre-flight check).
@@ -5425,6 +5511,7 @@ try {
             RestartIssuedAt        = if ($T['RestartIssuedAt']) { Format-Time $T['RestartIssuedAt'] } else { '' }
             BootAfterRestart       = if ($T['BootAfterRestart']) { Format-Time $T['BootAfterRestart'] } else { '' }
             BitLocker              = $St.BitLocker
+            Hardware               = $St.Hardware
             F5State                = $F5State
             ClusterNodeState       = $ClusterState
             SqlBefore              = if ($PreSql.ContainsKey($Server)) { $PreSql[$Server].Text } else { '' }

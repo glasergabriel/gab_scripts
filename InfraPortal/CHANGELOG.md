@@ -4,6 +4,10 @@ Newest first. The version is the date and time of the InfraPortal commit it
 was built from. Each version has a tag (infraportal-v<version>) and a
 release with the script attached.
 
+## 2026.12.18.0001 (commit 36d5889)
+
+- Windows Update: ignore backup copies of IsAlive folders (engine 2.28.0)
+
 ## 2026.12.17.2328 (commit effcdab)
 
 - Windows Update: vCenter credential file, command line in the run mail (engine 2.27.1)

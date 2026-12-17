@@ -1,5 +1,5 @@
 ==============================================================================
- Staged-Reboot.ps1  -  version 2.25.0
+ Staged-Reboot.ps1  -  version 2.26.0
  Monthly Windows Update automation: staged, verified reboot of servers in
  waves, with F5 drain, SQL Server Always On maintenance, a check that the
  latest build is installed, and sanitized debug logging.
@@ -18,6 +18,7 @@ CONTENTS
   6d. Running it from InfraPortal (web UI)
   6e. Power cycle instead of reboot (VMware)
   6f. F5 drain over IsAlive folders
+  6g. Physical servers: hardware check and a longer reboot wait
   7.  What happens in each wave type
   7a. Build check - is the latest update installed?
   7b. App check after the reboot
@@ -333,6 +334,11 @@ the top shows every wave in run order with its servers.
   -F5WakeUpArgs <text>           Its arguments.
   -RebootTimeoutMinutes <n>      Max wait for a wave (or one serial node)
                                  to come back rebooted. Default 30 (5-240).
+  -PhysicalRebootTimeoutMinutes <n>
+                                 The same for physical servers and servers
+                                 whose hardware is not known (section 6g).
+                                 Default 40 (5-240), never shorter than
+                                 -RebootTimeoutMinutes.
   -F5DrainSeconds <n>            Wait after renaming IsAlive.aspx before the
                                  reboot. Default 450 (0-3600).
   -F5MonitorSettleSeconds <n>    Wait after renaming it back before the
@@ -828,6 +834,36 @@ folder of that server
 
 
 ------------------------------------------------------------------------------
+6g. PHYSICAL SERVERS: HARDWARE CHECK AND A LONGER REBOOT WAIT
+------------------------------------------------------------------------------
+A physical server can take 20 minutes or more to boot (server BIOS, RAID
+and NIC option ROMs, memory test), longer than a VM, and an update that
+installs during the restart adds to it. When the reboot wait runs out the
+run stops (section 8), so the wait for these servers is longer (2.26.0).
+
+In the pre-check the script reads each server's BIOS maker and model:
+  HKLM\HARDWARE\DESCRIPTION\System\BIOS (SystemManufacturer,
+  SystemProductName) over the remote registry, else Win32_ComputerSystem
+  over WMI (DCOM). Nothing new to open on the servers.
+  VM        maker or model names a hypervisor: VMware, Hyper-V ("Virtual
+            Machine"), QEMU / KVM, Xen, VirtualBox, Nutanix AHV, Amazon
+            EC2, Google Compute Engine, OpenStack, Parallels
+  Physical  anything else (HPE ProLiant, Dell PowerEdge, ...)
+  Unknown   neither could be read
+The report column Hardware shows it, e.g. "Physical (HPE ProLiant DL380
+Gen10)"; the dry run reads it too and logs which servers get the longer
+wait.
+
+Reboot wait: VMs -RebootTimeoutMinutes (30); physical and unknown
+-PhysicalRebootTimeoutMinutes (40), never shorter than the first. A wave
+batch waits as long as its slowest server may need; in a one-at-a-time
+wave (SQL_AG, F5_Drain) each server gets its own limit.
+
+A server picked for a power cycle (section 6e) that is physical is skipped
+with "physical server (<model>), not a VM" - only VMs can be power-cycled.
+
+
+------------------------------------------------------------------------------
 7. WHAT HAPPENS IN EACH WAVE TYPE
 ------------------------------------------------------------------------------
 Before every server: a fresh status check. If it does not need a reboot
@@ -1231,6 +1267,8 @@ What the debug log records
   RestartIssuedAt,             -PowerCycleThenRestart: the extra restart
   BootAfterRestart             and its verified boot
   BitLocker                    Power cycle: BitLocker at the pre-check
+  Hardware                     VM (...) | Physical (...) | Unknown: <why>
+                               (section 6g)
   Action                       Reboot issued / Rebooted | Power-cycled |
                                Power-cycled + restarted (section 6e) | Skipped (power cycle:
                                <reason>) | Skipped (no reboot
@@ -1400,6 +1438,11 @@ Server "Skipped (SCCM busy)" or "Deferred (SCCM busy)"
 ------------------------------------------------------------------------------
 14. CHANGE HISTORY
 ------------------------------------------------------------------------------
+  2.26.0 Hardware check in the pre-check (section 6g): VM, physical or
+         unknown from the BIOS maker and model, report column Hardware.
+         Physical and unknown servers get their own reboot wait,
+         -PhysicalRebootTimeoutMinutes (default 40). A physical server
+         picked for a power cycle is skipped as "not a VM".
   2.25.0 -PowerCycleThenRestart (section 6e): after the verified boot of a
          power-cycled server one more Windows restart, verified too, for
          the Secure Boot Platform Key of Broadcom KB 423893. BitLocker

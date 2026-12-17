@@ -412,6 +412,15 @@ status is read and reported (readme 6e).
 
 
 ------------------------------------------------------------------------------
+19. Physical servers: longer reboot wait (2.26.0)                   [NEW]
+------------------------------------------------------------------------------
+Physical servers boot in about 20 min; they now get
+-PhysicalRebootTimeoutMinutes (40) instead of 30 (readme 6g).
+  [ ] test-plan J7 (dry run with a physical server)
+  [ ] first live wave with a physical server: check the wait in the log
+
+
+------------------------------------------------------------------------------
 Open on the script side (Claude, later)
 ------------------------------------------------------------------------------
   * Faster status checks: reuse one WinRM / event log connection per server

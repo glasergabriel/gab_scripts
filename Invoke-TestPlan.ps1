@@ -496,7 +496,7 @@ foreach ($Tk in $Tasks) {
 Write-Part 'BY HAND (reboot, install, write a file or need a password - see test-plan.txt)'
 foreach ($M in @('D4  first live install on ONE server', 'D5  reboot it with the normal run',
                  'E1  service names and URL by hand', 'E4  first live F5 wave', 'F1  two non-critical servers live', 'F3  SQL_AG wave live',
-                 'F4  the full monthly run', 'F5  reboot wait, update that restarts twice', 'F6  F5 folder list (dry run)', 'F7  F5 warm-up (dry run)', 'F8  first live F5 wave with IsAlive folders', 'G2  create the gMSA + task', 'G4  LIVE task', 'J2  first power cycle (VMware)', 'J6  power cycle + restart, Secure Boot PK VM')) {
+                 'F4  the full monthly run', 'F5  reboot wait, update that restarts twice', 'F6  F5 folder list (dry run)', 'F7  F5 warm-up (dry run)', 'F8  first live F5 wave with IsAlive folders', 'G2  create the gMSA + task', 'G4  LIVE task', 'J2  first power cycle (VMware)', 'J6  power cycle + restart, Secure Boot PK VM', 'J7  physical server: hardware + reboot wait')) {
     Write-Host "  $M" -ForegroundColor Gray
 }
 

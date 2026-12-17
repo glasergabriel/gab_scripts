@@ -1,4 +1,4 @@
-# Staged-Reboot.ps1 - version 2.25.0   (keep in sync with $ScriptVersion below)
+# Staged-Reboot.ps1 - version 2.26.0   (keep in sync with $ScriptVersion below)
 
 <#
 .SYNOPSIS
@@ -378,7 +378,7 @@ $ConfirmPreference     = "None"
 # stops at this record, so only this run's errors reach the debug log.
 $ErrorMarker = if ($Error.Count -gt 0) { $Error[0] } else { $null }
 
-$ScriptVersion = '2.25.0'
+$ScriptVersion = '2.26.0'
 
 # >>> EXECUTION SETTINGS (from parameters - see Get-Help .\Staged-Reboot.ps1 -Full) <<<
 $DryRun         = -not $Live           # no -Live = simulate only, NOTHING is changed on servers

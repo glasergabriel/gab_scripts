@@ -570,6 +570,14 @@ J6. Power cycle, then restart - LIVE on one Secure Boot PK VM (2.25.0)
   IF NOT  Device still missing after a verified power-on on a U3m host ->
           repair VMware Tools, then Broadcom. Device with a yellow warning
           -> one more normal reboot.
+J7. Physical servers - hardware check and reboot wait (2.26.0)
+  DO      Dry run of a plan with at least one physical server.
+  EXPECT  Report column Hardware "Physical (<maker> <model>)" for it and
+          "VM (VMware, Inc. ...)" for the VMs; the log line "Reboot wait:
+          up to 30 min; physical or unknown hardware: up to 40 min" names
+          the physical server.
+  IF NOT  "Unknown: registry ...; WMI (DCOM) ..." -> neither channel reads
+          the BIOS key; the server still gets the longer wait.
 
 
 RESULTS (fill in)

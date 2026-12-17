@@ -44,6 +44,18 @@ Assert-That ($T -eq '2026-12-08 13:58:12 at <ip> and <ip>') 'clock time stays, f
 $A = Get-HostAlias 'wgsrv07'
 Assert-That ($A -match '^HOST-[0-9a-f]{6}$' -and $A -eq (Get-HostAlias 'WGSRV07') -and $A -ne (Get-HostAlias 'wgsrv08')) 'host alias: stable, case-insensitive, differs per name' $A
 
+Write-Host '=== Local update: only Windows Update makes a reboot pending (1.4.0)'
+$Have = [System.IO.File]::ReadAllText($Local) -match '(?m)^function ConvertTo-LocalPending '
+Assert-That $Have 'ConvertTo-LocalPending exists'
+if ($Have) {
+    . ([scriptblock]::Create((Get-FunctionText 'ConvertTo-LocalPending' -Path $Local)))
+    $P = ConvertTo-LocalPending -PfroCount 5 -RebootPending $false -RebootRequired $false
+    Assert-That ($P.NeedsReboot -eq $false -and $P.Reasons -eq 'PendingFileRenameOperations(5 entries)') 'PendingFileRenameOperations alone: no reboot, still listed' "$($P.NeedsReboot) / $($P.Reasons)"
+    $P = ConvertTo-LocalPending -PfroCount 5 -RebootPending $true -RebootRequired $false
+    Assert-That ($P.NeedsReboot -eq $true -and $P.Reasons -eq 'PendingFileRenameOperations(5 entries), RebootPending') 'CBS RebootPending: reboot' "$($P.NeedsReboot) / $($P.Reasons)"
+    Assert-That ((ConvertTo-LocalPending -PfroCount 0 -RebootPending $false -RebootRequired $true).NeedsReboot -eq $true) 'WU RebootRequired: reboot'
+}
+
 Write-Host '=== Local update: next step'
 $Now = Get-Date '2026-12-13 03:00'
 $Inst = [pscustomobject]@{ Install = $true; Action = '' }

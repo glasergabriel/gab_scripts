@@ -27,7 +27,10 @@ function Get-ServerStatus {
         }
     }
     $Need = $Ctx.Stage -ne 'STAGE3' -and -not $env:T_NOPENDING
-    [PSCustomObject]@{ Online = $true; NeedsReboot = $Need; PendingReasons = $(if ($Need) { 'RebootPending' } else { '' })
+    $Why  = if ($Need) { 'RebootPending' } else { '' }
+    # T_PFROONLY: only PendingFileRenameOperations on these servers (what the real reads then return)
+    if ($Need -and $env:T_PFROONLY -and $ComputerName -like "$($env:T_PFROONLY)*") { $Need = $false; $Why = 'PendingFileRenameOperations(3 entries)' }
+    [PSCustomObject]@{ Online = $true; NeedsReboot = $Need; PendingReasons = $Why
         BuildVer = '10.0.26100.33822'; OsBuild = 26100; OsUbr = 33822; OsName = 'Windows Server 2025 Standard (24H2)'; BuildSource = 'Registry'
         BootTime = $(if ($NoBoot) { $null } else { $Boot }); BootSource = $(if ($NoBoot) { 'NotRead' } else { 'Event6005' }); LastBoot = $Boot.ToString('yyyy-MM-dd HH:mm:ss'); Uptime = '0d 0h 1m' }
 }

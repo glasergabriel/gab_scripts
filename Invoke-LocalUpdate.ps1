@@ -1,5 +1,5 @@
 #Requires -Version 5.1
-# Invoke-LocalUpdate.ps1 - version 1.3.0
+# Invoke-LocalUpdate.ps1 - version 1.4.0
 <#
 .SYNOPSIS
     Patches THIS server the way Staged-Reboot.ps1 does, run locally by a
@@ -116,7 +116,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference    = 'SilentlyContinue'
-$ScriptVersion = '1.3.0'
+$ScriptVersion = '1.4.0'
 $Stamp   = Get-Date -Format 'yyyy-MM-dd_HHmmss'
 $EventSource = 'StagedReboot-Local'
 $AdminSids   = @('S-1-5-18', 'S-1-5-32-544')   # SYSTEM, Administrators
@@ -350,13 +350,23 @@ function Get-LocalOsInfo {
     return [PSCustomObject]@{ Build = [int]$Cv.CurrentBuildNumber; Ubr = [int]$Cv.UBR; Version = "10.0.$($Cv.CurrentBuildNumber).$($Cv.UBR)"; Name = $Name }
 }
 
-function Get-LocalPendingReboot {
+# Only Windows Update makes a reboot pending (1.4.0, as Staged-Reboot.ps1 2.29.0):
+# CBS RebootPending or WU RebootRequired. PendingFileRenameOperations is listed
+# but alone is no reason to reboot - antivirus, agents and installers set it too.
+function ConvertTo-LocalPending {
+    param([int]$PfroCount, [bool]$RebootPending, [bool]$RebootRequired)
     $Reasons = New-Object System.Collections.Generic.List[string]
+    if ($PfroCount -gt 0) { $Reasons.Add("PendingFileRenameOperations($PfroCount entries)") }
+    if ($RebootPending)   { $Reasons.Add('RebootPending') }
+    if ($RebootRequired)  { $Reasons.Add('RebootRequired') }
+    return [PSCustomObject]@{ NeedsReboot = ($RebootPending -or $RebootRequired); Reasons = ($Reasons -join ', ') }
+}
+
+function Get-LocalPendingReboot {
     $Pfro = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -ErrorAction SilentlyContinue).PendingFileRenameOperations
-    if (@($Pfro | Where-Object { $_ }).Count -gt 0) { $Reasons.Add("PendingFileRenameOperations($(@($Pfro | Where-Object { $_ }).Count) entries)") }
-    if (Test-Path -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') { $Reasons.Add('RebootPending') }
-    if (Test-Path -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired') { $Reasons.Add('RebootRequired') }
-    return [PSCustomObject]@{ NeedsReboot = ($Reasons.Count -gt 0); Reasons = ($Reasons -join ', ') }
+    return (ConvertTo-LocalPending -PfroCount @($Pfro | Where-Object { $_ }).Count `
+        -RebootPending (Test-Path -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') `
+        -RebootRequired (Test-Path -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired'))
 }
 
 function Get-LocalSccmState {

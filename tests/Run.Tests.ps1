@@ -74,6 +74,12 @@ Assert-That ($R.Log -notmatch 'web-01|sql-01|corp\.example') 'debug log has no r
 Assert-That ($R.Rows['sql-01'].FailBack -match '^AG-TEST failed back from sql-02') 'AG moved off sql-01 is failed back at the end' $R.Rows['sql-01'].FailBack
 Assert-That ($R.Log -match '(?s)=== SQL fail back.*=== STAGE 3') 'fail back runs at the end of Stage 2, before the post-check'
 
+Write-Host '=== Only PendingFileRenameOperations: not rebooted (2.29.0)'
+$R = Invoke-TestRun 'pfro-only' @{ T_PFROONLY = 'web' }
+Assert-That ($R.Rows['web-01'].Action -eq 'Skipped (no reboot required)' -and $R.Rows['web-02'].Action -eq 'Skipped (no reboot required)' -and $R.Rows['sql-01'].Status -eq 'Rebooted') 'web servers skipped, the SQL nodes (Windows Update pending) rebooted' (Get-Actions $R)
+$Flat = $R.Log -replace '\s+', ' '
+Assert-That ($Flat -match 'SKIPPED - no Windows Update reboot pending \(PendingFileRenameOperations\(3 entries\) alone does not count\)') 'log says why: only PendingFileRenameOperations' (($R.Log -split "`n" | Where-Object { $_ -match 'SKIPPED' } | Select-Object -First 1))
+
 Write-Host '=== Dry run'
 $R = Invoke-TestRun 'dryrun' -Extra '' -Prelude "Write-Error 'oldhost-77 typed in this console before the run' -ErrorAction SilentlyContinue; "
 Assert-That (@($R.Rows.Values | Where-Object { $_.Action -eq 'DryRun (simulated)' }).Count -eq 4) 'all 4 simulated' (Get-Actions $R)

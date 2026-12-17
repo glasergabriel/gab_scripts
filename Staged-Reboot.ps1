@@ -1,4 +1,4 @@
-# Staged-Reboot.ps1 - version 2.28.0   (keep in sync with $ScriptVersion below)
+# Staged-Reboot.ps1 - version 2.29.0   (keep in sync with $ScriptVersion below)
 
 <#
 .SYNOPSIS
@@ -397,7 +397,7 @@ $ConfirmPreference     = "None"
 # stops at this record, so only this run's errors reach the debug log.
 $ErrorMarker = if ($Error.Count -gt 0) { $Error[0] } else { $null }
 
-$ScriptVersion = '2.28.0'
+$ScriptVersion = '2.29.0'
 
 # >>> EXECUTION SETTINGS (from parameters - see Get-Help .\Staged-Reboot.ps1 -Full) <<<
 $DryRun         = -not $Live           # no -Live = simulate only, NOTHING is changed on servers
@@ -1366,8 +1366,17 @@ function Write-RebootEvents {
 # ------------------------------------------------------------------------------
 # Pending reboot via Remote Registry (.NET, so "key missing" and "access
 # failed" are distinguishable). NeedsReboot = $true / $false / $null (unknown).
+# Only Windows Update counts (2.29.0): CBS RebootPending, WU RebootRequired
+# or a WinSxS marker. PendingFileRenameOperations is listed in Reasons but
+# alone is no reason to reboot - antivirus, agents and installers set it too.
 # $Hklm: remote HKLM opened by the caller ($null if that failed, $RegError says why).
 # ------------------------------------------------------------------------------
+# A pending-reboot reason list that holds a Windows Update reason
+function Test-UpdateReboot {
+    param([string]$Reasons)
+    return ($Reasons -match 'RebootPending|RebootRequired|WinSxS')
+}
+
 function Get-PendingRebootState {
     param([string]$ComputerName, $Hklm, [string]$RegError)
 
@@ -1392,7 +1401,7 @@ function Get-PendingRebootState {
             }
         }
 
-        return [PSCustomObject]@{ NeedsReboot = ($Reasons.Count -gt 0); Reasons = ($Reasons -join ', '); Source = 'RemoteRegistry'; RegError = $null }
+        return [PSCustomObject]@{ NeedsReboot = (Test-UpdateReboot ($Reasons -join ', ')); Reasons = ($Reasons -join ', '); Source = 'RemoteRegistry'; RegError = $null }
     } catch {
         $RegError = Get-InnermostMessage $_.Exception
     } }
@@ -1630,7 +1639,7 @@ function ConvertTo-RemoteState {
     if ($Raw.PfroCount -gt 0) { $Reasons.Add("PendingFileRenameOperations($($Raw.PfroCount) entries)") }
     if ($Raw.RebootPending)   { $Reasons.Add('RebootPending') }
     if ($Raw.RebootRequired)  { $Reasons.Add('RebootRequired') }
-    $Pending = [PSCustomObject]@{ NeedsReboot = ($Reasons.Count -gt 0); Reasons = ($Reasons -join ', '); Source = $Source; RegError = $null }
+    $Pending = [PSCustomObject]@{ NeedsReboot = (Test-UpdateReboot ($Reasons -join ', ')); Reasons = ($Reasons -join ', '); Source = $Source; RegError = $null }
 
     return [PSCustomObject]@{ Os = $Os; Pending = $Pending; Error = $null }
 }
@@ -4327,7 +4336,8 @@ function Invoke-Wave {
                     Write-Log "[Reboot][$Server] SKIPPED - pending reboot state unknown ($($Info.PendingReasons)). Remote Registry, PowerShell remoting and WMI all failed - enable one of them, or use -RebootAll." 'WARN' -Code 'server.skip.unknown'
                 } else {
                     $St.Action = 'Skipped (no reboot required)'
-                    Write-Log "[Reboot][$Server] SKIPPED - no reboot required." 'INFO' -Code 'server.skip'
+                    if ($Info.PendingReasons) { Write-Log "[Reboot][$Server] SKIPPED - no Windows Update reboot pending ($($Info.PendingReasons) alone does not count)." 'INFO' -Code 'server.skip' }
+                    else { Write-Log "[Reboot][$Server] SKIPPED - no reboot required." 'INFO' -Code 'server.skip' }
                 }
                 continue
             }
@@ -5704,7 +5714,7 @@ try {
         # (a missing baseline or unreadable build is never explained by that).
         # PendingFileRenameOperations alone does not count: antivirus, agents and installers set it
         # too, so it says nothing about a cumulative update being installed.
-        $UpdatePending = ($null -ne $P) -and $P.NeedsReboot -eq $true -and "$($P.PendingReasons)" -match 'RebootPending|RebootRequired|WinSxS'
+        $UpdatePending = ($null -ne $P) -and $P.NeedsReboot -eq $true -and (Test-UpdateReboot "$($P.PendingReasons)")
         # ... unless SCCM still lists this month's update as not installed: then the
         # pending reboot is something else, and a reboot alone will not bring the build.
         $ExpRow = if ($Key -and $ExpectedBuilds.ContainsKey($Key)) { $ExpectedBuilds[$Key] } else { $null }

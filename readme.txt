@@ -1,5 +1,5 @@
 ==============================================================================
- Staged-Reboot.ps1  -  version 2.28.0
+ Staged-Reboot.ps1  -  version 2.29.0
  Monthly Windows Update automation: staged, verified reboot of servers in
  waves, with F5 drain, SQL Server Always On maintenance, a check that the
  latest build is installed, and sanitized debug logging.
@@ -60,6 +60,14 @@ enough).
 
 By default only servers that have a pending reboot are rebooted. -RebootAll
 reboots every server in the CSV.
+
+A pending reboot means Windows Update is waiting for it: CBS RebootPending,
+WU RebootRequired, or (registry not readable) a WinSxS pending.xml /
+reboot.xml marker. PendingFileRenameOperations alone does NOT count:
+antivirus, agents and installers set it too. It is still listed in the log
+and the PendingReasons column, and such a server is "Skipped (no reboot
+required)" with the log line "no Windows Update reboot pending
+(PendingFileRenameOperations(N entries) alone does not count)".
 
 
 ------------------------------------------------------------------------------
@@ -1482,6 +1490,11 @@ Server "Skipped (SCCM busy)" or "Deferred (SCCM busy)"
 ------------------------------------------------------------------------------
 14. CHANGE HISTORY
 ------------------------------------------------------------------------------
+  2.29.0 Reboot only for Windows Update: PendingFileRenameOperations alone no
+         longer makes a server "needs a reboot" (the 2026-12-18 msite dry
+         run would have rebooted 34 of 52 servers for it alone, the 18 F5
+         servers among them, all already on the expected build). It is
+         still listed. Invoke-LocalUpdate.ps1 1.4.0: the same rule.
   2.28.0 -F5IgnoreFolders (default '*Copy*','*Backup*'): an IsAlive.aspx in
          an unlisted backup-copy folder no longer skips the server - it is
          left alone and named in a WARN line and the Access column (the

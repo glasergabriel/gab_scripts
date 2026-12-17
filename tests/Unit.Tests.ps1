@@ -677,6 +677,32 @@ Assert-That ((Get-RebootTimeout @{ a = (& $Hw 'Unknown') }) -eq 40) 'Get-RebootT
 Assert-That ((Get-RebootTimeout @{ a = (& $Hw '') }) -eq 40) 'Get-RebootTimeout: not read = 40'
 $RebootTimeoutMinutes = 60
 Assert-That ((Get-RebootTimeout @{ a = (& $Hw 'Physical') }) -eq 60) 'Get-RebootTimeout: never below the normal limit'
+Write-Host '=== Pending reboot: only Windows Update counts (2.29.0)'
+. ([scriptblock]::Create((Get-FunctionText 'Test-UpdateReboot', 'ConvertTo-RemoteState', 'Get-PendingRebootState')))
+$Raw = [pscustomobject]@{ Name = 'Windows Server 2019 Datacenter'; Display = '1809'; Build = '17763'; Ubr = '9020'; PfroCount = 26; RebootPending = $false; RebootRequired = $false }
+$S = ConvertTo-RemoteState -Raw $Raw -Source 'WinRM'
+Assert-That ($S.Pending.NeedsReboot -eq $false -and $S.Pending.Reasons -eq 'PendingFileRenameOperations(26 entries)') 'WinRM/WMI: PendingFileRenameOperations alone = no reboot, still listed' "$($S.Pending.NeedsReboot) / $($S.Pending.Reasons)"
+$Raw.RebootPending = $true
+$S = ConvertTo-RemoteState -Raw $Raw -Source 'WinRM'
+Assert-That ($S.Pending.NeedsReboot -eq $true -and $S.Pending.Reasons -eq 'PendingFileRenameOperations(26 entries), RebootPending') 'WinRM/WMI: CBS RebootPending = reboot' "$($S.Pending.NeedsReboot) / $($S.Pending.Reasons)"
+$Raw.RebootPending = $false; $Raw.RebootRequired = $true
+Assert-That ((ConvertTo-RemoteState -Raw $Raw -Source 'WMI').Pending.NeedsReboot -eq $true) 'WinRM/WMI: WU RebootRequired = reboot'
+# Remote Registry: a fake HKLM with the keys given
+function New-FakeHklm { param([string[]]$Keys, $Pfro)
+    $H = [pscustomobject]@{ Keys = $Keys; Pfro = $Pfro }
+    $H | Add-Member ScriptMethod OpenSubKey { param($P)
+        if ($P -eq 'SYSTEM\CurrentControlSet\Control\Session Manager') { $K = [pscustomobject]@{ V = $this.Pfro }; $K | Add-Member ScriptMethod GetValue { param($N) $this.V }; $K | Add-Member ScriptMethod Close { }; return $K }
+        if ($this.Keys -contains $P) { $K = [pscustomobject]@{}; $K | Add-Member ScriptMethod Close { }; return $K }
+        return $null }
+    return $H }
+$CbsKey = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending'
+$S = Get-PendingRebootState -ComputerName 'web-01' -Hklm (New-FakeHklm @() @('\??\C:\a', '', '\??\C:\b'))
+Assert-That ($S.NeedsReboot -eq $false -and $S.Reasons -eq 'PendingFileRenameOperations(2 entries)') 'Remote Registry: PendingFileRenameOperations alone = no reboot, still listed' "$($S.NeedsReboot) / $($S.Reasons)"
+$S = Get-PendingRebootState -ComputerName 'web-01' -Hklm (New-FakeHklm @($CbsKey) @('\??\C:\a'))
+Assert-That ($S.NeedsReboot -eq $true -and $S.Reasons -match 'RebootPending') 'Remote Registry: CBS RebootPending = reboot' "$($S.NeedsReboot) / $($S.Reasons)"
+$S = Get-PendingRebootState -ComputerName 'web-01' -Hklm (New-FakeHklm @() $null)
+Assert-That ($S.NeedsReboot -eq $false -and $S.Reasons -eq '') 'Remote Registry: nothing pending = no reboot' "$($S.NeedsReboot) / $($S.Reasons)"
+
 Write-Host '=== Reboot wait: the status check says which step it is in'
 . ([scriptblock]::Create((Get-FunctionText 'Get-ServerStatus', 'Get-RemoteBootTime', 'New-Stopwatch', 'Format-Time', 'Format-Uptime', 'Format-Flag', 'Get-InnermostMessage')))
 $script:Steps = New-Object System.Collections.Generic.List[string]

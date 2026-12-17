@@ -4,6 +4,10 @@ Newest first. The version is the date and time of the InfraPortal commit it
 was built from. Each version has a tag (infraportal-v<version>) and a
 release with the script attached.
 
+## 2026.12.17.2328 (commit effcdab)
+
+- Windows Update: vCenter credential file, command line in the run mail (engine 2.27.1)
+
 ## 2026.12.17.2242 (commit 367111b)
 
 - Windows Update: engine 2.26.1 (run folders in the logs folder next to the script)

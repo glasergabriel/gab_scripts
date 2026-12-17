@@ -631,6 +631,24 @@ Assert-That ((Get-PowerCycleProblem ([pscustomobject]@{ Count = 0; Name = ''; Po
 Assert-That ((Get-PowerCycleProblem ([pscustomobject]@{ Count = 2; Name = 'web-01'; PowerState = 'PoweredOn'; ToolsRunning = $true })) -eq 'more than one VM matches (2)') 'Get-PowerCycleProblem: ambiguous'
 Assert-That ((Get-PowerCycleProblem ([pscustomobject]@{ Count = 1; Name = 'web-01'; PowerState = 'PoweredOff'; ToolsRunning = $false })) -eq 'VM is PoweredOff') 'Get-PowerCycleProblem: not powered on'
 Assert-That ((Get-PowerCycleProblem ([pscustomobject]@{ Count = 1; Name = 'web-01'; PowerState = 'PoweredOn'; ToolsRunning = $false })) -eq 'VMware Tools not running (a guest shutdown needs it)') 'Get-PowerCycleProblem: Tools not running'
+Write-Host '=== Power cycle (VMware): BitLocker status (2.25.0)'
+. ([scriptblock]::Create((Get-FunctionText 'ConvertTo-BitLockerText', 'Get-BitLockerStatus', 'Get-InnermostMessage')))
+$Vol = { param($D, $P) [pscustomobject]@{ Drive = $D; Protection = $P } }
+$Bl  = { param([bool]$Installed, [object[]]$Volumes) [pscustomobject]@{ Installed = $Installed; Volumes = $Volumes } }
+foreach ($Case in @(
+    @{ Info = (& $Bl $false @()); Want = 'Off (not installed)'; Name = 'BitLocker not installed' }
+    @{ Info = (& $Bl $true @()); Want = 'Off'; Name = 'no volumes' }
+    @{ Info = (& $Bl $true @((& $Vol 'C:' 0), (& $Vol 'D:' 0))); Want = 'Off'; Name = 'no volume protected' }
+    @{ Info = (& $Bl $true @((& $Vol 'C:' 1), (& $Vol 'D:' 0))); Want = 'On (C:)'; Name = 'C: protected' }
+    @{ Info = (& $Bl $true @((& $Vol 'C:' 1), (& $Vol 'D:' 2))); Want = 'On (C:); unknown: D:'; Name = 'one protected, one unknown (locked)' }
+    @{ Info = (& $Bl $true @((& $Vol 'D:' 2))); Want = 'Unknown (D:)'; Name = 'only an unknown volume' }
+    @{ Info = (& $Bl $true @((& $Vol '' 1))); Want = 'On (no letter)'; Name = 'protected volume without a drive letter' })) {
+    $Got = ConvertTo-BitLockerText $Case.Info
+    Assert-That ($Got -eq $Case.Want) "ConvertTo-BitLockerText: $($Case.Name) = $($Case.Want)" $Got
+}
+function Get-BitLockerInfo { param([string]$Server) throw 'WinRM: Access is denied.; WMI (DCOM): The RPC server is unavailable.' }
+$Got = try { Get-BitLockerStatus -Server 'web-01' } catch { "threw: $($_.Exception.Message)" }
+Assert-That ($Got -eq 'Unknown: WinRM: Access is denied.; WMI (DCOM): The RPC server is unavailable.') 'Get-BitLockerStatus: read failed = Unknown with the reason, never throws' $Got
 Write-Host '=== Reboot wait: the status check says which step it is in'
 . ([scriptblock]::Create((Get-FunctionText 'Get-ServerStatus', 'Get-RemoteBootTime', 'New-Stopwatch', 'Format-Time', 'Format-Uptime', 'Format-Flag', 'Get-InnermostMessage')))
 $script:Steps = New-Object System.Collections.Generic.List[string]

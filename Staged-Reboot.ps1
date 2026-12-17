@@ -3886,6 +3886,70 @@ function Get-PowerCycleProblem {
     return ''
 }
 
+# BitLocker on a picked server, read in the pre-check: reported and warned
+# about, never a reason to skip (KB 423893: the capsule Platform Key update is
+# designed not to trigger BitLocker recovery; its warning is for the manual
+# vUEFI/VMX methods, which this script does not use).
+# Info: Installed, Volumes [{Drive, Protection}] with
+# Win32_EncryptableVolume.ProtectionStatus 0 = off, 1 = on, 2 = unknown (locked).
+function ConvertTo-BitLockerText {
+    param($Info)
+    if (-not $Info.Installed) { return 'Off (not installed)' }
+    $On  = @()
+    $Unk = @()
+    foreach ($V in @($Info.Volumes)) {
+        if ($null -eq $V) { continue }
+        $D = if ("$($V.Drive)") { "$($V.Drive)" } else { 'no letter' }
+        if ([int]$V.Protection -eq 1) { $On += $D } elseif ([int]$V.Protection -eq 2) { $Unk += $D }
+    }
+    if ($On.Count -gt 0) { return "On ($($On -join ', '))$(if ($Unk.Count -gt 0) { "; unknown: $($Unk -join ', ')" })" }
+    if ($Unk.Count -gt 0) { return "Unknown ($($Unk -join ', '))" }
+    return 'Off'
+}
+
+# Read on the server through WinRM, else WMI over DCOM. Throws with both
+# reasons. A server without the BitLocker feature has no such WMI namespace.
+$BitLockerNs = 'root/CIMV2/Security/MicrosoftVolumeEncryption'
+$BitLockerScript = {
+    param([string]$Ns)
+    try {
+        $Vols = @(Get-CimInstance -Namespace $Ns -ClassName 'Win32_EncryptableVolume' -ErrorAction Stop)
+    } catch {
+        if ("$($_.Exception.NativeErrorCode)" -eq 'InvalidNamespace' -or "$($_.Exception.Message)" -match 'Invalid namespace') { return [pscustomobject]@{ Installed = $false; Volumes = @() } }
+        throw
+    }
+    [pscustomobject]@{ Installed = $true; Volumes = @($Vols | ForEach-Object { [pscustomobject]@{ Drive = "$($_.DriveLetter)"; Protection = [int]$_.ProtectionStatus } }) }
+}
+
+function Get-BitLockerInfo {
+    param([string]$Server)
+    $WinRmWhy = ''
+    try { return (Invoke-Command -ComputerName $Server -SessionOption $WinRmOptions -ScriptBlock $BitLockerScript -ArgumentList $BitLockerNs -ErrorAction Stop) }
+    catch { $WinRmWhy = Get-InnermostMessage $_.Exception }
+    $Cim = $null
+    try {
+        $Cim = New-CimSession -ComputerName $Server -SessionOption $WmiOptions -OperationTimeoutSec 30 -ErrorAction Stop
+        try {
+            $Vols = @(Get-CimInstance -CimSession $Cim -Namespace $BitLockerNs -ClassName 'Win32_EncryptableVolume' -ErrorAction Stop)
+        } catch {
+            if ("$($_.Exception.NativeErrorCode)" -eq 'InvalidNamespace' -or "$($_.Exception.Message)" -match 'Invalid namespace') { return [pscustomobject]@{ Installed = $false; Volumes = @() } }
+            throw
+        }
+        return [pscustomobject]@{ Installed = $true; Volumes = @($Vols | ForEach-Object { [pscustomobject]@{ Drive = "$($_.DriveLetter)"; Protection = [int]$_.ProtectionStatus } }) }
+    } catch {
+        throw "WinRM: $WinRmWhy; WMI (DCOM): $(Get-InnermostMessage $_.Exception)"
+    } finally {
+        if ($null -ne $Cim) { Remove-CimSession -CimSession $Cim -ErrorAction SilentlyContinue }
+    }
+}
+
+# Text for the report; never throws ('Unknown: <reason>' when not readable).
+function Get-BitLockerStatus {
+    param([string]$Server)
+    try { return (ConvertTo-BitLockerText (Get-BitLockerInfo -Server $Server)) }
+    catch { return "Unknown: $(Get-InnermostMessage $_.Exception)" }
+}
+
 # The only functions that call PowerCLI (tests\Stubs.ps1 replaces them).
 # Signed in as the account running this script: no stored password.
 function Connect-VCenter {
@@ -4768,6 +4832,7 @@ try {
             Timeline     = New-Object System.Collections.Generic.List[object]
             LastPoll     = ''
             RebootMethod = ''       # Reboot / PowerCycle, once a restart was started
+            BitLocker    = ''       # picked for a power cycle: BitLocker status at the pre-check
         }
         if (-not $WaveGroups.ContainsKey($WaveName)) {
             $WaveGroups[$WaveName] = New-Object System.Collections.Generic.List[string]
@@ -5091,6 +5156,14 @@ try {
                 $St.AppBefore = $App.Text
                 Write-Log "[Pre-Check][$Server] App check ($(Get-AppCheckText $St)): $($App.Text)" $(if ($App.Ok) { 'DEBUG' } else { 'WARN' }) -Code 'precheck.app'
             }
+            if ($PowerCycleSet.ContainsKey($Server) -and -not $PowerCycleSkip.ContainsKey($Server)) {
+                $St.BitLocker = Get-BitLockerStatus -Server $Server
+                if ($St.BitLocker -like 'Off*') {
+                    Write-Log "[Pre-Check][$Server] BitLocker: $($St.BitLocker)" 'DEBUG' -Code 'powercycle.bitlocker'
+                } else {
+                    Write-Log "[PowerCycle][$Server] BitLocker protection is $(if ($St.BitLocker -like 'On*') { 'ON' } else { 'not known' }): $($St.BitLocker). The power-on update of KB 423893 should not ask for the recovery key, but have it at hand before this server is power-cycled." 'WARN' -Code 'powercycle.bitlocker'
+                }
+            }
             if ($St.Wave -like $SqlWaveTag -and -not $InstallOnly) {
                 $PreSql[$Server] = Get-SqlAgSummary -Instance $St.SqlInstance
                 $Level = if ($PreSql[$Server].AllHealthy) { 'INFO' } else { 'WARN' }
@@ -5144,6 +5217,7 @@ try {
             if ($St.F5Before -eq 'BOTH') { $Bad += "F5: $F5AliveFile AND $F5DrainedFile in the same folder - fix by hand first" }
             if ($St.F5WinRm) { $Bad += "WinRM not reachable ($($St.F5WinRm)) - the F5 warm-up would fail and the server would stay out of F5" }
         }
+        if ($St.BitLocker) { $Parts += "BitLocker $($St.BitLocker)" }
         if ($St.AppBefore) {
             $Parts += "app $($St.AppBefore)"
             if ($St.AppBefore -like 'FAILED*') { $Bad += "app check already fails before the reboot ($($St.AppBefore))" }
@@ -5350,6 +5424,7 @@ try {
             BootAfterPowerOn       = if ($T['BootAfterPowerOn']) { Format-Time $T['BootAfterPowerOn'] } elseif ($St.RebootMethod -eq 'PowerCycle' -and $T['BootTimeAfter']) { Format-Time $T['BootTimeAfter'] } else { '' }
             RestartIssuedAt        = if ($T['RestartIssuedAt']) { Format-Time $T['RestartIssuedAt'] } else { '' }
             BootAfterRestart       = if ($T['BootAfterRestart']) { Format-Time $T['BootAfterRestart'] } else { '' }
+            BitLocker              = $St.BitLocker
             F5State                = $F5State
             ClusterNodeState       = $ClusterState
             SqlBefore              = if ($PreSql.ContainsKey($Server)) { $PreSql[$Server].Text } else { '' }
@@ -5517,7 +5592,10 @@ try {
     Write-Log "  Skipped (SQL problem)          : $($SqlSkipped.Count)"
     Write-Log "  Skipped (SCCM still installing): $($SccmSkipped.Count)"
     Write-Log "  Skipped (another run on it)    : $($LockSkipped.Count)"
-    if ($PowerCycleSet.Count -gt 0) { Write-Log "  Skipped (power cycle problem)  : $($PcSkipped.Count)" }
+    if ($PowerCycleSet.Count -gt 0) {
+        Write-Log "  Skipped (power cycle problem)  : $($PcSkipped.Count)"
+        Write-Log "  BitLocker not off (power cycle): $(@($Summary | Where-Object { $_.BitLocker -and $_.BitLocker -notlike 'Off*' }).Count)"
+    }
     if ($F5Skipped.Count -gt 0) { Write-Log "  Skipped (F5 not drainable)     : $($F5Skipped.Count)" }
     if ($InstallOnly) {
         Write-Log "  Update installed (-InstallOnly): $Installed"

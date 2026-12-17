@@ -350,6 +350,14 @@ $R = Invoke-TestRun 'pcr-restartfail' @{ T_F5DIR = $Dir; T_REBOOTFAIL = 'web-01'
 Assert-That ($R.Rows['web-01'].Action -eq 'Error' -and $R.Rows['web-01'].Error -match 'restart after the power cycle could not be issued') 'restart not issued: Error, says why' "$($R.Rows['web-01'].Action) / $($R.Rows['web-01'].Error)"
 Assert-That ((Get-F5Files $Dir 'web-01') -eq $F5InPool) 'restart not issued: the working node is still put back into the F5 pool' (Get-F5Files $Dir 'web-01')
 Assert-That ($R.Rows['web-02'].Action -eq 'Skipped (wave stopped)' -and $R.Code -eq 3) 'one-at-a-time wave: no further node; exit 3' "$($R.Rows['web-02'].Action), exit $($R.Code)"
+Write-Host '=== Power cycle: BitLocker status before the shutdown'
+$R = Invoke-TestRun 'pcb-on' @{ T_NOPENDING = '1'; T_BITLOCKER = 'web-01:On' } -Extra "-Live -Force -PowerCycle web-01,sql-01 $VcArg"
+Assert-That ($R.Rows['web-01'].BitLocker -eq 'On (C:)' -and $R.Rows['sql-01'].BitLocker -eq 'Off') 'report column BitLocker for each picked server' "web-01 $($R.Rows['web-01'].BitLocker), sql-01 $($R.Rows['sql-01'].BitLocker)"
+Assert-That ($R.Log -match 'BitLocker protection is ON' -and $R.Rows['web-01'].Action -eq 'Power-cycled') 'BitLocker on: a warning, the server is still power-cycled' $R.Rows['web-01'].Action
+Assert-That ($R.Rows['web-02'].BitLocker -eq '' -and $R.Log -notmatch 'TEST: BITLOCKER web-02') 'servers not picked: not checked'
+Assert-That ($R.Rows['web-01'].Access -match 'BitLocker On \(C:\)') 'BitLocker in the Access column' $R.Rows['web-01'].Access
+$R = Invoke-TestRun 'pcb-dry' @{ T_BITLOCKER = 'web-01:Fail' } -Extra "-PowerCycle web-01 $VcArg"
+Assert-That ($R.Rows['web-01'].BitLocker -like 'Unknown: *' -and $R.Code -eq 0) 'dry run: read too; a failed read is Unknown, not a blocker' "$($R.Rows['web-01'].BitLocker), exit $($R.Code)"
 $R = Invoke-TestRun 'pc-basic'
 Assert-That (@($R.Rows.Values | Where-Object { $_.RebootMethod -eq 'Reboot' }).Count -eq 4) 'no power cycle asked: RebootMethod Reboot for all' (($R.Rows.Values | ForEach-Object { $_.RebootMethod }) -join ',')
 

@@ -150,6 +150,15 @@ function Send-VmGuestShutdown { param([string]$Server) Write-Log "TEST: SHUTDOWN
 function Get-VmPowerState { param([string]$Server)
     if ($env:T_VMNEVEROFF -and $Server -like "$($env:T_VMNEVEROFF)*") { return 'PoweredOn' }
     'PoweredOff' }
+# T_BITLOCKER "<server>:On|Fail": C: protected / the read fails; else all off
+function Get-BitLockerInfo { param([string]$Server)
+    Write-Log "TEST: BITLOCKER $Server" 'WARN'
+    $Want = "$env:T_BITLOCKER" -split ':'
+    if ($Want[0] -and $Server -like "$($Want[0])*") {
+        if ($Want[1] -eq 'Fail') { throw 'WinRM: TEST refused; WMI (DCOM): TEST refused' }
+        return [pscustomobject]@{ Installed = $true; Volumes = @([pscustomobject]@{ Drive = 'C:'; Protection = 1 }) }
+    }
+    [pscustomobject]@{ Installed = $true; Volumes = @([pscustomobject]@{ Drive = 'C:'; Protection = 0 }) } }
 function Start-VmPower { param([string]$Server)
     if ($env:T_VMSTARTFAIL -and $Server -like "$($env:T_VMSTARTFAIL)*") { throw 'TEST: start refused' }
     Write-Log "TEST: POWERON $Server" 'WARN' }

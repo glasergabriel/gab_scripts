@@ -1,5 +1,5 @@
 ==============================================================================
- Staged-Reboot.ps1  -  version 2.24.0
+ Staged-Reboot.ps1  -  version 2.25.0
  Monthly Windows Update automation: staged, verified reboot of servers in
  waves, with F5 drain, SQL Server Always On maintenance, a check that the
  latest build is installed, and sanitized debug logging.
@@ -297,6 +297,9 @@ the top shows every wave in run order with its servers.
                                  list) instead of restarting Windows. See
                                  section 6e. Needs -VCenter.
   -PowerCycleAll                 The same for every server in the CSV.
+  -PowerCycleThenRestart         Then one more Windows restart of each
+                                 power-cycled server (Secure Boot Platform
+                                 Key, KB 423893). See section 6e.
   -VCenter <servers>             vCenter server(s) of those VMs.
   -PowerOffTimeoutMinutes <n>    Max wait for PoweredOff after the guest
                                  shutdown. Default 30 (5-120).
@@ -700,7 +703,43 @@ How
   One-at-a-time waves (SQL_AG, F5_Drain): node by node, as for a reboot.
   Other waves: the picked servers are shut down together and each is
   powered on as soon as it is off.
-  Report: Action "Power-cycled", column RebootMethod = PowerCycle.
+  Report: Action "Power-cycled", column RebootMethod = PowerCycle, and the
+  times PowerOffAt (vCenter showed PoweredOff), PowerOnAt (power-on
+  issued), BootAfterPowerOn - to match against vCenter's events.
+
+Power cycle, then one more restart (-PowerCycleThenRestart, 2.25.0)
+  For the Secure Boot Platform Key of Broadcom KB 423893 ("Virtual Machine
+  UEFI Secure Boot Platform Key is out of date" in vCenter, Windows VMs
+  with Secure Boot + vTPM, ESXi 8.0 U3m): the power-on on a U3m host loads
+  the new VM firmware (Device Manager > Firmware shows "Platform Key
+  Firmware"), and the VMware Tools driver applies the new key during the
+  NEXT Windows restart. So:
+    .\Staged-Reboot.ps1 -CsvPath <csv> -PowerCycle web-01 -PowerCycleThenRestart -VCenter vc01.corp.example
+  After step 3 above, for each power-cycled server:
+    4. shutdown /r (the same restart as a normal reboot)
+    5. the boot after it verified like every reboot; it must be newer than
+       the boot after the power-on
+  Only then the SQL resume, the app check, the F5 warm-up and restore.
+  Action "Power-cycled + restarted"; columns RestartIssuedAt and
+  BootAfterRestart. Servers not picked for the power cycle are not
+  restarted twice.
+  The restart cannot be issued (shutdown.exe fails): Action "Error", the
+  error says so - restart that server once by hand. It is not rolled back:
+  it is power-cycled and booted. In a one-at-a-time wave no further node
+  is touched (the node itself still gets its app check and F5 restore).
+  A VM whose Platform Key Firmware device shows a yellow warning (code 10)
+  needs only the restart - give it a normal reboot run, no power cycle.
+  Check afterwards: SecureBoot-PK-Report (PKBytes 1575, PKDevice OK).
+
+BitLocker (2.25.0)
+  Each server picked for a power cycle gets its BitLocker status read in
+  the pre-check (WinRM, else WMI over DCOM; Win32_EncryptableVolume):
+  column BitLocker = Off | Off (not installed) | On (C:, ...) |
+  Unknown: <reason>, also in the Access column. On or Unknown: a WARN in
+  the log, never a skip - KB 423893's power-on update is designed not to
+  ask for the recovery key (its BitLocker warning is for the manual
+  vUEFI/VMX methods, which this script does not use). Have the recovery
+  key at hand anyway. Also read in a dry run.
 
 When it cannot be done
   * Never a hard power-off, not even after the timeout.
@@ -1186,8 +1225,14 @@ What the debug log records
                                Online (not rebooted)
   RebootMethod                 Reboot | PowerCycle (section 6e) | empty
                                when no restart was started
-  Action                       Reboot issued / Rebooted | Power-cycled
-                               (section 6e) | Skipped (power cycle:
+  PowerOffAt, PowerOnAt        Power cycle: when vCenter showed PoweredOff,
+                               when the power-on was issued
+  BootAfterPowerOn             Power cycle: the verified boot after it
+  RestartIssuedAt,             -PowerCycleThenRestart: the extra restart
+  BootAfterRestart             and its verified boot
+  BitLocker                    Power cycle: BitLocker at the pre-check
+  Action                       Reboot issued / Rebooted | Power-cycled |
+                               Power-cycled + restarted (section 6e) | Skipped (power cycle:
                                <reason>) | Skipped (no reboot
                                required) | Skipped (reboot state unknown) |
                                Skipped (SQL error) | Skipped (SQL_AG
@@ -1355,6 +1400,13 @@ Server "Skipped (SCCM busy)" or "Deferred (SCCM busy)"
 ------------------------------------------------------------------------------
 14. CHANGE HISTORY
 ------------------------------------------------------------------------------
+  2.25.0 -PowerCycleThenRestart (section 6e): after the verified boot of a
+         power-cycled server one more Windows restart, verified too, for
+         the Secure Boot Platform Key of Broadcom KB 423893. BitLocker
+         status of every power-cycled server in the pre-check (column
+         BitLocker, a warning, never a skip). Report columns PowerOffAt,
+         PowerOnAt, BootAfterPowerOn, RestartIssuedAt, BootAfterRestart,
+         BitLocker.
   2.24.0 F5 drain over IsAlive folders (section 6f), to match the team's
          Safe-INSTALLER script: IsAlive.aspx -> IsAliveFalse.aspx in every
          listed site folder, unlisted IsAlive.aspx and undrainable servers

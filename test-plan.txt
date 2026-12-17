@@ -551,6 +551,25 @@ J4. From the portal
   EXPECT  Same as J1 and J2, now as the gMSA.
   IF NOT  vCenter refuses the gMSA -> the role / AD sign-in for
           DOMAIN\gmsa-reboot$ in vCenter.
+J5. Power cycle, then restart - dry run (2.25.0)
+  DO      .\Staged-Reboot.ps1 -CsvPath <csv> -PowerCycle <one VM with the
+          Secure Boot PK alarm> -PowerCycleThenRestart -VCenter <vcenter>
+  EXPECT  "[DRY-RUN][PowerCycle]... then restart Windows once more", exit 0;
+          report column BitLocker filled (Off / On (C:) / Unknown: ...),
+          the same in the Access column.
+  IF NOT  BitLocker "Unknown: WinRM ...; WMI (DCOM) ..." -> neither channel
+          reaches the server; check it by hand (manage-bde -status) and
+          have the recovery key at hand.
+J6. Power cycle, then restart - LIVE on one Secure Boot PK VM (2.25.0)
+  DO      The same with -Live, someone watching vCenter. Afterwards
+          SecureBoot-PK-Report -VMName <vm>.
+  EXPECT  Action "Power-cycled + restarted"; PowerOffAt, PowerOnAt,
+          BootAfterPowerOn, RestartIssuedAt, BootAfterRestart filled and
+          matching vCenter's events; the report shows PKBytes 1575 and
+          PKDevice OK; the vCenter alarm clears.
+  IF NOT  Device still missing after a verified power-on on a U3m host ->
+          repair VMware Tools, then Broadcom. Device with a yellow warning
+          -> one more normal reboot.
 
 
 RESULTS (fill in)

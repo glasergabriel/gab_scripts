@@ -401,6 +401,17 @@ WinRM before the restore. health.txt mode removed.
 
 
 ------------------------------------------------------------------------------
+18. Secure Boot Platform Key: power cycle + restart (2.25.0)        [NEW]
+------------------------------------------------------------------------------
+Broadcom KB 423893 alarm on the Windows VMs with Secure Boot + vTPM:
+-PowerCycleThenRestart does power cycle + one restart in one run; BitLocker
+status is read and reported (readme 6e).
+  [ ] test-plan J5 (dry run, one VM)
+  [ ] test-plan J6 (live on one VM, then SecureBoot-PK-Report)
+  [ ] then small batches of the remaining VMs
+
+
+------------------------------------------------------------------------------
 Open on the script side (Claude, later)
 ------------------------------------------------------------------------------
   * Faster status checks: reuse one WinRM / event log connection per server

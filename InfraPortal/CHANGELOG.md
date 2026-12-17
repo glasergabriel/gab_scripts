@@ -4,6 +4,10 @@ Newest first. The version is the date and time of the InfraPortal commit it
 was built from. Each version has a tag (infraportal-v<version>) and a
 release with the script attached.
 
+## 2026.12.17.2214 (commit 659c104)
+
+- Windows Update: hardware check, longer reboot wait for physical servers (engine 2.26.0)
+
 ## 2026.12.17.2101 (commit 0f5a2dd)
 
 - Windows Update: power cycle then one more restart, BitLocker status (engine 2.25.0)

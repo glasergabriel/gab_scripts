@@ -145,6 +145,14 @@
 .PARAMETER PowerCycleAll
     The same for every server in the CSV.
 
+.PARAMETER PowerCycleThenRestart
+    With -PowerCycle / -PowerCycleAll: once the boot after the power-on is
+    verified, restart Windows once more (shutdown /r) and verify that boot
+    too, before the app check, the SQL resume and the F5 restore. For the
+    Secure Boot Platform Key of Broadcom KB 423893: the power-on loads the new
+    VM firmware, the VMware Tools driver applies the key during the restart.
+    Readme section 6e.
+
 .PARAMETER VCenter
     vCenter server(s) of the VMs (comma list). Signed in as the account
     running the script (no stored password). PowerCLI must be installed.
@@ -296,6 +304,7 @@ param(
     # are fine (one string through powershell.exe -File).
     [string[]]$PowerCycle,
     [switch]$PowerCycleAll,
+    [switch]$PowerCycleThenRestart,                                # then one more Windows restart (KB 423893)
     [string[]]$VCenter,                                            # vCenter server(s) of those VMs
     [ValidateRange(5, 120)] [int]$PowerOffTimeoutMinutes = 30      # max wait for PoweredOff after the guest shutdown
 )
@@ -3936,7 +3945,7 @@ function Start-VmPower {
 function Invoke-VmShutdown {
     param([string]$Server)
     if ($DryRun) {
-        Write-Log "[DRY-RUN][PowerCycle][$Server] Would shut down the guest (VMware Tools), wait for PoweredOff (up to $([math]::Round($PowerOffTimeoutSeconds / 60, 1)) min) and power the VM on - instead of shutdown /r."
+        Write-Log "[DRY-RUN][PowerCycle][$Server] Would shut down the guest (VMware Tools), wait for PoweredOff (up to $([math]::Round($PowerOffTimeoutSeconds / 60, 1)) min) and power the VM on - instead of shutdown /r$(if ($PowerCycleThenRestart) { '; then restart Windows once more and verify that boot too (KB 423893)' })."
         return
     }
     Write-Log "[PowerCycle][$Server] Guest shutdown through VMware Tools..." 'INFO' -Code 'powercycle.shutdown'
@@ -3961,9 +3970,11 @@ function Complete-VmPowerCycle {
             if ($Ps -ne 'PoweredOff') { continue }
             $null = $Left.Remove($S)
             Write-Log "[PowerCycle][$S] PoweredOff after $([math]::Round($Sw.Elapsed.TotalSeconds)) s - powering on." 'INFO' -Code 'powercycle.off'
+            $State[$S].Timing['PowerOffAt'] = Get-Date
             Add-Timeline $State[$S] 'powercycle.off'
             try {
                 Start-VmPower -Server $S
+                $State[$S].Timing['PowerOnAt'] = Get-Date
                 Write-Log "[PowerCycle][$S] Power-on issued." 'INFO' -Code 'powercycle.on'
                 Add-Timeline $State[$S] 'powercycle.on'
             } catch {
@@ -4008,6 +4019,45 @@ function Invoke-RemoteReboot {
     }
     Write-Log "[Reboot][$Server] shutdown.exe exit $Code after $($Sw.ElapsedMilliseconds) ms" 'DEBUG' -Code 'reboot.shutdown' -Data ([ordered]@{ command = "shutdown /r /f /t 5 /d $ShutdownReason /m \\$Server"; exit_code = $Code; output = ($Out | Out-String).Trim() })
     if ($Code -ne 0) { throw "shutdown.exe exit code ${Code}: $(($Out | Out-String).Trim())" }
+}
+
+# -PowerCycleThenRestart: one more Windows restart of power-cycled servers
+# whose power-on boot is verified (KB 423893: the VMware Tools driver applies
+# the new Secure Boot Platform Key during it), and that boot verified too.
+# The power-on boot becomes the "previous boot", so only a later boot counts.
+# Returns the servers whose restart could not be issued: they keep their
+# verified power-on boot; $State[<server>].Error says why.
+function Invoke-RestartAfterPowerCycle {
+    param([hashtable]$Targets)
+    $Failed = New-Object System.Collections.Generic.List[string]
+    $Issued = @{}
+    foreach ($S in @($Targets.Keys)) {
+        $St = $Targets[$S]
+        $St.Timing['BootAfterPowerOn'] = $St.Timing['BootTimeAfter']
+        Write-Log "[PowerCycle][$S] Boot after the power-on verified - restarting Windows once more (Secure Boot PK, KB 423893)." 'INFO' -Code 'powercycle.restart'
+        $At = Get-Date
+        try { Invoke-RemoteReboot -Server $S }
+        catch {
+            $St.Error = "Power-cycled and booted, but the restart after the power cycle could not be issued: $(Get-InnermostMessage $_.Exception). Restart it once by hand."
+            Write-Log "[PowerCycle][$S] $($St.Error)" 'ERROR' -Code 'powercycle.restart.error'
+            $Failed.Add($S)
+            continue
+        }
+        $St.PreBootTime = $St.Timing['BootAfterPowerOn']
+        $St.IssuedAt    = $At
+        $St.Verified    = $false
+        $St.Timing['RestartIssuedAt'] = $At
+        Add-Timeline $St 'powercycle.restart' "boot after the power-on $(Format-Time $St.PreBootTime)"
+        $Issued[$S] = $St
+    }
+    if ($Issued.Count -gt 0) {
+        Wait-ServersRebooted -Targets $Issued -TimeoutMinutes $RebootTimeoutMinutes
+        foreach ($St in $Issued.Values) {
+            $St.Timing['BootAfterRestart'] = $St.Timing['BootTimeAfter']
+            $St.Action = 'Power-cycled + restarted'
+        }
+    }
+    return $Failed.ToArray()
 }
 
 function Invoke-Wave {
@@ -4163,6 +4213,13 @@ function Invoke-Wave {
             Write-Log "[$Server] Waiting for confirmed reboot before the next node..."
             Wait-ServersRebooted -Targets @{ $Server = $St } -TimeoutMinutes $RebootTimeoutMinutes
             $St.Action = if ($St.RebootMethod -eq 'PowerCycle') { 'Power-cycled' } else { 'Rebooted' }
+            if ($PowerCycleThenRestart -and $St.RebootMethod -eq 'PowerCycle' -and @(Invoke-RestartAfterPowerCycle -Targets @{ $Server = $St }).Count -gt 0) {
+                # The node works (power-on boot verified): it still gets its
+                # app check and F5 restore, but no further node is touched.
+                $St.Action = 'Error'
+                $WaveStop  = "$Server`: the restart after its power cycle could not be issued"
+                Write-Log "[$Server] The other nodes of wave '$WaveName' are not touched in this run; the other waves continue." 'ERROR' -Code 'wave.stopped'
+            }
 
             if ($IsSql) {
                 try { Exit-SqlMaintenance -Server $Server -St $St }
@@ -4217,6 +4274,11 @@ function Invoke-Wave {
         Write-Log "Waiting for confirmed reboot of $($Batch.Count) server(s) in wave '$WaveName'..."
         Wait-ServersRebooted -Targets $Batch -TimeoutMinutes $RebootTimeoutMinutes
         foreach ($St in $Batch.Values) { $St.Action = if ($St.RebootMethod -eq 'PowerCycle') { 'Power-cycled' } else { 'Rebooted' } }
+        if ($PowerCycleThenRestart) {
+            $Again = @{}
+            foreach ($S in @($Batch.Keys)) { if ($Batch[$S].RebootMethod -eq 'PowerCycle') { $Again[$S] = $Batch[$S] } }
+            if ($Again.Count -gt 0) { foreach ($S in @(Invoke-RestartAfterPowerCycle -Targets $Again)) { $Batch[$S].Action = 'Error' } }
+        }
         $null = Wait-AppHealthy -Servers @($Batch.Keys)   # failures: ATTENTION, the run goes on
     } elseif (-not $Serial -and -not $DryRun) {
         Write-Log "No servers were rebooted in wave '$WaveName'."
@@ -4588,6 +4650,7 @@ try {
     $PowerCycleAsked = $PowerCycleAll -or $PowerCycleNames.Count -gt 0
     if ($InstallOnly -and $PowerCycleAsked) { Stop-Run "-InstallOnly never reboots: leave out -PowerCycle / -PowerCycleAll. Nothing was changed." }
     if ($PowerCycleAll -and $PowerCycleNames.Count -gt 0) { Stop-Run "Give -PowerCycle <servers> or -PowerCycleAll, not both. Nothing was changed." }
+    if ($PowerCycleThenRestart -and -not $PowerCycleAsked) { Stop-Run "-PowerCycleThenRestart needs -PowerCycle <servers> or -PowerCycleAll. Nothing was changed." }
     if ($PowerCycleAsked -and $VCenterList.Count -eq 0) { Stop-Run "-PowerCycle needs -VCenter (the vCenter server(s) of these VMs). Nothing was changed." }
 
     # --- F5 drain: IsAlive folders and the warm-up lists ---
@@ -4934,7 +4997,7 @@ try {
     } else {
         Write-Host "  Reboot: $(if ($ForceRebootAll) { 'ALL servers (-RebootAll)' } else { 'only servers with a pending reboot' })"
         if ($PowerCycleSet.Count -gt 0) {
-            Write-Host "  Power cycle (VMware) instead of a reboot: $($PowerCycleSet.Count) server(s) via $($VCenterList -join ', ') - guest shutdown, PoweredOff, power on$(if ($PowerCycleSkip.Count) { "; $($PowerCycleSkip.Count) will be SKIPPED (see above)" })"
+            Write-Host "  Power cycle (VMware) instead of a reboot: $($PowerCycleSet.Count) server(s) via $($VCenterList -join ', ') - guest shutdown, PoweredOff, power on$(if ($PowerCycleThenRestart) { ', then one more Windows restart' })$(if ($PowerCycleSkip.Count) { "; $($PowerCycleSkip.Count) will be SKIPPED (see above)" })"
         }
         $AppChecked = @($State.Values | Where-Object { Test-HasAppCheck $_ }).Count
         if ($AppChecked) { Write-Host "  App check after the reboot: $AppChecked server(s) (services / URL, up to $AppCheckMinutes min; an F5 node that fails stays out of the pool)" }
@@ -5282,6 +5345,11 @@ try {
             Status                 = $Status
             Action                 = $St.Action
             RebootMethod           = $St.RebootMethod
+            PowerOffAt             = if ($T['PowerOffAt']) { Format-Time $T['PowerOffAt'] } else { '' }
+            PowerOnAt              = if ($T['PowerOnAt']) { Format-Time $T['PowerOnAt'] } else { '' }
+            BootAfterPowerOn       = if ($T['BootAfterPowerOn']) { Format-Time $T['BootAfterPowerOn'] } elseif ($St.RebootMethod -eq 'PowerCycle' -and $T['BootTimeAfter']) { Format-Time $T['BootTimeAfter'] } else { '' }
+            RestartIssuedAt        = if ($T['RestartIssuedAt']) { Format-Time $T['RestartIssuedAt'] } else { '' }
+            BootAfterRestart       = if ($T['BootAfterRestart']) { Format-Time $T['BootAfterRestart'] } else { '' }
             F5State                = $F5State
             ClusterNodeState       = $ClusterState
             SqlBefore              = if ($PreSql.ContainsKey($Server)) { $PreSql[$Server].Text } else { '' }

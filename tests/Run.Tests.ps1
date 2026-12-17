@@ -329,6 +329,27 @@ $R = Invoke-TestRun 'pc-startfail' @{ T_VMSTARTFAIL = 'web-01' } -Extra "-Live -
 Assert-That ($R.Rows['web-01'].Action -eq 'Error' -and $R.Rows['web-01'].Error -match 'powered OFF') 'power-on fails: error says the VM is powered off' $R.Rows['web-01'].Error
 $R = Invoke-TestRun 'pc-dryrun' -Extra "-PowerCycle web-01 $VcArg"
 Assert-That ($R.Rows['web-01'].Action -eq 'DryRun (simulated)' -and $R.Log -match '\[DRY-RUN\]\[PowerCycle\]' -and $R.Console -notmatch 'TEST: SHUTDOWN') 'dry run: power cycle only announced' $R.Rows['web-01'].Action
+Write-Host '=== Power cycle, then one more restart (-PowerCycleThenRestart)'
+$R = Invoke-TestRun 'pcr-live' @{ T_NOPENDING = '1' } -Extra "-Live -Force -PowerCycle web-01,sql-01 -PowerCycleThenRestart $VcArg"
+Assert-That ($R.Rows['web-01'].Action -eq 'Power-cycled + restarted' -and $R.Rows['sql-01'].Action -eq 'Power-cycled + restarted') 'picked servers (parallel and SQL wave): power-cycled, then restarted' (Get-Actions $R)
+Assert-That ($R.Console -match '(?s)TEST: POWERON web-01\S*.*TEST: REBOOT web-01' -and $R.Console -match '(?s)TEST: POWERON sql-01\S*.*TEST: REBOOT sql-01\S*.*TEST: Exit-SqlMaintenance sql-01') 'restart after the power-on; the SQL node is resumed only after it'
+Assert-That (([regex]::Matches($R.Console, 'TEST: waited for web-01')).Count -eq 2 -and ([regex]::Matches($R.Console, 'TEST: waited for sql-01')).Count -eq 2) 'both boots waited for' $R.Console
+Assert-That ($R.Rows['web-01'].Status -eq 'Rebooted' -and $R.Rows['sql-01'].Status -eq 'Rebooted') 'boot after the restart verified' "$($R.Rows['web-01'].Status) / $($R.Rows['sql-01'].Status)"
+$W = $R.Rows['web-01']
+Assert-That ($W.PowerOffAt -and $W.PowerOnAt -and $W.BootAfterPowerOn -and $W.RestartIssuedAt -and $W.BootAfterRestart -and $W.BootAfterRestart -ne $W.BootAfterPowerOn) 'report: off, on, boot, restart, boot - two different boots' "off $($W.PowerOffAt) on $($W.PowerOnAt) boot $($W.BootAfterPowerOn) restart $($W.RestartIssuedAt) boot $($W.BootAfterRestart)"
+Assert-That ($R.Rows['web-02'].PowerOffAt -eq '' -and $R.Rows['web-02'].BootAfterRestart -eq '' -and $R.Console -notmatch 'TEST: REBOOT web-02') 'servers not picked: no restart, no power-cycle times'
+Assert-That ($R.Code -eq 0) 'exit 0' "exit $($R.Code)"
+$R = Invoke-TestRun 'pcr-noswitch' @{ T_NOPENDING = '1' } -Extra "-Live -Force -PowerCycle web-01 $VcArg"
+Assert-That ($R.Rows['web-01'].Action -eq 'Power-cycled' -and $R.Console -notmatch 'TEST: REBOOT web-01' -and $R.Rows['web-01'].BootAfterPowerOn -and -not $R.Rows['web-01'].BootAfterRestart) 'without the switch: power cycle only, no restart' "$($R.Rows['web-01'].Action) / $($R.Rows['web-01'].BootAfterRestart)"
+$R = Invoke-TestRun 'pcr-needpc' -Extra "-PowerCycleThenRestart $VcArg"
+Assert-That ($R.Code -ne 0 -and $R.Console -match 'needs -PowerCycle') 'the switch without a power cycle: refused'
+$R = Invoke-TestRun 'pcr-dry' -Extra "-PowerCycle web-01 -PowerCycleThenRestart $VcArg"
+Assert-That ($R.Log -match '\[DRY-RUN\]\[PowerCycle\]\[[^\]]+\] Would .*then restart Windows once more' -and $R.Console -notmatch 'TEST: REBOOT web-01' -and $R.Console -notmatch 'TEST: SHUTDOWN') 'dry run: the restart is announced, nothing done'
+$Dir = Join-Path $Work 'f5_pcr'
+$R = Invoke-TestRun 'pcr-restartfail' @{ T_F5DIR = $Dir; T_REBOOTFAIL = 'web-01' } -Extra "$F5Extra -PowerCycle web-01 -PowerCycleThenRestart $VcArg" -CsvFile $F5Csv -Before $F5Setup
+Assert-That ($R.Rows['web-01'].Action -eq 'Error' -and $R.Rows['web-01'].Error -match 'restart after the power cycle could not be issued') 'restart not issued: Error, says why' "$($R.Rows['web-01'].Action) / $($R.Rows['web-01'].Error)"
+Assert-That ((Get-F5Files $Dir 'web-01') -eq $F5InPool) 'restart not issued: the working node is still put back into the F5 pool' (Get-F5Files $Dir 'web-01')
+Assert-That ($R.Rows['web-02'].Action -eq 'Skipped (wave stopped)' -and $R.Code -eq 3) 'one-at-a-time wave: no further node; exit 3' "$($R.Rows['web-02'].Action), exit $($R.Code)"
 $R = Invoke-TestRun 'pc-basic'
 Assert-That (@($R.Rows.Values | Where-Object { $_.RebootMethod -eq 'Reboot' }).Count -eq 4) 'no power cycle asked: RebootMethod Reboot for all' (($R.Rows.Values | ForEach-Object { $_.RebootMethod }) -join ',')
 

@@ -19,7 +19,7 @@ function Get-ServerStatus {
     $St   = $State[$ComputerName]
     $Boot = (Get-Date).AddDays(-4)
     if ($Ctx.Stage -eq 'STAGE3' -and $St.RebootIssued) {
-        $Boot = $St.IssuedAt.AddSeconds(5)
+        $Boot = Get-TestBoot $St
         if ($env:T_FLAKY -and $ComputerName -like "$($env:T_FLAKY)*") {
             $script:FlakyCalls++
             if ($env:T_NEVER -or $script:FlakyCalls -le 2) { throw 'Port 445 unreachable (timeout 2000 ms)' }
@@ -31,10 +31,16 @@ function Get-ServerStatus {
         BuildVer = '10.0.26100.33822'; OsBuild = 26100; OsUbr = 33822; OsName = 'Windows Server 2025 Standard (24H2)'; BuildSource = 'Registry'
         BootTime = $(if ($NoBoot) { $null } else { $Boot }); BootSource = $(if ($NoBoot) { 'NotRead' } else { 'Event6005' }); LastBoot = $Boot.ToString('yyyy-MM-dd HH:mm:ss'); Uptime = '0d 0h 1m' }
 }
+# Boot 5 s after the reboot request; after the restart that follows a power
+# cycle 2 min later (a real restart boots minutes after the power-on boot)
+function Get-TestBoot { param($St) if ($St.Timing['RestartIssuedAt']) { $St.IssuedAt.AddMinutes(2) } else { $St.IssuedAt.AddSeconds(5) } }
 function Wait-ServersRebooted { param($Targets, $TimeoutMinutes)
-    foreach ($K in @($Targets.Keys)) { $Targets[$K].Verified = $true; $Targets[$K].Timing['BootTimeAfter'] = $Targets[$K].IssuedAt.AddSeconds(5) }
+    foreach ($K in @($Targets.Keys)) { $Targets[$K].Verified = $true; $Targets[$K].Timing['BootTimeAfter'] = Get-TestBoot $Targets[$K] }
     Write-Log "TEST: waited for $(@($Targets.Keys) -join ', ')" 'WARN' }
-function Invoke-RemoteReboot { param($Server) Write-Log "TEST: REBOOT $Server" 'WARN' }
+# T_REBOOTFAIL: shutdown.exe fails for matching servers
+function Invoke-RemoteReboot { param($Server)
+    if ($env:T_REBOOTFAIL -and $Server -like "$($env:T_REBOOTFAIL)*") { throw 'TEST: shutdown.exe exit code 5: Access is denied.' }
+    Write-Log "TEST: REBOOT $Server" 'WARN' }
 function Write-RebootEvents { }
 function Get-DnsSummary { [ordered]@{ ok = $true; ipv4_count = 1; ipv6_count = 0; ms = 1 } }
 

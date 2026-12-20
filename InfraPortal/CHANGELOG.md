@@ -4,6 +4,10 @@ Newest first. The version is the date and time of the InfraPortal commit it
 was built from. Each version has a tag (infraportal-v<version>) and a
 release with the script attached.
 
+## 2026.12.20.0928 (commit e72603b)
+
+- Windows Update: Update-ExpectedBuilds 1.11.0 (Windows 11 lines from SCCM)
+
 ## 2026.12.20.0911 (commit 41eb4ef)
 
 - Windows Update: engine 2.30.0 (workstations never rebooted with a user logged on)

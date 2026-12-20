@@ -1113,6 +1113,10 @@ The build is compared with a baseline for that Windows version:
     With SiteServer = '<sccm server>' in Staged-Reboot.settings.psd1,
     -SiteServer can be left out (-SiteServer still wins when given).
     Invoke-TestPlan.ps1 uses it too for test D1.
+    Without -OutputPath it writes expected_builds.csv next to itself, the
+    file Staged-Reboot.ps1 in the same folder reads (1.11.1; before, it
+    wrote a fixed C:\Scripts\stage-reboot\expected_builds.csv, so with the
+    scripts in another folder the run never saw the new lines).
     ExpectedBuildsPath = '<file>' in the same settings file moves the file:
     Update-ExpectedBuilds.ps1 writes it there (when -OutputPath is left
     out) and Staged-Reboot.ps1 reads it from there (when
@@ -1557,6 +1561,10 @@ Server "Skipped (SCCM busy)" or "Deferred (SCCM busy)"
 ------------------------------------------------------------------------------
 14. CHANGE HISTORY
 ------------------------------------------------------------------------------
+  Update-ExpectedBuilds.ps1 1.11.1: without -OutputPath (and no
+         ExpectedBuildsPath in the settings file) it writes
+         expected_builds.csv next to the script - where Staged-Reboot.ps1
+         reads it - instead of a fixed C:\Scripts\stage-reboot\ path.
   Get-SccmClientStatus.ps1 1.1.0: the update status names the Windows
          version and the enforcement state as text ("Failed to download
          update (14)"), without an entry for each version that has no

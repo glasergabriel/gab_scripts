@@ -441,6 +441,10 @@ $Out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $Ueb -NoWrite 
 Assert-That ($Out -match 'Output file from the settings file: D:\\builds\\eb\.csv') 'ExpectedBuildsPath from the settings file is the output file'
 $Out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $Ueb -NoWrite -OutputPath (Join-Path $UebDir 'x.csv') 2>&1 | Out-String)
 Assert-That ($Out -notmatch 'Output file from the settings file') '-OutputPath wins over the settings file'
+"@{ SiteServer = 'no-such-host.invalid' }" | Set-Content -LiteralPath (Join-Path $UebDir 'Staged-Reboot.settings.psd1') -Encoding Ascii
+$Out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $Ueb -NoWrite 2>&1 | Out-String)
+$NextTo = [regex]::Escape((Join-Path $UebDir 'expected_builds.csv'))
+Assert-That ($Out -match "Output file: $NextTo \(next to the script, where Staged-Reboot\.ps1 reads it\)" -and $Out -notmatch 'stage-reboot') 'no -OutputPath, none in the settings file: expected_builds.csv next to the script (1.11.1)' $Out
 
 Write-Host '=== Update-ExpectedBuilds: a new build not confirmed yet keeps the old line'
 & {

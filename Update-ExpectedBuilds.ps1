@@ -1,5 +1,5 @@
 #Requires -Version 5.1
-# Update-ExpectedBuilds.ps1 - version 1.11.0
+# Update-ExpectedBuilds.ps1 - version 1.11.1
 
 <#
 .SYNOPSIS
@@ -65,7 +65,9 @@
 
 .PARAMETER OutputPath
     File to write. Default: ExpectedBuildsPath from Staged-Reboot.settings.psd1,
-    else C:\Scripts\stage-reboot\expected_builds.csv
+    else expected_builds.csv next to this script - the file Staged-Reboot.ps1
+    in the same folder reads without -ExpectedBuildsPath (1.11.1; before,
+    a fixed C:\Scripts\stage-reboot\expected_builds.csv).
 
 .PARAMETER SampleSize
     How many reference servers to read per Windows version (1-10, default 3).
@@ -93,14 +95,14 @@
 
 .EXAMPLE
     .\Update-ExpectedBuilds.ps1 -SiteServer sccm01
-    Writes C:\Scripts\stage-reboot\expected_builds.csv
+    Writes expected_builds.csv next to the script
 
 .EXAMPLE
     .\Update-ExpectedBuilds.ps1 -SiteServer sccm01 -Verbose
     Also shows which reference servers were read.
 
 .NOTES
-    Version 1.11.0. Windows PowerShell 5.1.
+    Version 1.11.1. Windows PowerShell 5.1.
     The "files" column also needs read access to the deployment package
     source share (the paths are checked with Test-Path).
     Needs: read access to the SCCM SMS Provider (WMI/DCOM to SiteServer),
@@ -122,7 +124,7 @@ param(
     [ValidatePattern('^[A-Za-z0-9]{3}$')]
     [string]$SiteCode,
 
-    [string]$OutputPath = 'C:\Scripts\stage-reboot\expected_builds.csv',
+    [string]$OutputPath,   # default: ExpectedBuildsPath in the settings file, else expected_builds.csv next to the script
 
     [ValidateRange(1, 10)]
     [int]$SampleSize = 3,
@@ -400,9 +402,13 @@ if (-not $SiteServer) {
     }
     Write-Host "SCCM site server from the settings file: $SiteServer"
 }
-if (-not $PSBoundParameters.ContainsKey('OutputPath') -and $Settings.ExpectedBuildsPath) {
+if (-not $OutputPath -and $Settings.ExpectedBuildsPath) {
     $OutputPath = [string]$Settings.ExpectedBuildsPath
     Write-Host "Output file from the settings file: $OutputPath"
+}
+if (-not $OutputPath) {
+    $OutputPath = Join-Path $PSScriptRoot 'expected_builds.csv'
+    Write-Host "Output file: $OutputPath (next to the script, where Staged-Reboot.ps1 reads it)"
 }
 
 # ---------------------------------------------------------------------------

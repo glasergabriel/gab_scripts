@@ -1,5 +1,5 @@
 ==============================================================================
- Staged-Reboot.ps1  -  version 2.29.1
+ Staged-Reboot.ps1  -  version 2.30.0
  Monthly Windows Update automation: staged, verified reboot of servers in
  waves, with F5 drain, SQL Server Always On maintenance, a check that the
  latest build is installed, and sanitized debug logging.
@@ -19,6 +19,7 @@ CONTENTS
   6e. Power cycle instead of reboot (VMware)
   6f. F5 drain over IsAlive folders
   6g. Physical servers: hardware check and a longer reboot wait
+  6h. Windows 10/11 workstations: never rebooted with a user logged on
   7.  What happens in each wave type
   7a. Build check - is the latest update installed?
   7b. App check after the reboot
@@ -916,6 +917,41 @@ with "physical server (<model>), not a VM" - only VMs can be power-cycled.
 
 
 ------------------------------------------------------------------------------
+6h. WINDOWS 10/11 WORKSTATIONS: NEVER REBOOTED WITH A USER LOGGED ON
+------------------------------------------------------------------------------
+Workstations go in a CSV like servers (best in their own CSV and run).
+SCCM installs the update on them; the script reboots the ones with a
+Windows Update reboot pending, in their wave, as for a server (2.30.0).
+
+A workstation is a computer whose OS name has no "Server" (Windows 11
+still calls itself "Windows 10 ..."), the same rule as the build check
+(section 7a). Servers are never checked: they often keep admin sessions.
+
+A workstation is NEVER rebooted while a user is logged on: the reboot is
+shutdown /r /f, which would close the user's programs without saving.
+Who is logged on = the owners of explorer.exe (Win32_Process): a user at
+the console, a locked screen, remote desktop or a disconnected session.
+Read over WinRM (TCP 5985), else WMI over DCOM (TCP 135 + dynamic ports).
+An explorer.exe whose owner cannot be read counts as a user.
+
+  Pre-check   reads it once for the report column LoggedOn and the log
+              (a WARN line names who is logged on).
+  Reboot      reads it again right before the workstation's reboot (a user
+              may log on in between):
+                a user        Skipped (user logged on) - not a problem,
+                              the run ends normally
+                not readable  Skipped (logged-on users unknown) - ATTENTION
+                              REQUIRED, the reason is in the Error column
+                nobody        rebooted as usual
+  -RebootAll and a power cycle (section 6e) do not override this.
+
+User names are replaced by aliases (USER-01, ...) in the debug bundle.
+For the build check add a client line for each Windows 11 version to
+expected_builds.csv by hand (section 7a); Update-ExpectedBuilds.ps1 keeps
+it as it is.
+
+
+------------------------------------------------------------------------------
 7. WHAT HAPPENS IN EACH WAVE TYPE
 ------------------------------------------------------------------------------
 Before every server: a fresh status check. If it does not need a reboot
@@ -1321,6 +1357,9 @@ What the debug log records
   BitLocker                    Power cycle: BitLocker at the pre-check
   Hardware                     VM (...) | Physical (...) | Unknown: <why>
                                (section 6g)
+  LoggedOn                     Workstations only (section 6h): none |
+                               DOMAIN\user, ... | unknown: <why>;
+                               empty for servers
   Action                       Reboot issued / Rebooted | Power-cycled |
                                Power-cycled + restarted (section 6e) | Skipped (power cycle:
                                <reason>) | Skipped (no reboot
@@ -1330,6 +1369,8 @@ What the debug log records
                                Skipped (SCCM busy) | Deferred (SCCM busy)
                                (the run ended before the second try) |
                                Skipped (locked by another run) |
+                               Skipped (user logged on) | Skipped
+                               (logged-on users unknown) (section 6h) |
                                Skipped (wave stopped) (an earlier node
                                of this one-at-a-time wave failed its
                                app check) |
@@ -1490,6 +1531,12 @@ Server "Skipped (SCCM busy)" or "Deferred (SCCM busy)"
 ------------------------------------------------------------------------------
 14. CHANGE HISTORY
 ------------------------------------------------------------------------------
+  2.30.0 Windows 10/11 workstations (section 6h): a workstation (OS name
+         without "Server") is never rebooted while a user is logged on
+         (owners of explorer.exe over WinRM, else WMI over DCOM), checked
+         in the pre-check and again right before its reboot; not readable
+         = skipped too (ATTENTION). -RebootAll and a power cycle do not
+         override it. New report column LoggedOn. Servers are unchanged.
   2.29.1 Fix of 2.29.0: the parallel status reads (pre-check and post-check)
          failed with "Test-UpdateReboot is not recognized", because the new
          helper was not passed to the check runspaces. Servers then showed

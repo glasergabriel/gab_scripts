@@ -80,6 +80,19 @@ Assert-That ($R.Rows['web-01'].Action -eq 'Skipped (no reboot required)' -and $R
 $Flat = $R.Log -replace '\s+', ' '
 Assert-That ($Flat -match 'SKIPPED - no Windows Update reboot pending \(PendingFileRenameOperations\(3 entries\) alone does not count\)') 'log says why: only PendingFileRenameOperations' (($R.Log -split "`n" | Where-Object { $_ -match 'SKIPPED' } | Select-Object -First 1))
 
+Write-Host '=== Workstations: logged-on users are not rebooted (2.30.0)'
+$R = Invoke-TestRun 'ws-user' @{ T_CLIENT = 'web'; T_LOGGEDON = 'web-01:CORP\jdoe' } -Extra '-Live -Force -RebootAll'
+Assert-That ($R.Rows['web-01'].Action -eq 'Skipped (user logged on)' -and $R.Rows['web-01'].LoggedOn -eq 'CORP\jdoe') 'workstation with a user: not rebooted, even with -RebootAll' "$(Get-Actions $R) | LoggedOn '$($R.Rows['web-01'].LoggedOn)'"
+Assert-That ($R.Rows['web-02'].Status -eq 'Rebooted' -and $R.Rows['web-02'].LoggedOn -eq 'none') 'workstation with nobody logged on: rebooted' "$(Get-Actions $R) | LoggedOn '$($R.Rows['web-02'].LoggedOn)'"
+Assert-That ($R.Rows['sql-01'].Status -eq 'Rebooted' -and $R.Rows['sql-01'].LoggedOn -eq '') 'servers: not checked, rebooted as before' "$(Get-Actions $R) | LoggedOn '$($R.Rows['sql-01'].LoggedOn)'"
+Assert-That ($R.Code -eq 0) 'a user logged on is not a problem: exit code 0' "exit $($R.Code)"
+Assert-That ($R.Log -notmatch 'jdoe' -and $R.Log -match 'SKIPPED - a user is logged on') 'debug log: says why, no user name' (($R.Log -split "`n" | Where-Object { $_ -match 'web-01|USER-' } | Select-Object -First 2) -join ' / ')
+$R = Invoke-TestRun 'ws-unknown' @{ T_CLIENT = 'web'; T_LOGGEDON = 'web-01:Fail' }
+Assert-That ($R.Rows['web-01'].Action -eq 'Skipped (logged-on users unknown)' -and $R.Rows['web-01'].Error -match 'RPC server is unavailable') 'users not readable: not rebooted, reason in the report' "$(Get-Actions $R) | $($R.Rows['web-01'].Error)"
+Assert-That ($R.Code -ne 0) 'users not readable: needs attention (exit code not 0)' "exit $($R.Code)"
+$R = Invoke-TestRun 'ws-late' @{ T_CLIENT = 'web'; T_LOGONLATE = 'web-02:CORP\late' }
+Assert-That ($R.Rows['web-02'].Action -eq 'Skipped (user logged on)' -and $R.Rows['web-01'].Status -eq 'Rebooted') 'user logs on after the pre-check: checked again right before the reboot' (Get-Actions $R)
+
 Write-Host '=== Dry run'
 $R = Invoke-TestRun 'dryrun' -Extra '' -Prelude "Write-Error 'oldhost-77 typed in this console before the run' -ErrorAction SilentlyContinue; "
 Assert-That (@($R.Rows.Values | Where-Object { $_.Action -eq 'DryRun (simulated)' }).Count -eq 4) 'all 4 simulated' (Get-Actions $R)

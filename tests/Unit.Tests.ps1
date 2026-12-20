@@ -720,6 +720,21 @@ Assert-That ($S.NeedsReboot -eq $true -and $S.Reasons -match 'RebootPending') 'R
 $S = Get-PendingRebootState -ComputerName 'web-01' -Hklm (New-FakeHklm @() $null)
 Assert-That ($S.NeedsReboot -eq $false -and $S.Reasons -eq '') 'Remote Registry: nothing pending = no reboot' "$($S.NeedsReboot) / $($S.Reasons)"
 
+Write-Host '=== Workstations: logged-on users (2.30.0)'
+. ([scriptblock]::Create((Get-FunctionText 'Test-ClientOs', 'ConvertTo-LoggedOnInfo', 'Register-UserAliases')))
+Assert-That ((Test-ClientOs 'Windows 10 Enterprise (24H2)') -eq $true) 'Windows 11 (calls itself Windows 10) is a workstation'
+Assert-That ((Test-ClientOs 'Windows Server 2025 Standard (24H2)') -eq $false) 'a server is not a workstation'
+Assert-That ((Test-ClientOs 'Unknown') -eq $false -and (Test-ClientOs '') -eq $false) 'unknown or empty OS name: treated as a server'
+$I = ConvertTo-LoggedOnInfo -Users @()
+Assert-That ($I.State -eq 'None' -and $I.Text -eq 'none') 'no explorer.exe: nobody logged on' "$($I.State) / $($I.Text)"
+$I = ConvertTo-LoggedOnInfo -Users @('CORP\b', 'CORP\a', 'CORP\b', ' ')
+Assert-That ($I.State -eq 'Users' -and $I.Text -eq 'CORP\a, CORP\b' -and @($I.Users).Count -eq 2) 'users sorted, each once' "$($I.State) / $($I.Text)"
+$I = ConvertTo-LoggedOnInfo -Users @('CORP\a') -Reason 'WinRM: refused; WMI (DCOM): RPC server unavailable'
+Assert-That ($I.State -eq 'Unknown' -and $I.Text -eq 'unknown: WinRM: refused; WMI (DCOM): RPC server unavailable') 'not readable: unknown with the reasons' "$($I.State) / $($I.Text)"
+Register-UserAliases (ConvertTo-LoggedOnInfo -Users @('CORP\jdoe77'))
+$Out = Protect-Text 'logged on: CORP\jdoe77 (jdoe77)'
+Assert-That ($Out -notmatch 'jdoe77') 'logged-on user names are replaced in the debug log' $Out
+
 Write-Host '=== Reboot wait: the status check says which step it is in'
 . ([scriptblock]::Create((Get-FunctionText 'Get-ServerStatus', 'Get-RemoteBootTime', 'New-Stopwatch', 'Format-Time', 'Format-Uptime', 'Format-Flag', 'Get-InnermostMessage')))
 $script:Steps = New-Object System.Collections.Generic.List[string]

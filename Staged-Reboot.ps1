@@ -1,4 +1,4 @@
-# Staged-Reboot.ps1 - version 2.29.1   (keep in sync with $ScriptVersion below)
+# Staged-Reboot.ps1 - version 2.30.0   (keep in sync with $ScriptVersion below)
 
 <#
 .SYNOPSIS
@@ -397,7 +397,7 @@ $ConfirmPreference     = "None"
 # stops at this record, so only this run's errors reach the debug log.
 $ErrorMarker = if ($Error.Count -gt 0) { $Error[0] } else { $null }
 
-$ScriptVersion = '2.29.1'
+$ScriptVersion = '2.30.0'
 
 # >>> EXECUTION SETTINGS (from parameters - see Get-Help .\Staged-Reboot.ps1 -Full) <<<
 $DryRun         = -not $Live           # no -Live = simulate only, NOTHING is changed on servers
@@ -1526,6 +1526,66 @@ function Get-BuildKey {
     param([int]$Build, [string]$OsName)
     if ($OsName -and $OsName -ne 'Unknown' -and $OsName -notmatch 'Server') { return "$Build client" }
     return "$Build"
+}
+
+# ------------------------------------------------------------------------------
+# Workstations (2.30.0): a client Windows (same rule as Get-BuildKey) is never
+# rebooted while a user is logged on, or when that cannot be read. Servers are
+# not checked: they often keep admin sessions nobody uses.
+# ------------------------------------------------------------------------------
+function Test-ClientOs {
+    param([string]$OsName)
+    return [bool]($OsName -and $OsName -ne 'Unknown' -and $OsName -notmatch 'Server')
+}
+
+# State None / Users / Unknown; Text 'none', 'DOMAIN\a, DOMAIN\b' or 'unknown: <reason>'
+function ConvertTo-LoggedOnInfo {
+    param([string[]]$Users, [string]$Reason = '')
+    if ($Reason) { return [PSCustomObject]@{ State = 'Unknown'; Users = @(); Text = "unknown: $Reason" } }
+    $List = @($Users | ForEach-Object { "$_".Trim() } | Where-Object { $_ } | Sort-Object -Unique)
+    if ($List.Count -eq 0) { return [PSCustomObject]@{ State = 'None'; Users = @(); Text = 'none' } }
+    return [PSCustomObject]@{ State = 'Users'; Users = $List; Text = ($List -join ', ') }
+}
+
+# Owners of explorer.exe = users with a desktop session: at the console, a
+# locked screen, remote desktop or a disconnected session. CIM over WinRM
+# first, else over DCOM (WMI). An owner that cannot be read counts as a user.
+function Get-LoggedOnUsers {
+    param([string]$ComputerName)
+    $Why = @()
+    foreach ($Way in @('WinRM', 'WMI (DCOM)')) {
+        $Cim = $null
+        try {
+            if ($Way -eq 'WinRM') { $Cim = New-CimSession -ComputerName $ComputerName -OperationTimeoutSec 30 -ErrorAction Stop }
+            else { $Cim = New-CimSession -ComputerName $ComputerName -SessionOption $WmiOptions -OperationTimeoutSec 30 -ErrorAction Stop }
+            $Users = @()
+            foreach ($P in @(Get-CimInstance -CimSession $Cim -ClassName 'Win32_Process' -Filter "Name = 'explorer.exe'" -ErrorAction Stop)) {
+                $Owner = $null
+                try { $Owner = Invoke-CimMethod -InputObject $P -MethodName 'GetOwner' -ErrorAction Stop } catch { $Owner = $null }
+                if ($null -ne $Owner -and $Owner.ReturnValue -eq 0 -and $Owner.User) {
+                    if ($Owner.Domain) { $Users += "$($Owner.Domain)\$($Owner.User)" } else { $Users += "$($Owner.User)" }
+                } else {
+                    $Users += "explorer.exe PID $($P.ProcessId) (owner not readable)"
+                }
+            }
+            return ConvertTo-LoggedOnInfo -Users $Users
+        } catch {
+            $Why += "$Way`: $((Get-InnermostMessage $_.Exception).TrimEnd('.'))"
+        } finally {
+            if ($null -ne $Cim) { Remove-CimSession -CimSession $Cim -ErrorAction SilentlyContinue }
+        }
+    }
+    return ConvertTo-LoggedOnInfo -Reason ($Why -join '; ')
+}
+
+# User names never reach the debug bundle: an alias per DOMAIN\user and its bare name
+function Register-UserAliases {
+    param($Info)
+    foreach ($U in @($Info.Users)) {
+        $Alias = Register-Alias -Name $U -Kind 'USER'
+        $Bare  = ($U -split '\\')[-1]
+        if ($Alias -and $Bare -ne $U -and $Bare.Length -ge 3) { $null = Register-Alias -Name $Bare -Kind 'USER' -Alias $Alias }
+    }
 }
 
 # ------------------------------------------------------------------------------
@@ -4342,6 +4402,26 @@ function Invoke-Wave {
                 continue
             }
 
+            # Workstation: never rebooted while a user is logged on (not even
+            # with -RebootAll or a power cycle), nor when that cannot be read
+            if ((Test-ClientOs $Info.OsName) -or ($PreData[$Server] -and (Test-ClientOs $PreData[$Server].OsName))) {
+                $LoggedOn = Get-LoggedOnUsers -ComputerName $Server
+                Register-UserAliases $LoggedOn
+                $St.LoggedOn = $LoggedOn.Text
+                if ($LoggedOn.State -eq 'Users') {
+                    $St.Action = 'Skipped (user logged on)'
+                    Write-Log "[Reboot][$Server] SKIPPED - a user is logged on to this workstation ($($LoggedOn.Text)). Not rebooted." 'WARN' -Code 'server.skip.loggedon'
+                    continue
+                }
+                if ($LoggedOn.State -eq 'Unknown') {
+                    $St.Action = 'Skipped (logged-on users unknown)'
+                    $St.Error  = $LoggedOn.Text
+                    Write-Log "[Reboot][$Server] SKIPPED - logged-on users of this workstation not readable ($($LoggedOn.Text)). Not rebooted: WinRM or WMI (DCOM) must answer." 'WARN' -Code 'server.skip.loggedonunknown'
+                    continue
+                }
+                Write-Log "[Reboot][$Server] Workstation, nobody logged on" 'DEBUG' -Code 'server.loggedon'
+            }
+
             # Another run working on this server: hands off
             if (Test-SkipLocked -Server $Server -St $St) { continue }
             # SCCM still downloading/installing an update: no reboot now
@@ -4649,7 +4729,7 @@ function Write-HtmlReport {
         & $Add "<tr class=wave><td colspan=$($Cols.Count)>$WaveNo. $(& $Enc $W) <span class=small>($($Members.Count) server$(if ($Members.Count -ne 1) { 's' }))</span>$Tag</td></tr>`n"
         foreach ($Server in $Members) {
             $R   = $ByServer[$Server]
-            $Bad = ($R.Status -in @('Unreachable', 'NOT REBOOTED')) -or ($R.Action -in (@('Error', 'Skipped (reboot state unknown)', 'Skipped (locked by another run)', 'Skipped (wave stopped)', 'Not reached') + $SqlSkipActions + $SccmSkipActions)) -or ($R.Action -like 'Skipped (power cycle:*') -or ($R.Action -like 'Skipped (F5:*') -or ($R.Action -match $InstallBadPattern) -or
+            $Bad = ($R.Status -in @('Unreachable', 'NOT REBOOTED')) -or ($R.Action -in (@('Error', 'Skipped (reboot state unknown)', 'Skipped (logged-on users unknown)', 'Skipped (locked by another run)', 'Skipped (wave stopped)', 'Not reached') + $SqlSkipActions + $SccmSkipActions)) -or ($R.Action -like 'Skipped (power cycle:*') -or ($R.Action -like 'Skipped (F5:*') -or ($R.Action -match $InstallBadPattern) -or
                    $R.BuildAttention -or $R.SqlAttention -or ($R.F5State -eq 'DRAINED') -or $R.AppAttention -or ($R.FailBack -match $FailBackBadPattern)
             $RowClass = if ($Bad) { 'bad' } elseif ($R.Status -eq 'Rebooted') { 'good' } else { '' }
             $CheckClass = if ($R.BuildCheck -eq 'OK') { 'ok' } elseif ($R.BuildAttention) { 'badt' } else { 'warnt' }
@@ -5009,6 +5089,7 @@ try {
             BitLocker    = ''       # picked for a power cycle: BitLocker status at the pre-check
             Hardware     = ''       # pre-check: 'VM (...)', 'Physical (...)' or 'Unknown: <reason>'
             HardwareKind = ''       # VM / Physical / Unknown ('' = not read: treated as not known)
+            LoggedOn     = ''       # workstation: 'none', the users, or 'unknown: <why>' at the last check ('' = server)
         }
         if (-not $WaveGroups.ContainsKey($WaveName)) {
             $WaveGroups[$WaveName] = New-Object System.Collections.Generic.List[string]
@@ -5332,6 +5413,13 @@ try {
             $St.Hardware     = $Hw.Text
             $St.HardwareKind = $Hw.Kind
             Write-Log "[Pre-Check][$Server] Hardware: $($Hw.Text)" $(if ($Hw.Kind -eq 'Unknown') { 'WARN' } else { 'DEBUG' }) -Code 'precheck.hardware'
+            if ((Test-ClientOs $Info.OsName) -and -not $InstallOnly) {
+                $LoggedOn = Get-LoggedOnUsers -ComputerName $Server
+                Register-UserAliases $LoggedOn
+                $St.LoggedOn = $LoggedOn.Text
+                if ($LoggedOn.State -eq 'None') { Write-Log "[Pre-Check][$Server] Workstation, nobody logged on" 'DEBUG' -Code 'precheck.loggedon' }
+                else { Write-Log "[Pre-Check][$Server] Workstation, logged on: $($LoggedOn.Text). Checked again right before its reboot: not rebooted while a user is logged on." 'WARN' -Code 'precheck.loggedon' }
+            }
             if ($Hw.Kind -eq 'Physical' -and $PowerCycleSkip[$Server] -eq 'VM not found in vCenter') {
                 $PowerCycleSkip[$Server] = "physical server $($Hw.Text -replace '^Physical ', ''), not a VM"
                 Write-Log "[PowerCycle][$Server] will be SKIPPED, not restarted at all: $($PowerCycleSkip[$Server])" 'WARN' -Code 'powercycle.skip'
@@ -5634,6 +5722,7 @@ try {
             BootAfterRestart       = if ($T['BootAfterRestart']) { Format-Time $T['BootAfterRestart'] } else { '' }
             BitLocker              = $St.BitLocker
             Hardware               = $St.Hardware
+            LoggedOn               = $St.LoggedOn
             F5State                = $F5State
             ClusterNodeState       = $ClusterState
             SqlBefore              = if ($PreSql.ContainsKey($Server)) { $PreSql[$Server].Text } else { '' }
@@ -5759,6 +5848,8 @@ try {
     $Unreachable  = @($Summary | Where-Object { $_.Status -eq 'Unreachable' }).Count
     $Skipped      = @($Summary | Where-Object { $_.Action -eq 'Skipped (no reboot required)' }).Count
     $SkipUnknown  = @($Summary | Where-Object { $_.Action -eq 'Skipped (reboot state unknown)' })
+    $UserSkipped  = @($Summary | Where-Object { $_.Action -eq 'Skipped (user logged on)' })
+    $UserUnknown  = @($Summary | Where-Object { $_.Action -eq 'Skipped (logged-on users unknown)' })
     $SqlSkipped   = @($Summary | Where-Object { $_.Action -in $SqlSkipActions })
     $SccmSkipped  = @($Summary | Where-Object { $_.Action -in $SccmSkipActions })
     $LockSkipped  = @($Summary | Where-Object { $_.Action -eq 'Skipped (locked by another run)' })
@@ -5779,7 +5870,7 @@ try {
     $BuildOk      = @($Summary | Where-Object { $_.BuildCheck -eq 'OK' }).Count
     $BuildProblems = @($Summary | Where-Object { $_.BuildAttention -eq $true })
 
-    $NeedsAttention = $AbortReason -or $NotRebooted -or $Unreachable -or $Errors -or $SkipUnknown.Count -or $SqlSkipped.Count -or $SqlStopReason -or $StillDrained.Count -or $SqlProblems.Count -or $BuildProblems.Count -or @($ClusterLayoutProblems).Count -or $SccmSkipped.Count -or $LockSkipped.Count -or $InstallBad.Count -or $AppProblems.Count -or $WaveStopped.Count -or $PreFlightBad.Count -or $FailBackBad.Count -or $PcSkipped.Count -or $F5Skipped.Count
+    $NeedsAttention = $AbortReason -or $NotRebooted -or $Unreachable -or $Errors -or $SkipUnknown.Count -or $SqlSkipped.Count -or $SqlStopReason -or $StillDrained.Count -or $SqlProblems.Count -or $BuildProblems.Count -or @($ClusterLayoutProblems).Count -or $SccmSkipped.Count -or $LockSkipped.Count -or $InstallBad.Count -or $AppProblems.Count -or $WaveStopped.Count -or $PreFlightBad.Count -or $FailBackBad.Count -or $PcSkipped.Count -or $F5Skipped.Count -or $UserUnknown.Count
 
     # Per-server timelines (debug log only)
     foreach ($St in $State.Values) {
@@ -5798,6 +5889,10 @@ try {
     Write-Log "  Unreachable at post-check      : $Unreachable"
     Write-Log "  Skipped (no reboot required)   : $Skipped"
     Write-Log "  Skipped (reboot state unknown) : $($SkipUnknown.Count)"
+    if ($UserSkipped.Count -or $UserUnknown.Count) {
+        Write-Log "  Skipped (user logged on)       : $($UserSkipped.Count)"
+        Write-Log "  Skipped (users not readable)   : $($UserUnknown.Count)"
+    }
     Write-Log "  Skipped (SQL problem)          : $($SqlSkipped.Count)"
     Write-Log "  Skipped (SCCM still installing): $($SccmSkipped.Count)"
     Write-Log "  Skipped (another run on it)    : $($LockSkipped.Count)"
@@ -5843,6 +5938,9 @@ try {
     foreach ($S in $LockSkipped) {
         $Attention.Add("$($S.Server): NOT rebooted - $($S.Error)")
     }
+    foreach ($S in $UserUnknown) {
+        $Attention.Add("Workstation $($S.Server): logged-on users not readable, NOT rebooted - $($S.Error)")
+    }
     if ($SkipUnknown.Count -gt 0) {
         $Attention.Add("Pending reboot not readable (Remote Registry, WinRM and WMI failed), not rebooted: $(($SkipUnknown | ForEach-Object { $_.Server }) -join ', ')")
     }
@@ -5883,6 +5981,8 @@ try {
         'Unreachable'                = @{ N = $Unreachable; Warn = $true }
         'Skipped - no reboot needed' = @{ N = $Skipped }
         'Skipped - state unknown'    = @{ N = $SkipUnknown.Count; Warn = $true }
+        'Skipped - user logged on'   = @{ N = $UserSkipped.Count }
+        'Skipped - users unknown'    = @{ N = $UserUnknown.Count; Warn = $true }
         'Skipped - SQL problem'      = @{ N = $SqlSkipped.Count; Warn = $true }
         'Skipped - SCCM installing'  = @{ N = $SccmSkipped.Count; Warn = $true }
         'Skipped - other run'        = @{ N = $LockSkipped.Count; Warn = $true }

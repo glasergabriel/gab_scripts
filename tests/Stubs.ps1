@@ -31,7 +31,7 @@ function Get-ServerStatus {
     # T_PFROONLY: only PendingFileRenameOperations on these servers (what the real reads then return)
     if ($Need -and $env:T_PFROONLY -and $ComputerName -like "$($env:T_PFROONLY)*") { $Need = $false; $Why = 'PendingFileRenameOperations(3 entries)' }
     [PSCustomObject]@{ Online = $true; NeedsReboot = $Need; PendingReasons = $Why
-        BuildVer = '10.0.26100.33822'; OsBuild = 26100; OsUbr = 33822; OsName = 'Windows Server 2025 Standard (24H2)'; BuildSource = 'Registry'
+        BuildVer = '10.0.26100.33822'; OsBuild = 26100; OsUbr = 33822; OsName = $(if ($env:T_CLIENT -and $ComputerName -like "$($env:T_CLIENT)*") { 'Windows 10 Enterprise (24H2)' } else { 'Windows Server 2025 Standard (24H2)' }); BuildSource = 'Registry'
         BootTime = $(if ($NoBoot) { $null } else { $Boot }); BootSource = $(if ($NoBoot) { 'NotRead' } else { 'Event6005' }); LastBoot = $Boot.ToString('yyyy-MM-dd HH:mm:ss'); Uptime = '0d 0h 1m' }
 }
 # Boot 5 s after the reboot request; after the restart that follows a power
@@ -50,6 +50,17 @@ function Invoke-RemoteReboot { param($Server)
     if ($env:T_REBOOTFAIL -and $Server -like "$($env:T_REBOOTFAIL)*") { throw 'TEST: shutdown.exe exit code 5: Access is denied.' }
     Write-Log "TEST: REBOOT $Server" 'WARN' }
 function Write-RebootEvents { }
+# Workstations: T_LOGGEDON "<server>:<DOMAIN\user>" or "<server>:Fail"; T_LOGONLATE
+# "<server>:<DOMAIN\user>" = that user logs on after the pre-check (Stage 2 only)
+function Get-LoggedOnUsers { param([string]$ComputerName)
+    foreach ($Pair in @(@($env:T_LOGGEDON, $env:T_LOGONLATE) | Where-Object { $_ })) {
+        $Want = $Pair -split ':', 2
+        if ($ComputerName -notlike "$($Want[0])*") { continue }
+        if ($Pair -eq $env:T_LOGONLATE -and $Ctx.Stage -ne 'STAGE2') { continue }
+        if ($Want[1] -eq 'Fail') { return ConvertTo-LoggedOnInfo -Reason 'WinRM: TEST refused; WMI (DCOM): TEST The RPC server is unavailable' }
+        return ConvertTo-LoggedOnInfo -Users @($Want[1])
+    }
+    return ConvertTo-LoggedOnInfo -Users @() }
 function Get-DnsSummary { [ordered]@{ ok = $true; ipv4_count = 1; ipv6_count = 0; ms = 1 } }
 
 function Get-SccmUpdateState { param([string]$Server, [string]$Level = 'DEBUG')

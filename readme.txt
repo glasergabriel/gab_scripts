@@ -967,9 +967,18 @@ the settings file, client health and one update's status per computer
 
   .\Get-SccmClientStatus.ps1 -CsvPath .\workstation_waves.csv -Kb 5143579
 
-It writes sccm_client_check.csv and sccm_site_check.csv next to the script
-(-OutputDir to change) and shows both in Out-GridView (-NoGridView to
-skip). The files hold real computer names.
+With -Kb it also checks that update's content on the site (1.2.0): is it
+downloaded, which deployment package holds it, is its folder (named by
+the content id, the GUID CAS.log names in "failed to download update
+(<content id>)") in the package source with files in it, and its state on
+each distribution point ("Installed (0)", "Install failed (3)", ...).
+Content that is not on a client's distribution point is the usual cause
+of "Failed to download update (14)"; a row with a Note names the problem.
+
+It writes sccm_client_check.csv, sccm_site_check.csv and (with -Kb)
+sccm_content_check.csv next to the script (-OutputDir to change) and shows
+them in Out-GridView (-NoGridView to skip). The files hold real computer
+and server names.
 
 
 ------------------------------------------------------------------------------
@@ -1565,6 +1574,9 @@ Server "Skipped (SCCM busy)" or "Deferred (SCCM busy)"
          ExpectedBuildsPath in the settings file) it writes
          expected_builds.csv next to the script - where Staged-Reboot.ps1
          reads it - instead of a fixed C:\Scripts\stage-reboot\ path.
+  Get-SccmClientStatus.ps1 1.2.0: with -Kb, the update's content: its
+         deployment package, its folder in the package source and its
+         state on each distribution point (sccm_content_check.csv).
   Get-SccmClientStatus.ps1 1.1.0: the update status names the Windows
          version and the enforcement state as text ("Failed to download
          update (14)"), without an entry for each version that has no

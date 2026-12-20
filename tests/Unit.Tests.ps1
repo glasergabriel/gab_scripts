@@ -998,7 +998,7 @@ $Cl = Format-CommandLine $B
 Assert-That ($Cl -eq "Staged-Reboot.ps1 -CsvPath .\msite_waves.appl.csv -Live -PowerCycle web-01,web-02 -OutputDir 'C:\My Logs\it''s' -RebootTimeoutMinutes 45 -SqlCredential <credential> -RebootAll:`$false") 'parameters as typed: switches, lists, quoted spaces, no credential' $Cl
 Assert-That ((Format-CommandLine ([ordered]@{})) -eq 'Staged-Reboot.ps1') 'no parameters: the script name alone' (Format-CommandLine ([ordered]@{}))
 
-Write-Host '=== Get-SccmClientStatus.ps1 (1.0.0, 1.1.0)'
+Write-Host '=== Get-SccmClientStatus.ps1 (1.0.0, 1.1.0, 1.2.0)'
 $SccmScript = Join-Path (Split-Path -Path $PSScriptRoot -Parent) 'Get-SccmClientStatus.ps1'
 . ([scriptblock]::Create((Get-FunctionText 'ConvertFrom-CmLogLine', 'Get-LogErrors', 'Format-HexCode', 'Format-ClientUpdate', 'ConvertFrom-DmtfDate', 'Get-LocalSccmStatus', 'New-RemoteBlock', 'Format-EnforcementMessage', 'Get-CiLabel', 'Join-KbStatus' -Path $SccmScript)))
 $Line = '<![LOG[Update (Site_X/SUM_abc) failed with 0x80010002]LOG]!><time="09:30:12.345-120" date="12-20-2026" component="UpdatesHandler" context="" type="3" thread="1" file="x.cpp:1">'
@@ -1032,6 +1032,49 @@ Assert-That ($S.Computer -eq $env:COMPUTERNAME -and -not $S.ClientVersion -and $
 $Enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes((New-RemoteBlock).ToString() + ' | ConvertTo-Json -Compress'))
 $Json = (& powershell.exe -NoProfile -EncodedCommand $Enc 2>&1 | Out-String)
 Assert-That ($Json -match '"Computer":"' -and $Json -match 'ccmexec=missing') 'remote block runs in a fresh PowerShell (all helpers inside)' $Json
+# Content of the -Kb update: package, source folder, state on each distribution point (1.2.0)
+. ([scriptblock]::Create((Get-FunctionText 'Format-DpState', 'Get-NalServer', 'Get-ContentStatus' -Path $SccmScript)))
+Assert-That ((Format-DpState 0) -eq 'Installed (0)' -and (Format-DpState 3) -eq 'Install failed (3)' -and (Format-DpState 2) -eq 'Install retrying (2)' -and (Format-DpState 42) -eq 'state 42') 'distribution point state as text (1.2.0)'
+Assert-That ((Get-NalServer '["Display=\\DP01.corp.test\"]MSWNET:["SMS_SITE=PS1"]\\DP01.corp.test\') -eq 'DP01.corp.test' -and (Get-NalServer 'odd') -eq 'odd') 'distribution point name from its NAL path (1.2.0)'
+$SrcRoot = Join-Path $SccmDir 'Windows Updates'
+$null = New-Item -ItemType Directory -Path (Join-Path $SrcRoot '259905ae-809e-4981-b20a-aaec0ddd1139') -Force
+[IO.File]::WriteAllText((Join-Path $SrcRoot '259905ae-809e-4981-b20a-aaec0ddd1139\windows11.0-kb5143579-x64.msu'), 'x')
+$FakeSms = {
+    param([string]$Namespace, [string]$Query)
+    switch -Regex ($Query) {
+        'FROM SMS_CIToContent WHERE CI_ID = 101$' { [pscustomobject]@{ ContentID = 501; ContentUniqueID = '259905ae-809e-4981-b20a-aaec0ddd1139' } }
+        'FROM SMS_CIToContent WHERE CI_ID = 102$' { [pscustomobject]@{ ContentID = 502; ContentUniqueID = 'aaaaaaaa-0000-0000-0000-000000000502' } }
+        'FROM SMS_CIToContent WHERE CI_ID = 103$' { [pscustomobject]@{ ContentID = 503; ContentUniqueID = 'bbbbbbbb-0000-0000-0000-000000000503' } }
+        'FROM SMS_PackageToContent WHERE ContentID = 501$' { [pscustomobject]@{ PackageID = 'PS100012' } }
+        'FROM SMS_PackageToContent WHERE ContentID = 503$' { [pscustomobject]@{ PackageID = 'PS100013' } }
+        "FROM SMS_SoftwareUpdatesPackage WHERE PackageID = 'PS100012'$" { [pscustomobject]@{ PackageID = 'PS100012'; Name = 'Win11 2026-12'; PkgSourcePath = $SrcRoot } }
+        "FROM SMS_SoftwareUpdatesPackage WHERE PackageID = 'PS100013'$" { [pscustomobject]@{ PackageID = 'PS100013'; Name = 'Servers 2026-12'; PkgSourcePath = $SrcRoot } }
+        "FROM SMS_PackageStatusDistPointsSummarizer WHERE PackageID = 'PS100012'$" {
+            [pscustomobject]@{ ServerNALPath = '["Display=\\DP01.corp.test\"]MSWNET:["SMS_SITE=PS1"]\\DP01.corp.test\'; State = 0; LastCopied = '20261218100000.000000+000' }
+            [pscustomobject]@{ ServerNALPath = '["Display=\\DP02.corp.test\"]MSWNET:["SMS_SITE=PS1"]\\DP02.corp.test\'; State = 3; LastCopied = '' }
+        }
+    }
+}.GetNewClosure()
+$FakeCi = @(
+    [pscustomobject]@{ CI_ID = 101; ArticleID = '5143579'; IsContentProvisioned = $true;  LocalizedDisplayName = '2026-12 Cumulative Update for Windows 11 Version 24H2 for x64-based Systems (KB5143579)' }
+    [pscustomobject]@{ CI_ID = 102; ArticleID = '5143579'; IsContentProvisioned = $false; LocalizedDisplayName = '2026-12 Cumulative Update for Windows 11 Version 25H2 for x64-based Systems (KB5143579)' }
+    [pscustomobject]@{ CI_ID = 103; ArticleID = '5143580'; IsContentProvisioned = $true;  LocalizedDisplayName = '2026-12 Cumulative Update for Microsoft server operating system version 24H2 for x64-based Systems (KB5143580)' }
+    [pscustomobject]@{ CI_ID = 104; ArticleID = '5143581'; IsContentProvisioned = $false; LocalizedDisplayName = 'Something else' })
+$Cs = @(Get-ContentStatus -Query $FakeSms -Ns 'root\sms\site_PS1' -Ci $FakeCi)
+$Dp1 = @($Cs | Where-Object { $_.DistributionPoint -eq 'DP01.corp.test' })[0]
+$Dp2 = @($Cs | Where-Object { $_.DistributionPoint -eq 'DP02.corp.test' })[0]
+Assert-That ($Cs.Count -eq 5) 'content check: one row per distribution point, else one row per update content (1.2.0)' ($Cs | Format-List | Out-String)
+Assert-That ($Dp1.Update -eq 'Win11 24H2' -and $Dp1.Kb -eq 'KB5143579' -and $Dp1.ContentId -eq '259905ae-809e-4981-b20a-aaec0ddd1139' -and $Dp1.Package -eq 'Win11 2026-12 (PS100012)' -and $Dp1.State -eq 'Installed (0)' -and $Dp1.LastCopied -match '^2026-12-1\d ' -and $Dp1.ContentProvisioned -eq 'yes' -and $Dp1.SourceFolder -eq 'ok (1 file(s))') 'content on a distribution point: package, content id, state, last copied, source folder with its files (1.2.0)' ($Dp1 | Format-List | Out-String)
+Assert-That ($Dp2.State -eq 'Install failed (3)' -and $Dp2.Note -match 'not on this distribution point') 'content that failed on a distribution point is named (1.2.0)' ($Dp2 | Format-List | Out-String)
+$No = @($Cs | Where-Object { $_.Update -eq 'Win11 25H2' })[0]
+Assert-That ($No.ContentProvisioned -eq 'no' -and -not $No.Package -and $No.Note -match 'in no deployment package') 'content in no deployment package (1.2.0)' ($No | Format-List | Out-String)
+$Srv = @($Cs | Where-Object { $_.Update -eq 'Server 24H2' })[0]
+Assert-That ($Srv.SourceFolder -eq 'missing' -and -not $Srv.DistributionPoint -and $Srv.Note -match 'on no distribution point') 'package on no distribution point, its source folder missing (1.2.0)' ($Srv | Format-List | Out-String)
+$None = @($Cs | Where-Object { $_.Update -eq 'Something else' })[0]
+Assert-That ($None.Note -match 'no content in SCCM') 'update with no content in SCCM (1.2.0)' ($None | Format-List | Out-String)
+$Bad = @(Get-ContentStatus -Query { param($N, $Q) if ($Q -match 'SMS_CIToContent') { [pscustomobject]@{ ContentID = 9; ContentUniqueID = 'c' } } elseif ($Q -match 'SMS_PackageToContent') { [pscustomobject]@{ PackageID = "X' OR 1=1" } } else { throw "query not expected: $Q" } } -Ns 'n' -Ci @($FakeCi[0]))
+Assert-That ($Bad.Count -eq 1 -and $Bad[0].Note -match 'not a package id') 'a package id that is not one is never put in a query (1.2.0)' ($Bad | Format-List | Out-String)
+
 # The whole script (copied away from any settings file)
 Copy-Item -LiteralPath $SccmScript -Destination $SccmDir
 $SccmCopy = Join-Path $SccmDir 'Get-SccmClientStatus.ps1'

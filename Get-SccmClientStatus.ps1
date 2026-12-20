@@ -1,5 +1,5 @@
 #Requires -Version 5.1
-# Get-SccmClientStatus.ps1 - version 1.1.0
+# Get-SccmClientStatus.ps1 - version 1.2.0
 
 <#
 .SYNOPSIS
@@ -24,9 +24,17 @@
       update (14)"), one entry per Windows version that has a status
       ("Win11 24H2: ..."; x64 updates only, ARM64 and Hotpatch skipped).
 
-    Writes sccm_client_check.csv and sccm_site_check.csv to -OutputDir,
-    prints a short table and shows both in Out-GridView. The files hold
-    real computer names: check them before you send them anywhere.
+    With -Kb also the update's content (1.2.0): whether SCCM has it, which
+    deployment package holds it, whether its folder (the content id, e.g.
+    259905ae-...) is in the package source with files in it, and its state
+    on each distribution point ("Install failed (3)"). Content that is not
+    on a client's distribution point is what "Failed to download update
+    (14)" and CAS.log "failed to download update (<content id>)" mean.
+
+    Writes sccm_client_check.csv, sccm_site_check.csv and (with -Kb)
+    sccm_content_check.csv to -OutputDir, prints short tables and shows
+    them in Out-GridView. The files hold real computer and server names:
+    check them before you send them anywhere.
 
 .PARAMETER CsvPath
     A waves CSV of Staged-Reboot.ps1 (column servername). Lines whose name
@@ -47,7 +55,7 @@
     SCCM site code. Default: read from the SMS Provider.
 
 .PARAMETER OutputDir
-    Folder for the two CSV files. Default: the folder of this script.
+    Folder for the CSV files. Default: the folder of this script.
 
 .PARAMETER NoGridView
     Do not open Out-GridView.
@@ -59,7 +67,7 @@
     .\Get-SccmClientStatus.ps1 -ComputerName pc-01, pc-02
 
 .NOTES
-    Version 1.1.0. Windows PowerShell 5.1. Needs local admin on the
+    Version 1.2.0. Windows PowerShell 5.1. Needs local admin on the
     computers (WinRM) and read access to the SCCM SMS Provider.
     Exit codes: 0 = done (computers that did not answer are warnings and
     rows of the CSV), 2 = no computers, a bad CSV or a bad -Kb.
@@ -223,7 +231,96 @@ function New-RemoteBlock {
     return [scriptblock]::Create(((@($Text) + 'Get-LocalSccmStatus') -join "`r`n"))
 }
 
-# Client health and the -Kb status of each computer, from the SMS Provider.
+# State of a package on a distribution point (SMS_PackageStatusDistPointsSummarizer.State) as text.
+function Format-DpState {
+    param($State)
+    $Names = 'Installed', 'Install pending', 'Install retrying', 'Install failed', 'Removal pending', 'Removal retrying', 'Removal failed', 'Content updating', 'Content monitoring'
+    if ($null -ne $State -and "$State" -match '^\d+$' -and [int]$State -lt $Names.Count) { return "$($Names[[int]$State]) ($State)" }
+    return "state $State"
+}
+
+# Server name of a distribution point from its NAL path
+# (["Display=\\DP01.corp\"]MSWNET:["SMS_SITE=PS1"]\\DP01.corp\ -> DP01.corp).
+function Get-NalServer {
+    param([string]$NalPath)
+    if ($NalPath -match '\\\\([A-Za-z0-9._-]+)') { return $Matches[1] }
+    return $NalPath
+}
+
+# Content of the -Kb updates: which deployment package holds it, whether its
+# folder is in the package source, and its state on each distribution point.
+# One row per distribution point, else one row per update content with a Note.
+# $Query: { param($Namespace, $Query) ... } returning SMS Provider objects.
+function Get-ContentStatus {
+    param([scriptblock]$Query, [string]$Ns, [object[]]$Ci)
+    foreach ($I in @($Ci)) {
+        $Base = [ordered]@{
+            Update             = (Get-CiLabel $I.LocalizedDisplayName)
+            Kb                 = "KB$($I.ArticleID)"
+            ContentProvisioned = $(if ($I.IsContentProvisioned) { 'yes' } else { 'no' })
+            ContentId          = ''
+            Package            = ''
+            SourceFolder       = ''
+            DistributionPoint  = ''
+            State              = ''
+            LastCopied         = ''
+            Note               = ''
+        }
+        $Contents = @(& $Query $Ns "SELECT ContentID, ContentUniqueID FROM SMS_CIToContent WHERE CI_ID = $([int]$I.CI_ID)")
+        if ($Contents.Count -eq 0) {
+            $Row = [pscustomobject]$Base; $Row.Note = 'no content in SCCM for this update (not downloaded)'; $Row; continue
+        }
+        foreach ($C in $Contents) {
+            $Packages = @(& $Query $Ns "SELECT PackageID FROM SMS_PackageToContent WHERE ContentID = $([int]$C.ContentID)")
+            if ($Packages.Count -eq 0) {
+                $Row = [pscustomobject]$Base; $Row.ContentId = "$($C.ContentUniqueID)"
+                $Row.Note = 'content in no deployment package: download the update into a package and distribute it'
+                $Row; continue
+            }
+            foreach ($Pk in $Packages) {
+                $Id = "$($Pk.PackageID)"
+                if ($Id -notmatch '^[A-Za-z0-9]{8}$') {
+                    $Row = [pscustomobject]$Base; $Row.ContentId = "$($C.ContentUniqueID)"; $Row.Note = "'$Id' is not a package id - skipped"; $Row; continue
+                }
+                $P = @(& $Query $Ns "SELECT PackageID, Name, PkgSourcePath FROM SMS_SoftwareUpdatesPackage WHERE PackageID = '$Id'") | Select-Object -First 1
+                $PackageText = $Id
+                $Folder = ''
+                if ($P) {
+                    $PackageText = "$($P.Name) ($Id)"
+                    if ($P.PkgSourcePath -and $C.ContentUniqueID) {
+                        $Path = Join-Path "$($P.PkgSourcePath)" "$($C.ContentUniqueID)"
+                        try {
+                            if (Test-Path -LiteralPath $Path -PathType Container) {
+                                $Files = @(Get-ChildItem -LiteralPath $Path -File -Recurse -ErrorAction Stop).Count
+                                $Folder = $(if ($Files -gt 0) { "ok ($Files file(s))" } else { 'empty' })
+                            } else { $Folder = 'missing' }
+                        } catch { $Folder = "not readable: $($_.Exception.Message)" }
+                    }
+                }
+                $Dps = @(& $Query $Ns "SELECT ServerNALPath, State, LastCopied FROM SMS_PackageStatusDistPointsSummarizer WHERE PackageID = '$Id'")
+                if ($Dps.Count -eq 0) {
+                    $Row = [pscustomobject]$Base; $Row.ContentId = "$($C.ContentUniqueID)"; $Row.Package = $PackageText; $Row.SourceFolder = $Folder
+                    $Row.Note = 'package on no distribution point: distribute it'
+                    $Row; continue
+                }
+                foreach ($D in $Dps) {
+                    $Row = [pscustomobject]$Base
+                    $Row.ContentId         = "$($C.ContentUniqueID)"
+                    $Row.Package           = $PackageText
+                    $Row.SourceFolder      = $Folder
+                    $Row.DistributionPoint = Get-NalServer "$($D.ServerNALPath)"
+                    $Row.State             = Format-DpState $D.State
+                    $Row.LastCopied        = ConvertFrom-DmtfDate $D.LastCopied
+                    if ("$($D.State)" -ne '0') { $Row.Note = 'content not on this distribution point yet: clients that use it cannot download the update' }
+                    $Row
+                }
+            }
+        }
+    }
+}
+
+# Client health and the -Kb status of each computer, from the SMS Provider,
+# and (1.2.0) the -Kb content check: { Computers = rows; Content = rows }.
 function Get-SiteSccmStatus {
     param([string]$SiteServer, [string]$SiteCode, [string[]]$Computers, [string]$Kb)
     $Scopes = @{}
@@ -251,13 +348,18 @@ function Get-SiteSccmStatus {
     $Ns = "root\sms\site_$SiteCode"
     $Ci = @()
     if ($Kb) {
-        $Ci = @(& $Wql $Ns "SELECT CI_ID, LocalizedDisplayName FROM SMS_SoftwareUpdate WHERE ArticleID = '$Kb'" |
+        $Ci = @(& $Wql $Ns "SELECT CI_ID, ArticleID, LocalizedDisplayName, IsContentProvisioned FROM SMS_SoftwareUpdate WHERE ArticleID = '$Kb'" |
             Where-Object { $_.LocalizedDisplayName -match 'x64' -and $_.LocalizedDisplayName -notmatch 'arm64|Hotpatch' })
         if ($Ci.Count -eq 0) { Write-Warning "KB$Kb`: no x64 update with that number in SCCM" }
     }
+    $Content = @()
+    if ($Ci.Count -gt 0) {
+        try { $Content = @(Get-ContentStatus -Query $Wql -Ns $Ns -Ci $Ci) }
+        catch { Write-Warning "content check failed: $($_.Exception.Message)" }
+    }
     $Health = @{ 1 = 'Not yet evaluated'; 2 = 'Not applicable'; 3 = 'Evaluation failed'; 4 = 'Remediation failed'; 5 = 'Dependency failed'; 6 = 'Remediated'; 7 = 'Passed' }
     $Status = 'Unknown', 'Not required', 'Required (missing)', 'Installed'
-    foreach ($C in $Computers) {
+    $Rows = foreach ($C in $Computers) {
         $Short = ($C -split '\.')[0]
         $R = $null; $HealthText = ''; $LastEval = ''; $LastPolicy = ''; $KbText = ''; $Note = ''
         try {
@@ -300,6 +402,7 @@ function Get-SiteSccmStatus {
             Note              = $Note
         }
     }
+    return [pscustomobject]@{ Computers = @($Rows); Content = @($Content) }
 }
 
 # Dot-sourced (for testing the functions): stop here.
@@ -355,10 +458,14 @@ Write-Host "$Answers of $($Names.Count) computer(s) answered."
 
 # 2. On the SCCM site server
 $Site = @()
+$Content = @()
 if ($SiteServer) {
     Write-Host "Reading SCCM on $SiteServer..."
-    try { $Site = @(Get-SiteSccmStatus -SiteServer $SiteServer -SiteCode $SiteCode -Computers $Names -Kb $Kb) }
-    catch { Write-Warning "SCCM site check failed: $($_.Exception.Message)" }
+    try {
+        $SiteResult = Get-SiteSccmStatus -SiteServer $SiteServer -SiteCode $SiteCode -Computers $Names -Kb $Kb
+        $Site    = @($SiteResult.Computers)
+        $Content = @($SiteResult.Content)
+    } catch { Write-Warning "SCCM site check failed: $($_.Exception.Message)" }
 } else {
     Write-Warning 'No SCCM site server (-SiteServer, or SiteServer in Staged-Reboot.settings.psd1): site check skipped.'
 }
@@ -367,6 +474,7 @@ if ($SiteServer) {
 if (-not (Test-Path -LiteralPath $OutputDir)) { $null = New-Item -ItemType Directory -Path $OutputDir -Force }
 $ClientCsv = Join-Path $OutputDir 'sccm_client_check.csv'
 $SiteCsv   = Join-Path $OutputDir 'sccm_site_check.csv'
+$ContentCsv = Join-Path $OutputDir 'sccm_content_check.csv'
 $Client = @($Client | Sort-Object Computer)
 $Client | Export-Csv -LiteralPath $ClientCsv -NoTypeInformation -Encoding UTF8
 Write-Host "Written: $ClientCsv"
@@ -374,13 +482,24 @@ if ($Site.Count -gt 0) {
     $Site | Export-Csv -LiteralPath $SiteCsv -NoTypeInformation -Encoding UTF8
     Write-Host "Written: $SiteCsv"
 }
+if ($Content.Count -gt 0) {
+    $Content | Export-Csv -LiteralPath $ContentCsv -NoTypeInformation -Encoding UTF8
+    Write-Host "Written: $ContentCsv"
+}
 $Client | Format-Table Computer, ClientVersion, LastScan, FreeGB, Updates, Note -AutoSize | Out-String -Width 300 | Write-Host
 if ($Site.Count -gt 0) { $Site | Format-Table Computer, InSccm, Active, ClientHealth, LastPolicyRequest, KbStatus, Note -AutoSize | Out-String -Width 300 | Write-Host }
-Write-Host 'The CSV files hold real computer names: check them before you send them anywhere.' -ForegroundColor Yellow
+if ($Content.Count -gt 0) {
+    Write-Host "Content of KB$Kb (deployment package, source folder, distribution points):"
+    $Content | Format-Table Update, Package, SourceFolder, DistributionPoint, State, LastCopied, Note -AutoSize | Out-String -Width 300 | Write-Host
+    $Problems = @($Content | Where-Object { $_.Note })
+    if ($Problems.Count -gt 0) { Write-Host "$($Problems.Count) content problem(s) - see Note. Clients fail with 'Failed to download update (14)' until the content is on their distribution point." -ForegroundColor Yellow }
+}
+Write-Host 'The CSV files hold real computer and server names: check them before you send them anywhere.' -ForegroundColor Yellow
 if (-not $NoGridView) {
     try {
         $Client | Out-GridView -Title 'SCCM client - on each computer'
         if ($Site.Count -gt 0) { $Site | Out-GridView -Title 'SCCM site - client health and update status' }
+        if ($Content.Count -gt 0) { $Content | Out-GridView -Title "SCCM content of KB$Kb - package and distribution points" }
     } catch { Write-Warning "Out-GridView not available: $($_.Exception.Message)" }
 }
 exit 0

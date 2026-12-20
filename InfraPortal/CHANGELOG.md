@@ -4,6 +4,10 @@ Newest first. The version is the date and time of the InfraPortal commit it
 was built from. Each version has a tag (infraportal-v<version>) and a
 release with the script attached.
 
+## 2026.12.20.1245 (commit b342314)
+
+- Windows Update: engine Get-SccmClientStatus.ps1 1.1.0 (readable update status)
+
 ## 2026.12.20.1224 (commit e01e4db)
 
 - Windows Update: engine Get-SccmClientStatus.ps1 1.0.0 (read-only SCCM client check)

@@ -961,7 +961,9 @@ anything, the SCCM client of every computer of a waves CSV over WinRM
 server, free space on C:, each update's state and error code, the last
 error lines of UpdatesHandler, WUAHandler, UpdatesDeployment,
 DataTransferService, CAS and CBS.log) and, from the SCCM site server of
-the settings file, client health and one update's status per computer:
+the settings file, client health and one update's status per computer
+(1.1.0: per Windows version, with the enforcement state as text, e.g.
+"Win11 24H2: Required (missing), Failed to download update (14)"):
 
   .\Get-SccmClientStatus.ps1 -CsvPath .\workstation_waves.csv -Kb 5143579
 
@@ -1555,6 +1557,10 @@ Server "Skipped (SCCM busy)" or "Deferred (SCCM busy)"
 ------------------------------------------------------------------------------
 14. CHANGE HISTORY
 ------------------------------------------------------------------------------
+  Get-SccmClientStatus.ps1 1.1.0: the update status names the Windows
+         version and the enforcement state as text ("Failed to download
+         update (14)"), without an entry for each version that has no
+         status; "DTSFlag is 0x8..." log lines are no longer errors.
   Get-SccmClientStatus.ps1 1.0.0: read-only SCCM client check of the
          computers of a waves CSV (section 6h).
   Update-ExpectedBuilds.ps1 1.11.0: Windows 11 23H2 / 24H2 / 25H2 lines

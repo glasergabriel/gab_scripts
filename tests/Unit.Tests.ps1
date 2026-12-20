@@ -994,9 +994,9 @@ $Cl = Format-CommandLine $B
 Assert-That ($Cl -eq "Staged-Reboot.ps1 -CsvPath .\msite_waves.appl.csv -Live -PowerCycle web-01,web-02 -OutputDir 'C:\My Logs\it''s' -RebootTimeoutMinutes 45 -SqlCredential <credential> -RebootAll:`$false") 'parameters as typed: switches, lists, quoted spaces, no credential' $Cl
 Assert-That ((Format-CommandLine ([ordered]@{})) -eq 'Staged-Reboot.ps1') 'no parameters: the script name alone' (Format-CommandLine ([ordered]@{}))
 
-Write-Host '=== Get-SccmClientStatus.ps1 (1.0.0)'
+Write-Host '=== Get-SccmClientStatus.ps1 (1.0.0, 1.1.0)'
 $SccmScript = Join-Path (Split-Path -Path $PSScriptRoot -Parent) 'Get-SccmClientStatus.ps1'
-. ([scriptblock]::Create((Get-FunctionText 'ConvertFrom-CmLogLine', 'Get-LogErrors', 'Format-HexCode', 'Format-ClientUpdate', 'ConvertFrom-DmtfDate', 'Get-LocalSccmStatus', 'New-RemoteBlock' -Path $SccmScript)))
+. ([scriptblock]::Create((Get-FunctionText 'ConvertFrom-CmLogLine', 'Get-LogErrors', 'Format-HexCode', 'Format-ClientUpdate', 'ConvertFrom-DmtfDate', 'Get-LocalSccmStatus', 'New-RemoteBlock', 'Format-EnforcementMessage', 'Get-CiLabel', 'Join-KbStatus' -Path $SccmScript)))
 $Line = '<![LOG[Update (Site_X/SUM_abc) failed with 0x80010002]LOG]!><time="09:30:12.345-120" date="12-20-2026" component="UpdatesHandler" context="" type="3" thread="1" file="x.cpp:1">'
 Assert-That ((ConvertFrom-CmLogLine $Line) -eq '12-20-2026 09:30:12 Update (Site_X/SUM_abc) failed with 0x80010002') 'SCCM log line: date, time and message' (ConvertFrom-CmLogLine $Line)
 Assert-That ((ConvertFrom-CmLogLine 'plain line') -eq 'plain line') 'other log line: kept as it is'
@@ -1009,9 +1009,15 @@ $Log = Join-Path $SccmDir 'UpdatesHandler.log'
     '<![LOG[Download failed 0x80D02002]LOG]!><time="09:03:00.000-120" date="12-20-2026" component="a">'
     '<![LOG[Install error 0x80010002]LOG]!><time="09:04:00.000-120" date="12-20-2026" component="a">'
     '<![LOG[Scan failed]LOG]!><time="09:05:00.000-120" date="12-20-2026" component="a">'
+    '<![LOG[DTSFlag is 0x8348058e]LOG]!><time="09:05:30.000-120" date="12-20-2026" component="a">'
     '<![LOG[Done]LOG]!><time="09:06:00.000-120" date="12-20-2026" component="a">'))
 $E = Get-LogErrors $Log
-Assert-That ($E -eq '12-20-2026 09:03:00 Download failed 0x80D02002 || 12-20-2026 09:04:00 Install error 0x80010002 || 12-20-2026 09:05:00 Scan failed') 'log: the last 3 error lines, a 0x00000000 result is not an error' $E
+Assert-That ($E -eq '12-20-2026 09:03:00 Download failed 0x80D02002 || 12-20-2026 09:04:00 Install error 0x80010002 || 12-20-2026 09:05:00 Scan failed') 'log: the last 3 error lines, a 0x00000000 result and a DTSFlag line are not errors (1.1.0)' $E
+Assert-That ((Format-EnforcementMessage 14) -eq 'Failed to download update (14)' -and (Format-EnforcementMessage 10) -eq 'Successfully installed update (10)' -and (Format-EnforcementMessage 11) -eq 'Failed to install update (11)' -and (Format-EnforcementMessage 99) -eq 'enforcement message 99' -and (Format-EnforcementMessage 0) -eq '' -and (Format-EnforcementMessage $null) -eq '') 'enforcement message as text (1.1.0)'
+Assert-That ((Get-CiLabel '2026-12 Cumulative Update for Windows 11 Version 24H2 for x64-based Systems (KB5143579) (26100.10251)') -eq 'Win11 24H2' -and (Get-CiLabel '2026-12 Cumulative Update for Windows 11, version 25H2 for x64-based Systems (KB5143579)') -eq 'Win11 25H2' -and (Get-CiLabel '2026-12 Cumulative Update for Microsoft server operating system version 24H2 for x64-based Systems (KB5143580)') -eq 'Server 24H2' -and (Get-CiLabel 'Something else') -eq 'Something else') 'update title: short Windows version label (1.1.0)'
+$Parts = @([pscustomobject]@{ Label = 'Win11 24H2'; Text = 'Required (missing)' }, [pscustomobject]@{ Label = 'Win11 25H2'; Text = '' }, [pscustomobject]@{ Label = 'Win11 23H2'; Text = $null })
+Assert-That ((Join-KbStatus $Parts) -eq 'Win11 24H2: Required (missing)') 'KB status: only the versions with a status, each named (1.1.0)' (Join-KbStatus $Parts)
+Assert-That ((Join-KbStatus @($Parts[1], $Parts[2])) -eq 'no status' -and (Join-KbStatus @()) -eq '' -and (Join-KbStatus $null) -eq '') 'KB status: none with a status - "no status"; no update - empty'
 Assert-That ((Get-LogErrors (Join-Path $SccmDir 'none.log')) -eq '(no log)') 'missing log: (no log)'
 Assert-That ((Format-HexCode -2147418110) -eq '0x80010002' -and (Format-HexCode ([uint32]2147942403)) -eq '0x80070003' -and (Format-HexCode 0) -eq '0x00000000' -and (Format-HexCode $null) -eq '') 'error codes as 8-digit hex (negative, unsigned, 0, none)'
 Assert-That ((Format-ClientUpdate '5143579' 13 ([uint32]2147549186)) -eq 'KB5143579 Error 0x80010002' -and (Format-ClientUpdate '5137282' 8 0) -eq 'KB5137282 PendingSoftReboot' -and (Format-ClientUpdate '1' 99 0) -eq 'KB1 State99') 'client update: KB, state name, error code only when not 0'

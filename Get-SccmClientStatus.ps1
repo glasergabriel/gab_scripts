@@ -1,5 +1,5 @@
 #Requires -Version 5.1
-# Get-SccmClientStatus.ps1 - version 1.0.0
+# Get-SccmClientStatus.ps1 - version 1.1.0
 
 <#
 .SYNOPSIS
@@ -20,7 +20,9 @@
     On the SCCM site server (WMI, like Update-ExpectedBuilds.ps1):
       in SCCM and active, client version, the client health check result,
       the last policy request and, with -Kb, that update's status with its
-      last error code (x64 updates only; ARM64 and Hotpatch are skipped).
+      last error code and enforcement state as text ("Failed to download
+      update (14)"), one entry per Windows version that has a status
+      ("Win11 24H2: ..."; x64 updates only, ARM64 and Hotpatch skipped).
 
     Writes sccm_client_check.csv and sccm_site_check.csv to -OutputDir,
     prints a short table and shows both in Out-GridView. The files hold
@@ -57,7 +59,7 @@
     .\Get-SccmClientStatus.ps1 -ComputerName pc-01, pc-02
 
 .NOTES
-    Version 1.0.0. Windows PowerShell 5.1. Needs local admin on the
+    Version 1.1.0. Windows PowerShell 5.1. Needs local admin on the
     computers (WinRM) and read access to the SCCM SMS Provider.
     Exit codes: 0 = done (computers that did not answer are warnings and
     rows of the CSV), 2 = no computers, a bad CSV or a bad -Kb.
@@ -84,12 +86,13 @@ function ConvertFrom-CmLogLine {
 }
 
 # The last $Count error lines of a log, joined with " || " (a 0x00000000
-# result is not an error). '(no log)' when the file is not there.
+# result and a "DTSFlag is 0x8..." line are not errors). '(no log)' when the
+# file is not there.
 function Get-LogErrors {
     param([string]$Path, [int]$Count = 3)
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return '(no log)' }
     $Hits = @(Get-Content -LiteralPath $Path -Tail 3000 -ErrorAction SilentlyContinue |
-        Where-Object { $_ -match 'error|fail|0x8[0-9A-Fa-f]{7}' -and $_ -notmatch '0x00000000' } |
+        Where-Object { $_ -match 'error|fail|0x8[0-9A-Fa-f]{7}' -and $_ -notmatch '0x00000000|DTSFlag' } |
         Select-Object -Last $Count)
     return (@($Hits | ForEach-Object { ConvertFrom-CmLogLine $_ }) -join ' || ')
 }
@@ -125,6 +128,45 @@ function ConvertFrom-DmtfDate {
     if (-not $Value) { return '' }
     try { return ([Management.ManagementDateTimeConverter]::ToDateTime($Value)).ToString('yyyy-MM-dd HH:mm') }
     catch { return '' }
+}
+
+# The update enforcement state the client last reported to SCCM
+# (LastEnforcementMessageID, state message topic 301) as text. '' for none.
+function Format-EnforcementMessage {
+    param($Id)
+    if ($null -eq $Id -or "$Id" -eq '' -or [int]$Id -eq 0) { return '' }
+    $Text = @{
+        1 = 'Enforcement started'; 2 = 'Waiting for content'; 3 = 'Waiting for another installation'
+        4 = 'Waiting for maintenance window'; 5 = 'Restart required before installing'; 6 = 'General failure'
+        7 = 'Pending installation'; 8 = 'Installing update'; 9 = 'Pending system restart'
+        10 = 'Successfully installed update'; 11 = 'Failed to install update'; 12 = 'Downloading update'
+        13 = 'Downloaded update'; 14 = 'Failed to download update'
+    }
+    if ($Text.ContainsKey([int]$Id)) { return "$($Text[[int]$Id]) ($Id)" }
+    return "enforcement message $Id"
+}
+
+# Short Windows version of an update title: "Win11 24H2", "Server 24H2";
+# any other title is returned as it is.
+function Get-CiLabel {
+    param([string]$Title)
+    if ($Title -match 'Windows 11,? version (\w+)') { return "Win11 $($Matches[1])" }
+    if ($Title -match 'Windows 10,? version (\w+)') { return "Win10 $($Matches[1])" }
+    if ($Title -match 'server operating system,? version (\w+)') { return "Server $($Matches[1])" }
+    if ($Title -match 'Windows Server (\d{4})') { return "Server $($Matches[1])" }
+    return $Title
+}
+
+# KB status of one computer from one part per update (Label, Text; an empty
+# Text = no status): only the parts with a status, "Label: Text; ...".
+# 'no status' when none has one, '' when there is no update.
+function Join-KbStatus {
+    param([object[]]$Parts)
+    $All = @($Parts | Where-Object { $_ })
+    if ($All.Count -eq 0) { return '' }
+    $With = @($All | Where-Object { $_.Text })
+    if ($With.Count -eq 0) { return 'no status' }
+    return (@($With | ForEach-Object { "$($_.Label): $($_.Text)" }) -join '; ')
 }
 
 # Runs ON the computer (sent with Invoke-Command). Reads only; never throws.
@@ -231,16 +273,19 @@ function Get-SiteSccmStatus {
                 }
                 $Parts = foreach ($I in $Ci) {
                     $U = @(& $Wql $Ns "SELECT * FROM SMS_UpdateComplianceStatus WHERE CI_ID = $($I.CI_ID) AND MachineID = $($R.ResourceID)") | Select-Object -First 1
-                    if (-not $U) { 'no status'; continue }
-                    $Text = 'Unknown'
-                    if ([int]$U.Status -ge 0 -and [int]$U.Status -lt $Status.Count) { $Text = $Status[[int]$U.Status] }
-                    if ($U.LastErrorCode -and [int64]$U.LastErrorCode -ne 0) { $Text += ' ' + (Format-HexCode $U.LastErrorCode) }
-                    if ($U.LastEnforcementMessageID) { $Text += " (enforcement message $($U.LastEnforcementMessageID))" }
-                    $Checked = ConvertFrom-DmtfDate $U.LastStatusCheckTime
-                    if ($Checked) { $Text += ", checked $Checked" }
-                    $Text
+                    $Text = ''
+                    if ($U) {
+                        $Text = 'Unknown'
+                        if ([int]$U.Status -ge 0 -and [int]$U.Status -lt $Status.Count) { $Text = $Status[[int]$U.Status] }
+                        if ($U.LastErrorCode -and [int64]$U.LastErrorCode -ne 0) { $Text += ' ' + (Format-HexCode $U.LastErrorCode) }
+                        $Message = Format-EnforcementMessage $U.LastEnforcementMessageID
+                        if ($Message) { $Text += ", $Message" }
+                        $Checked = ConvertFrom-DmtfDate $U.LastStatusCheckTime
+                        if ($Checked) { $Text += ", checked $Checked" }
+                    }
+                    [pscustomobject]@{ Label = (Get-CiLabel $I.LocalizedDisplayName); Text = $Text }
                 }
-                $KbText = @($Parts) -join '; '
+                $KbText = Join-KbStatus @($Parts)
             }
         } catch { $Note = "SCCM query failed: $($_.Exception.Message)" }
         [pscustomobject]@{

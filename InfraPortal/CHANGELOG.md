@@ -4,6 +4,12 @@ Newest first. The version is the date and time of the InfraPortal commit it
 was built from. Each version has a tag (infraportal-v<version>) and a
 release with the script attached.
 
+## 2026.12.20.0853 (commit 071b514)
+
+- Docs: Windows Update workstation logged-on design (approved, not built)
+- Docs: Windows Update process flowcharts (Mermaid, Hebrew)
+- Docs: Windows Update status lines and CLAUDE.md for engine 2.29.1
+
 ## 2026.12.18.0034 (commit 420ce49)
 
 - Windows Update: fix parallel status reads (engine 2.29.1)

@@ -1,8 +1,9 @@
 <#
 .SYNOPSIS
-    Remove-OldProfiles.ps1 1.2.0 - deletes local Windows user profiles that
+    Remove-OldProfiles.ps1 1.3.0 - deletes local Windows user profiles that
     have not been used for a given number of days (default 90), and with
-    -Cleanup also old temporary files, crash dumps and update downloads.
+    -Cleanup also old temporary files, crash dumps, update downloads and the
+    SCCM client cache (ccmcache).
 
 .DESCRIPTION
     Runs on the computer itself, for example as a PDQ Deploy PowerShell step
@@ -51,6 +52,12 @@
                                 <profile>\AppData\Local\CrashDumps
       - Windows Update          C:\Windows\SoftwareDistribution\Download;
         downloads               skipped while a restart is pending
+    and, on computers with the Configuration Manager (SCCM) client,
+      - SCCM client cache       content in ccmcache not used for 7 days,
+                                removed through the client's own cache
+                                manager so its records stay right. Content the
+                                client is told to keep stays. Skipped while a
+                                restart is pending.
     The creation time counts too, so files an installer has just unpacked
     (with old change times) are kept. Junctions and symbolic links are never
     followed. Files in use are skipped and do not change the exit code.
@@ -130,6 +137,7 @@
     All console text is written with Write-Output, so PDQ shows it.
 
     Changes:
+      1.3.0  -Cleanup: also the SCCM client cache (ccmcache).
       1.2.0  -Cleanup: temp files, crash dumps, Windows Update downloads.
       1.1.0  -ComputerName and -Credential: run on remote computers.
       1.0.1  Console output through Write-Output instead of Write-Host.
@@ -148,7 +156,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '1.2.0'
+$ScriptVersion = '1.3.0'
 # -Cleanup: files not created or changed for this many days are removed
 $CleanupDays = 7
 
@@ -330,6 +338,31 @@ function Invoke-FolderCleanup {
     return $Res
 }
 
+# Removes the SCCM client cache content not used since $Before through the
+# client's cache manager ($Cache). Same counts as Invoke-FolderCleanup; Files
+# is the number of cached packages, Locked those that stayed.
+function Clear-CcmCache {
+    param($Cache, [DateTime]$Before, [switch]$Remove)
+    $Res = [pscustomobject]@{ Files = 0; Bytes = [int64]0; Freed = [int64]0; Locked = 0 }
+    $Old = @($Cache.GetCacheElements() | Where-Object { $_.LastReferenceTime -lt $Before })
+    foreach ($E in $Old) {
+        $Res.Files++
+        $Res.Bytes += [int64]$E.ContentSize * 1KB
+    }
+    if (-not $Remove) { return $Res }
+    $Tried = @{}
+    foreach ($E in $Old) {
+        $Tried["$($E.CacheElementId)"] = [int64]$E.ContentSize * 1KB
+        try { $Cache.DeleteCacheElement($E.CacheElementId) } catch { }
+    }
+    # Content marked to be kept is skipped without an error: look what is left
+    $Left = @($Cache.GetCacheElements() | ForEach-Object { "$($_.CacheElementId)" })
+    foreach ($Id in $Tried.Keys) {
+        if ($Left -contains $Id) { $Res.Locked++ } else { $Res.Freed += $Tried[$Id] }
+    }
+    return $Res
+}
+
 # ---------------------------------------------------------------------------
 # Start
 # ---------------------------------------------------------------------------
@@ -420,7 +453,7 @@ Write-Log "=== Remove-OldProfiles $ScriptVersion"
 Write-Log "Mode: $Mode"
 Write-Log "Delete profiles last used before $($Cutoff.ToString('yyyy-MM-dd')) ($Days days)"
 if ($Exclude.Count) { Write-Log "Excluded names: $($Exclude -join ', ')" }
-if ($Cleanup) { Write-Log "Cleanup: temp files, crash dumps, update downloads not changed for $CleanupDays days" }
+if ($Cleanup) { Write-Log "Cleanup: temp files, crash dumps, update downloads, SCCM cache not used for $CleanupDays days" }
 
 if (-not $IsAdmin) {
     if ($Delete) {
@@ -586,6 +619,29 @@ if ($Cleanup) {
         }
         $Word = if ($Delete) { 'CLEANED' } else { 'CLEAN' }
         Write-Log ('{0,-8}{1,-30}{2}' -f $Word, $T.Name, $Text)
+    }
+
+    # SCCM client cache, only where the client is installed
+    if (Get-Service -Name CcmExec -ErrorAction SilentlyContinue) {
+        $Name = 'SCCM cache (ccmcache)'
+        try {
+            if ($WuSkip) { Write-Log ('{0,-8}{1,-30}{2}' -f 'SKIP', $Name, $WuSkip) }
+            else {
+                $Cache = (New-Object -ComObject UIResource.UIResourceMgr).GetCacheInfo()
+                $C = Clear-CcmCache -Cache $Cache -Before $CleanBefore -Remove:$Delete
+                $CleanupFound += $C.Bytes
+                $CleanupFreed += $C.Freed
+                if (-not $C.Files) { $Text = 'nothing to clean' }
+                elseif (-not $Delete) { $Text = '{0} in {1:N0} packages' -f (Format-Size $C.Bytes), $C.Files }
+                else {
+                    $Text = '{0} freed' -f (Format-Size $C.Freed)
+                    if ($C.Locked) { $Text += ", $($C.Locked) packages kept by the SCCM client" }
+                }
+                $Word = if ($Delete) { 'CLEANED' } else { 'CLEAN' }
+                Write-Log ('{0,-8}{1,-30}{2}' -f $Word, $Name, $Text)
+            }
+        }
+        catch { Write-Log ('{0,-8}{1,-30}{2}' -f 'SKIP', $Name, "the SCCM client did not answer: $($_.Exception.Message)") 'WARN' }
     }
 }
 

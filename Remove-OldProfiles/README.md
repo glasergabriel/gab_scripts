@@ -1,7 +1,7 @@
 # Remove-OldProfiles
 
 Deletes local Windows user profiles that have not been used for a given
-number of days (default 90), and with `-Cleanup` also old temp files, crash
+number of days (default 90), and with `-Cleanup` also old temp files, the SCCM cache, crash
 dumps and Windows Update downloads. Windows PowerShell 5.1. Made to run on the
 computer itself, for example as a PDQ Deploy PowerShell step, or from an
 admin PC against remote computers with `-ComputerName`.
@@ -30,7 +30,7 @@ admin PC against remote computers with `-ComputerName`.
 |----------------|----------------------------------------------------|---------------------------------------------------------------|
 | `-Days`        | 90                                                 | Delete profiles last used more than this many days ago        |
 | `-Delete`      | off                                                | Really delete; without it the script only reports             |
-| `-Cleanup`     | off                                                | Also clean temp files, crash dumps, update downloads (below)  |
+| `-Cleanup`     | off                                                | Also clean temp files, crash dumps, downloads, ccmcache (below) |
 | `-ExcludeUser` | none                                               | Names never deleted; wildcards, array or comma separated text |
 | `-LogPath`     | `C:\ProgramData\ProfileCleanup\ProfileCleanup.log` | Log file, renamed to `.old` above 5 MB                        |
 | `-ComputerName` | none (local)                                     | Run on these computers through WinRM, in parallel             |
@@ -90,6 +90,12 @@ Removes files that were neither created nor changed in the last 7 days from:
 | User temp                  | `<profile>\AppData\Local\Temp` of every user profile that is kept                         |
 | Crash dumps, error reports | `C:\Windows\MEMORY.DMP`, `Minidump`, `LiveKernelReports`, `ProgramData\Microsoft\Windows\WER\ReportArchive`, `ReportQueue`, `Temp`, `<profile>\AppData\Local\CrashDumps` |
 | Windows Update downloads   | `C:\Windows\SoftwareDistribution\Download`, skipped while a restart is pending            |
+
+With the SCCM (Configuration Manager) client installed, it also removes
+**ccmcache** content not used for 7 days. This goes through the client's own
+cache manager, not by deleting folders, so SCCM's records stay right. Content
+the client is told to keep stays, and nothing is removed while a restart is
+pending.
 
 - Runs after the profiles, so profiles that are deleted are not counted twice.
 - Without `-Delete` it only reports how much it would free.

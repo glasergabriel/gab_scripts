@@ -946,9 +946,10 @@ An explorer.exe whose owner cannot be read counts as a user.
   -RebootAll and a power cycle (section 6e) do not override this.
 
 User names are replaced by aliases (USER-01, ...) in the debug bundle.
-For the build check add a client line for each Windows 11 version to
-expected_builds.csv by hand (section 7a); Update-ExpectedBuilds.ps1 keeps
-it as it is.
+For the build check Update-ExpectedBuilds.ps1 (1.11.0 or newer) writes a
+client line for each Windows 11 version (23H2, 24H2, 25H2) that has a
+deployed x64 cumulative update in SCCM (section 7a). Other client
+versions (e.g. Windows 10) need a line by hand; it is kept as it is.
 
 
 ------------------------------------------------------------------------------
@@ -1105,8 +1106,13 @@ The build is compared with a baseline for that Windows version:
     lower one). SCCM itself has no build numbers, that is why it reads
     servers. Extra columns kb,released are written for people; the
     column files (update files in the SCCM package source) is used only
-    by -InstallOnly (section 6b). Client lines (os without "Server") are not
-    read from SCCM: the ones already in the file are kept as they are.
+    by -InstallOnly (section 6b). Windows 11 23H2 / 24H2 / 25H2 (since
+    1.11.0) are read the same way, as client lines (os "Windows 11 24H2"):
+    x64 cumulative updates only, ARM64 and Hotpatch skipped. Updates are
+    matched to a version by their title, so Server 2025 and Windows 11
+    24H2 (both build 26100) never take each other's update. A client line
+    already in the file is replaced by the one from SCCM for the same
+    build, else kept as it is (e.g. Windows 10 added by hand).
     Not confirmed yet (since 1.9.0): right after Patch Tuesday no server
     has the new update, so its build cannot be read. The version's line in
     the current file (last month's build, KB and files) is then KEPT and
@@ -1531,6 +1537,11 @@ Server "Skipped (SCCM busy)" or "Deferred (SCCM busy)"
 ------------------------------------------------------------------------------
 14. CHANGE HISTORY
 ------------------------------------------------------------------------------
+  Update-ExpectedBuilds.ps1 1.11.0: Windows 11 23H2 / 24H2 / 25H2 lines
+         from SCCM, like the server lines (x64 cumulative updates; ARM64
+         and Hotpatch skipped). Updates are matched to a Windows version by
+         title, not by build: Server 2025 and Windows 11 24H2 share 26100.
+         A hand-written client line for the same build is replaced.
   2.30.0 Windows 10/11 workstations (section 6h): a workstation (OS name
          without "Server") is never rebooted while a user is logged on
          (owners of explorer.exe over WinRM, else WMI over DCOM), checked

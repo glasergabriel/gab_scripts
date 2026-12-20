@@ -1,12 +1,14 @@
 #Requires -Version 5.1
-# Update-ExpectedBuilds.ps1 - version 1.10.0
+# Update-ExpectedBuilds.ps1 - version 1.11.0
 
 <#
 .SYNOPSIS
     Writes expected_builds.csv for Staged-Reboot.ps1 from SCCM.
 
 .DESCRIPTION
-    For each Windows Server version (2016, 2019, 2022, 2025) the script:
+    For each Windows Server version (2016, 2019, 2022, 2025) and, since
+    1.11.0, each Windows 11 version (23H2, 24H2, 25H2 - workstations) the
+    script:
       1. Asks the SCCM SMS Provider for the newest DEPLOYED cumulative update
          for that version (Preview, Dynamic and .NET updates are skipped).
       2. Asks SCCM which computers report that update as installed.
@@ -98,7 +100,7 @@
     Also shows which reference servers were read.
 
 .NOTES
-    Version 1.10.0. Windows PowerShell 5.1.
+    Version 1.11.0. Windows PowerShell 5.1.
     The "files" column also needs read access to the deployment package
     source share (the paths are checked with Test-Path).
     Needs: read access to the SCCM SMS Provider (WMI/DCOM to SiteServer),
@@ -106,8 +108,12 @@
     registry (TCP 445), or PowerShell remoting (WinRM, TCP 5985) when the
     Remote Registry service is disabled. Run it as the same admin account.
     Windows Server 2012 R2 and older are not covered.
-    Client lines already in the file (os label without "Server", e.g.
-    "Windows 11 24H2,26100.xxxx") are kept as they are, not read from SCCM.
+    Windows 11 lines (os label without "Server", e.g. "Windows 11 24H2") are
+    read from SCCM like the server lines (1.11.0): x64 cumulative updates
+    only (ARM64 and Hotpatch updates are skipped). Server 2025 and Windows 11
+    24H2 share build 26100 but get their own update, matched by the title.
+    A client line in the current file is replaced when SCCM gives a line for
+    that Windows version, else kept as it is (e.g. Windows 10, by hand).
 #>
 [CmdletBinding()]
 param(
@@ -131,22 +137,27 @@ param(
 
 $ErrorActionPreference = 'Continue'
 
-# Windows Server versions covered. Pattern is matched against the SCCM update title.
+# Windows versions covered. Pattern is matched against the SCCM update title.
 # Server 2022 and 2025 CUs are also titled "Microsoft server operating system version 21H2 / 24H2".
+# Windows 11 (1.11.0): labels without "Server" are client lines for Staged-Reboot.ps1;
+# Windows 11 24H2 shares build 26100 with Server 2025, so updates are matched by title, not build.
 $OsMap = @(
     [PSCustomObject]@{ Os = 'Windows Server 2016'; Build = 14393; Pattern = 'Windows Server 2016' }
     [PSCustomObject]@{ Os = 'Windows Server 2019'; Build = 17763; Pattern = 'Windows Server 2019' }
     [PSCustomObject]@{ Os = 'Windows Server 2022'; Build = 20348; Pattern = 'Windows Server 2022|server operating system,? version 21H2' }
     [PSCustomObject]@{ Os = 'Windows Server 2025'; Build = 26100; Pattern = 'Windows Server 2025|server operating system,? version 24H2' }
+    [PSCustomObject]@{ Os = 'Windows 11 23H2'; Build = 22631; Pattern = 'Windows 11,? version 23H2' }
+    [PSCustomObject]@{ Os = 'Windows 11 24H2'; Build = 26100; Pattern = 'Windows 11,? version 24H2' }
+    [PSCustomObject]@{ Os = 'Windows 11 25H2'; Build = 26200; Pattern = 'Windows 11,? version 25H2' }
 )
 
-# Returns the build number (e.g. 17763) an update title belongs to, or 0 when
-# the title is not a Windows Server cumulative update we use.
-function Get-TitleBuild {
+# The $OsMap entry an update title belongs to, or $null when the title is not
+# a cumulative update we use (Preview, .NET, Dynamic, ARM64 and Hotpatch skipped).
+function Get-TitleOs {
     param([string]$Title)
-    if ($Title -notmatch 'Cumulative Update' -or $Title -match 'Preview|\.NET|Dynamic') { return 0 }
-    foreach ($O in $OsMap) { if ($Title -match $O.Pattern) { return $O.Build } }
-    return 0
+    if ($Title -notmatch 'Cumulative Update' -or $Title -match 'Preview|\.NET|Dynamic|arm64|Hotpatch') { return $null }
+    foreach ($O in $OsMap) { if ($Title -match $O.Pattern) { return $O } }
+    return $null
 }
 
 # Most common value; on a tie the lowest one (fail-safe: never pick a build
@@ -168,9 +179,10 @@ function Select-CommonUbr {
 # Pure function.
 function Get-KeptRow {
     param([object[]]$Rows, [string]$Os, [int]$Build, [string]$Kb)
+    $IsClient = $Os -notmatch 'Server'
     foreach ($R in @($Rows)) {
         if ($null -eq $R) { continue }
-        if ("$($R.os)" -notmatch 'Server') { continue }   # client lines are kept anyway
+        if (("$($R.os)" -notmatch 'Server') -ne $IsClient) { continue }   # Server 2025 and Windows 11 24H2 share build 26100
         if ("$($R.build)".Trim() -notmatch '^(?:10\.0\.)?(\d{4,6})\.(\d+)$' -or [int]$Matches[1] -ne $Build) { continue }
         $B = "$($Matches[1]).$($Matches[2])"
         $K = "$($R.kb)".Trim()
@@ -436,12 +448,12 @@ try {
 # ---------------------------------------------------------------------------
 # 2. Per Windows version: newest deployed CU -> compliant servers -> real build
 # ---------------------------------------------------------------------------
-$ServerCu = @($AllCu | Where-Object { (Get-TitleBuild $_.LocalizedDisplayName) -gt 0 })
-Write-Host ("  SCCM has {0} 'Cumulative Update' titles; {1} are Windows Server 2016-2025 ({2} deployed, not expired)." -f
+$ServerCu = @($AllCu | Where-Object { $null -ne (Get-TitleOs $_.LocalizedDisplayName) })
+Write-Host ("  SCCM has {0} 'Cumulative Update' titles; {1} are Windows Server 2016-2025 or Windows 11 x64 ({2} deployed, not expired)." -f
     $AllCu.Count, $ServerCu.Count, @($ServerCu | Where-Object { $_.IsDeployed -and -not $_.IsExpired }).Count)
 if ($ServerCu.Count -eq 0 -and $AllCu.Count -gt 0) {
     # Title format not recognised - show some titles so the pattern can be fixed.
-    Write-Host "  No title matched a Windows Server version. Newest 'Cumulative Update' titles in SCCM:" -ForegroundColor Yellow
+    Write-Host "  No title matched a Windows version. Newest 'Cumulative Update' titles in SCCM:" -ForegroundColor Yellow
     $AllCu | Sort-Object { $_.DatePosted } -Descending | Select-Object -First 10 |
         ForEach-Object { Write-Host "    $($_.LocalizedDisplayName)" }
 }
@@ -473,7 +485,7 @@ function Add-Unconfirmed {
 }
 foreach ($O in $OsMap) {
     # WMI datetime strings sort correctly as text.
-    $ForOs = @($ServerCu | Where-Object { (Get-TitleBuild $_.LocalizedDisplayName) -eq $O.Build -and -not $_.IsExpired } |
+    $ForOs = @($ServerCu | Where-Object { (Get-TitleOs $_.LocalizedDisplayName).Os -eq $O.Os -and -not $_.IsExpired } |
         Sort-Object { $_.DatePosted } -Descending)
     $Cu = if ($IncludeNotDeployed) { $ForOs | Select-Object -First 1 } else { $ForOs | Where-Object { $_.IsDeployed } | Select-Object -First 1 }
     if (-not $Cu) {
@@ -573,12 +585,18 @@ if ($Confirmed -eq 0) {
     Write-Host "No build confirmed - $OutputPath not changed." -ForegroundColor Red
     exit 1
 }
-# Client rows (os label without "Server", e.g. "Windows 11 24H2") are not
-# covered here - they are kept as they are, so a hand-added line survives.
+# Client rows (os label without "Server") of the current file: replaced when
+# this run has a client line for the same Windows build, else kept as they
+# are (a hand-added line, e.g. Windows 10, survives).
 $Kept = @()
 if (Test-Path -LiteralPath $OutputPath) {
-    $Kept = @(Import-Csv -LiteralPath $OutputPath | Where-Object { "$($_.os)".Trim() -and "$($_.os)" -notmatch 'Server' })
-    foreach ($K in $Kept) { Write-Host "  $($K.os): $($K.build) - client line kept from the current file (not checked against SCCM)" }
+    $ClientBuilds = @($Rows | Where-Object { "$($_.os)" -notmatch 'Server' } | ForEach-Object { ("$($_.build)" -split '\.')[0] })
+    foreach ($K in @(Import-Csv -LiteralPath $OutputPath | Where-Object { "$($_.os)".Trim() -and "$($_.os)" -notmatch 'Server' })) {
+        $KBuild = ("$($K.build)".Trim() -replace '^10\.0\.', '' -split '\.')[0]
+        if ($ClientBuilds -contains $KBuild) { Write-Host "  $($K.os): $($K.build) - client line of the current file replaced by the line from SCCM"; continue }
+        $Kept += $K
+        Write-Host "  $($K.os): $($K.build) - client line kept from the current file (no Windows 11 update for it in SCCM)"
+    }
 }
 # files is quoted: a share path may contain a comma
 $Lines = @('os,build,kb,released,files') + @(@($Rows) + $Kept | ForEach-Object { "$($_.os),$($_.build),$($_.kb),$($_.released),`"$("$($_.files)".Replace('"', ''))`"" })

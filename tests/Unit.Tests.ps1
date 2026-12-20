@@ -472,6 +472,13 @@ function Invoke-Wql { param($Ns, $Query)
         [pscustomobject]@{ CI_ID = 16; ArticleID = '5143581'; LocalizedDisplayName = '2026-12 Cumulative Update for Windows Server 2016 for x64-based Systems (KB5143581)'; DatePosted = $D; IsDeployed = $true; IsExpired = $false }
         [pscustomobject]@{ CI_ID = 19; ArticleID = '5143582'; LocalizedDisplayName = '2026-12 Cumulative Update for Windows Server 2019 for x64-based Systems (KB5143582)'; DatePosted = $D; IsDeployed = $true; IsExpired = $false }
         [pscustomobject]@{ CI_ID = 22; ArticleID = '5143584'; LocalizedDisplayName = '2026-12 Cumulative Update for Microsoft server operating system version 21H2 for x64-based Systems (KB5143584)'; DatePosted = $D; IsDeployed = $true; IsExpired = $false }
+        if ($env:T_UEB_W11) {
+            # Server 2025 and Windows 11 24H2 share build 26100: each must get its own update
+            [pscustomobject]@{ CI_ID = 25; ArticleID = '5143580'; LocalizedDisplayName = '2026-12 Cumulative Update for Microsoft server operating system version 24H2 for x64-based Systems (KB5143580) (26100.34034)'; DatePosted = $D; IsDeployed = $true; IsExpired = $false }
+            [pscustomobject]@{ CI_ID = 26; ArticleID = '5143590'; LocalizedDisplayName = '2026-12 Cumulative Update for Windows 11 Version 24H2 for x64-based Systems (KB5143590) (26100.31000)'; DatePosted = $D; IsDeployed = $true; IsExpired = $false }
+            [pscustomobject]@{ CI_ID = 27; ArticleID = '5143591'; LocalizedDisplayName = '2026-12 Cumulative Update for Windows 11 Version 24H2 for arm64-based Systems (KB5143591) (26100.31001)'; DatePosted = '20261211000000.000000+000'; IsDeployed = $true; IsExpired = $false }
+            [pscustomobject]@{ CI_ID = 28; ArticleID = '5143592'; LocalizedDisplayName = '2026-12 Hotpatch Cumulative Update for Windows 11 Version 24H2 for x64-based Systems (KB5143592) (26100.31002)'; DatePosted = '20261211000000.000000+000'; IsDeployed = $true; IsExpired = $false }
+        }
     )
 }
 function Get-UpdateFiles { param($Namespace, $CiId) $P = [Environment]::GetEnvironmentVariable("T_UEB_CAB$CiId"); [pscustomobject]@{ Paths = @(if ($P) { $P }); Notes = @('test') } }
@@ -513,6 +520,30 @@ Assert-That ($R.Out -notmatch 'NOT CONFIRMED YET' -and $R.Out -match 'confirmed 
 [IO.File]::WriteAllText($Csv, $PrevText)
 $R = Invoke-Ueb $Csv 'none'
 Assert-That ($R.Code -eq 1 -and [IO.File]::ReadAllText($Csv) -eq $PrevText) 'nothing confirmed, only old lines: file unchanged, exit 1' "exit $($R.Code)"
+
+Write-Host '=== Update-ExpectedBuilds: Windows 11 lines from SCCM (1.11.0)'
+& {
+    . $Ueb
+    Assert-That ((Get-TitleOs '2026-12 Cumulative Update for Windows 11 Version 24H2 for x64-based Systems (KB5143590) (26100.31000)').Os -eq 'Windows 11 24H2') 'Windows 11 24H2 title: the client version'
+    Assert-That ((Get-TitleOs '2026-12 Cumulative Update for Microsoft server operating system version 24H2 for x64-based Systems (KB5143580) (26100.34034)').Os -eq 'Windows Server 2025') 'server 24H2 title: Server 2025, not Windows 11'
+    Assert-That ((Get-TitleOs '2026-12 Cumulative Update for Windows 11, version 25H2 for x64-based Systems (KB1)').Os -eq 'Windows 11 25H2' -and (Get-TitleOs 'Cumulative Update for Windows 11 Version 23H2 for x64-based Systems (KB1)').Os -eq 'Windows 11 23H2') 'Windows 11 23H2 and 25H2 titles'
+    Assert-That ($null -eq (Get-TitleOs '2026-12 Cumulative Update for Windows 11 Version 24H2 for arm64-based Systems (KB1)')) 'ARM64 update: skipped'
+    Assert-That ($null -eq (Get-TitleOs '2026-12 Hotpatch Cumulative Update for Windows 11 Version 24H2 for x64-based Systems (KB1)')) 'Hotpatch update: skipped'
+    $Prev = @(
+        [pscustomobject]@{ os = 'Windows Server 2025'; build = '26100.33000'; kb = 'KB5140005'; released = ''; files = '' }
+        [pscustomobject]@{ os = 'Windows 11 24H2'; build = '26100.30000'; kb = ''; released = ''; files = '' }
+    )
+    $K = Get-KeptRow -Rows $Prev -Os 'Windows 11 24H2' -Build 26100 -Kb 'KB1'
+    Assert-That ($K -and $K.Row.build -eq '26100.30000' -and $K.Row.os -eq 'Windows 11 24H2') 'a Windows 11 version keeps the client line, never the Server 2025 one' "$($K.Row.os) $($K.Row.build)"
+}
+$env:T_UEB_W11 = '1'
+try { [IO.File]::WriteAllText($Csv, $PrevText); $R = Invoke-Ueb $Csv } finally { $env:T_UEB_W11 = '' }
+$New = @(Import-Csv -LiteralPath $Csv)
+$W11 = @($New | Where-Object { $_.os -eq 'Windows 11 24H2' })
+$S25 = @($New | Where-Object { $_.os -eq 'Windows Server 2025' })
+Assert-That ($W11.Count -eq 1 -and $W11[0].build -eq '26100.31000' -and $W11[0].kb -eq 'KB5143590') 'Windows 11 24H2 line written from SCCM (x64 update), the hand-written line replaced' (($W11 | ForEach-Object { "$($_.build) $($_.kb)" }) -join '; ')
+Assert-That ($S25.Count -eq 1 -and $S25[0].build -eq '26100.34034' -and $S25[0].kb -eq 'KB5143580') 'Server 2025 line from its own update' (($S25 | ForEach-Object { "$($_.build) $($_.kb)" }) -join '; ')
+Assert-That ($R.Out -notmatch 'client line kept from the current file') 'the replaced client line is not kept as well' $R.Out
 
 Write-Host '=== Update-ExpectedBuilds: build from the update file (real .cab files, makecab + expand)'
 & {

@@ -4,6 +4,10 @@ Newest first. The version is the date and time of the InfraPortal commit it
 was built from. Each version has a tag (infraportal-v<version>) and a
 release with the script attached.
 
+## 2026.12.20.0911 (commit 41eb4ef)
+
+- Windows Update: engine 2.30.0 (workstations never rebooted with a user logged on)
+
 ## 2026.12.20.0853 (commit 071b514)
 
 - Docs: Windows Update workstation logged-on design (approved, not built)

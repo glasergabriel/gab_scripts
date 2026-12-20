@@ -1,0 +1,341 @@
+#Requires -Version 5.1
+# Get-SccmClientStatus.ps1 - version 1.0.0
+
+<#
+.SYNOPSIS
+    Read-only check of the SCCM client on computers whose updates fail.
+
+.DESCRIPTION
+    Changes nothing. For each computer (from a waves CSV or -ComputerName):
+
+    On the computer (Invoke-Command over WinRM, as you):
+      SCCM client version and management point; the services ccmexec,
+      wuauserv, bits, dosvc and TrustedInstaller; when the last software
+      update scan finished; the WSUS server from policy; free space on C:;
+      CBS RebootPending; every update the SCCM client lists, with its state
+      and error code; the last 3 error lines of UpdatesHandler.log,
+      WUAHandler.log, UpdatesDeployment.log, DataTransferService.log,
+      CAS.log and CBS.log.
+
+    On the SCCM site server (WMI, like Update-ExpectedBuilds.ps1):
+      in SCCM and active, client version, the client health check result,
+      the last policy request and, with -Kb, that update's status with its
+      last error code (x64 updates only; ARM64 and Hotpatch are skipped).
+
+    Writes sccm_client_check.csv and sccm_site_check.csv to -OutputDir,
+    prints a short table and shows both in Out-GridView. The files hold
+    real computer names: check them before you send them anywhere.
+
+.PARAMETER CsvPath
+    A waves CSV of Staged-Reboot.ps1 (column servername). Lines whose name
+    starts with # are skipped.
+
+.PARAMETER ComputerName
+    Computers to check, instead of or as well as -CsvPath.
+
+.PARAMETER Kb
+    KB number ("5143579" or "KB5143579") whose SCCM status to read for each
+    computer. Without it the site check reads only client health.
+
+.PARAMETER SiteServer
+    SCCM site server. Default: SiteServer from Staged-Reboot.settings.psd1
+    next to this script. Without one the site check is skipped.
+
+.PARAMETER SiteCode
+    SCCM site code. Default: read from the SMS Provider.
+
+.PARAMETER OutputDir
+    Folder for the two CSV files. Default: the folder of this script.
+
+.PARAMETER NoGridView
+    Do not open Out-GridView.
+
+.EXAMPLE
+    .\Get-SccmClientStatus.ps1 -CsvPath .\workstation_waves.csv -Kb 5143579
+
+.EXAMPLE
+    .\Get-SccmClientStatus.ps1 -ComputerName pc-01, pc-02
+
+.NOTES
+    Version 1.0.0. Windows PowerShell 5.1. Needs local admin on the
+    computers (WinRM) and read access to the SCCM SMS Provider.
+    Exit codes: 0 = done (computers that did not answer are warnings and
+    rows of the CSV), 2 = no computers, a bad CSV or a bad -Kb.
+#>
+[CmdletBinding()]
+param(
+    [string]$CsvPath,
+    [string[]]$ComputerName,
+    [string]$Kb,
+    [string]$SiteServer,
+    [string]$SiteCode,
+    [string]$OutputDir,
+    [switch]$NoGridView
+)
+
+# "<![LOG[msg]LOG]!><time="09:30:12.345-120" date="12-20-2026" ..." -> "12-20-2026 09:30:12 msg".
+# Any other line is returned as it is.
+function ConvertFrom-CmLogLine {
+    param([string]$Line)
+    if ($Line -match '<!\[LOG\[(.*?)\]LOG\]!><time="(\d+:\d+:\d+)[^"]*" date="([\d-]+)"') {
+        return "$($Matches[3]) $($Matches[2]) $($Matches[1])"
+    }
+    return $Line
+}
+
+# The last $Count error lines of a log, joined with " || " (a 0x00000000
+# result is not an error). '(no log)' when the file is not there.
+function Get-LogErrors {
+    param([string]$Path, [int]$Count = 3)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return '(no log)' }
+    $Hits = @(Get-Content -LiteralPath $Path -Tail 3000 -ErrorAction SilentlyContinue |
+        Where-Object { $_ -match 'error|fail|0x8[0-9A-Fa-f]{7}' -and $_ -notmatch '0x00000000' } |
+        Select-Object -Last $Count)
+    return (@($Hits | ForEach-Object { ConvertFrom-CmLogLine $_ }) -join ' || ')
+}
+
+# An error code as 8 hex digits (0x80010002), also when WMI gives it as a
+# negative Int32. '' for none.
+function Format-HexCode {
+    param($Code)
+    if ($null -eq $Code -or "$Code" -eq '') { return '' }
+    $N = [int64]$Code
+    if ($N -lt 0) { $N += 4294967296 }
+    return ('0x{0:X8}' -f $N)
+}
+
+# One update of the SCCM client: "KB5143579 Error 0x80010002" (the code only when not 0).
+function Format-ClientUpdate {
+    param([string]$ArticleID, [int]$State, $ErrorCode)
+    $Names = 'None', 'Available', 'Submitted', 'Detecting', 'PreDownload', 'Downloading', 'WaitInstall', 'Installing',
+             'PendingSoftReboot', 'PendingHardReboot', 'WaitReboot', 'Verifying', 'InstallComplete', 'Error',
+             'WaitServiceWindow', 'WaitUserLogon', 'WaitUserLogoff', 'WaitJobUserLogon', 'WaitUserReconnect',
+             'PendingUserLogoff', 'PendingUpdate', 'WaitingRetry', 'WaitPresModeOff', 'WaitForOrchestration'
+    $Name = "State$State"
+    if ($State -ge 0 -and $State -lt $Names.Count) { $Name = $Names[$State] }
+    $Text = "KB$ArticleID $Name"
+    if ($ErrorCode -and [int64]$ErrorCode -ne 0) { $Text += ' ' + (Format-HexCode $ErrorCode) }
+    return $Text
+}
+
+# A WMI date of the SMS Provider (20261220093000.000000+000) as local
+# "yyyy-MM-dd HH:mm". '' when empty or not a date.
+function ConvertFrom-DmtfDate {
+    param([string]$Value)
+    if (-not $Value) { return '' }
+    try { return ([Management.ManagementDateTimeConverter]::ToDateTime($Value)).ToString('yyyy-MM-dd HH:mm') }
+    catch { return '' }
+}
+
+# Runs ON the computer (sent with Invoke-Command). Reads only; never throws.
+function Get-LocalSccmStatus {
+    function Get-Cim {
+        param([string]$Namespace, [string]$Class, [string]$Filter)
+        try {
+            if ($Filter) { return @(Get-CimInstance -Namespace $Namespace -ClassName $Class -Filter $Filter -ErrorAction Stop) }
+            return @(Get-CimInstance -Namespace $Namespace -ClassName $Class -ErrorAction Stop)
+        } catch { return @() }
+    }
+    $Logs     = Join-Path $env:windir 'CCM\Logs'
+    $Updates  = @(Get-Cim 'root\ccm\clientsdk' 'CCM_SoftwareUpdate')
+    $Scan     = @(Get-Cim 'root\ccm\scanagent' 'CCM_ScanUpdateSourceHistory') | Sort-Object LastCompletionTime -Descending | Select-Object -First 1
+    $Client   = @(Get-Cim 'root\ccm' 'SMS_Client') | Select-Object -First 1
+    $Mp       = @(Get-Cim 'root\ccm' 'SMS_Authority') | Select-Object -First 1
+    $Disk     = @(Get-Cim 'root\cimv2' 'Win32_LogicalDisk' "DeviceID='C:'") | Select-Object -First 1
+    $Wu       = Get-ItemProperty -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate' -ErrorAction SilentlyContinue
+    $Services = foreach ($Name in 'ccmexec', 'wuauserv', 'bits', 'dosvc', 'TrustedInstaller') {
+        $S = Get-Service -Name $Name -ErrorAction SilentlyContinue
+        if ($S) { "$Name=$($S.Status)" } else { "$Name=missing" }
+    }
+    $LastScan = ''
+    if ($Scan -and $Scan.LastCompletionTime) { $LastScan = ([datetime]$Scan.LastCompletionTime).ToString('yyyy-MM-dd HH:mm') }
+    $FreeGB = ''
+    if ($Disk) { $FreeGB = [math]::Round($Disk.FreeSpace / 1GB, 1) }
+    $UpdateText = @($Updates | ForEach-Object { Format-ClientUpdate $_.ArticleID ([int]$_.EvaluationState) $_.ErrorCode }) -join ', '
+    if ($Client -and $Updates.Count -eq 0) { $UpdateText = 'no missing updates' }
+    [pscustomobject]@{
+        Computer          = $env:COMPUTERNAME
+        ClientVersion     = $Client.ClientVersion
+        ManagementPoint   = $Mp.CurrentManagementPoint
+        Services          = $Services -join ' '
+        LastScan          = $LastScan
+        WsusServer        = $Wu.WUServer
+        FreeGB            = $FreeGB
+        CbsRebootPending  = Test-Path -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending'
+        Updates           = $UpdateText
+        UpdatesHandler    = Get-LogErrors (Join-Path $Logs 'UpdatesHandler.log')
+        WUAHandler        = Get-LogErrors (Join-Path $Logs 'WUAHandler.log')
+        UpdatesDeployment = Get-LogErrors (Join-Path $Logs 'UpdatesDeployment.log')
+        Download          = Get-LogErrors (Join-Path $Logs 'DataTransferService.log')
+        CAS               = Get-LogErrors (Join-Path $Logs 'CAS.log')
+        CBS               = Get-LogErrors (Join-Path $env:windir 'Logs\CBS\CBS.log')
+        Note              = ''
+    }
+}
+
+# The script block sent to the computers: the helpers above plus the call.
+function New-RemoteBlock {
+    $Text = foreach ($F in 'ConvertFrom-CmLogLine', 'Get-LogErrors', 'Format-HexCode', 'Format-ClientUpdate', 'Get-LocalSccmStatus') {
+        "function $F {`r`n$((Get-Item -LiteralPath "function:$F").Definition)`r`n}"
+    }
+    return [scriptblock]::Create(((@($Text) + 'Get-LocalSccmStatus') -join "`r`n"))
+}
+
+# Client health and the -Kb status of each computer, from the SMS Provider.
+function Get-SiteSccmStatus {
+    param([string]$SiteServer, [string]$SiteCode, [string[]]$Computers, [string]$Kb)
+    $Scopes = @{}
+    # Like Update-ExpectedBuilds.ps1: English titles (LocaleID MS\409), whatever the server's language.
+    $Wql = {
+        param([string]$Namespace, [string]$Query)
+        $Scope = $Scopes[$Namespace]
+        if (-not $Scope) {
+            $Scope = New-Object Management.ManagementScope("\\$SiteServer\$Namespace")
+            $Scope.Connect()
+            $Scopes[$Namespace] = $Scope
+        }
+        $Context = New-Object Management.ManagementNamedValueCollection
+        $Context.Add('LocaleID', 'MS\409')
+        $Options = New-Object Management.EnumerationOptions
+        $Options.Context = $Context
+        $Searcher = New-Object Management.ManagementObjectSearcher($Scope, (New-Object Management.ObjectQuery($Query)), $Options)
+        try { foreach ($Item in $Searcher.Get()) { $Item } } finally { $Searcher.Dispose() }
+    }
+    if (-not $SiteCode) {
+        $Loc = @(& $Wql 'root\sms' 'SELECT * FROM SMS_ProviderLocation') | Where-Object { $_.ProviderForLocalSite } | Select-Object -First 1
+        if (-not $Loc) { throw "no SMS Provider for the local site on $SiteServer - pass -SiteCode" }
+        $SiteCode = $Loc.SiteCode
+    }
+    $Ns = "root\sms\site_$SiteCode"
+    $Ci = @()
+    if ($Kb) {
+        $Ci = @(& $Wql $Ns "SELECT CI_ID, LocalizedDisplayName FROM SMS_SoftwareUpdate WHERE ArticleID = '$Kb'" |
+            Where-Object { $_.LocalizedDisplayName -match 'x64' -and $_.LocalizedDisplayName -notmatch 'arm64|Hotpatch' })
+        if ($Ci.Count -eq 0) { Write-Warning "KB$Kb`: no x64 update with that number in SCCM" }
+    }
+    $Health = @{ 1 = 'Not yet evaluated'; 2 = 'Not applicable'; 3 = 'Evaluation failed'; 4 = 'Remediation failed'; 5 = 'Dependency failed'; 6 = 'Remediated'; 7 = 'Passed' }
+    $Status = 'Unknown', 'Not required', 'Required (missing)', 'Installed'
+    foreach ($C in $Computers) {
+        $Short = ($C -split '\.')[0]
+        $R = $null; $HealthText = ''; $LastEval = ''; $LastPolicy = ''; $KbText = ''; $Note = ''
+        try {
+            $R = @(& $Wql $Ns "SELECT ResourceID, Active, Client, ClientVersion FROM SMS_R_System WHERE Name = '$Short'") | Select-Object -First 1
+            if (-not $R) { $Note = 'not in SCCM' }
+            else {
+                $H = @(& $Wql $Ns "SELECT * FROM SMS_G_System_CH_ClientSummary WHERE ResourceID = $($R.ResourceID)") | Select-Object -First 1
+                if ($H) {
+                    $HealthText = "$($H.LastHealthEvaluationResult)"
+                    if ($Health.ContainsKey([int]$H.LastHealthEvaluationResult)) { $HealthText = $Health[[int]$H.LastHealthEvaluationResult] }
+                    $LastEval   = ConvertFrom-DmtfDate $H.LastHealthEvaluation
+                    $LastPolicy = ConvertFrom-DmtfDate $H.LastPolicyRequest
+                }
+                $Parts = foreach ($I in $Ci) {
+                    $U = @(& $Wql $Ns "SELECT * FROM SMS_UpdateComplianceStatus WHERE CI_ID = $($I.CI_ID) AND MachineID = $($R.ResourceID)") | Select-Object -First 1
+                    if (-not $U) { 'no status'; continue }
+                    $Text = 'Unknown'
+                    if ([int]$U.Status -ge 0 -and [int]$U.Status -lt $Status.Count) { $Text = $Status[[int]$U.Status] }
+                    if ($U.LastErrorCode -and [int64]$U.LastErrorCode -ne 0) { $Text += ' ' + (Format-HexCode $U.LastErrorCode) }
+                    if ($U.LastEnforcementMessageID) { $Text += " (enforcement message $($U.LastEnforcementMessageID))" }
+                    $Checked = ConvertFrom-DmtfDate $U.LastStatusCheckTime
+                    if ($Checked) { $Text += ", checked $Checked" }
+                    $Text
+                }
+                $KbText = @($Parts) -join '; '
+            }
+        } catch { $Note = "SCCM query failed: $($_.Exception.Message)" }
+        [pscustomobject]@{
+            Computer          = $Short
+            InSccm            = [bool]$R
+            Active            = $R.Active
+            ClientVersion     = $R.ClientVersion
+            ClientHealth      = $HealthText
+            LastHealthEval    = $LastEval
+            LastPolicyRequest = $LastPolicy
+            KbStatus          = $KbText
+            Note              = $Note
+        }
+    }
+}
+
+# Dot-sourced (for testing the functions): stop here.
+if ($MyInvocation.InvocationName -eq '.') { return }
+
+$Here = Split-Path -Parent $MyInvocation.MyCommand.Path
+if (-not $OutputDir) { $OutputDir = $Here }
+
+$Kb = ("$Kb" -replace '^\s*KB', '').Trim()
+if ($Kb -and $Kb -notmatch '^\d{6,8}$') { Write-Host "ERROR: -Kb '$Kb' is not a KB number (e.g. 5143579)." -ForegroundColor Red; exit 2 }
+
+$Names = @()
+if ($ComputerName) { $Names += @($ComputerName) }
+if ($CsvPath) {
+    if (-not (Test-Path -LiteralPath $CsvPath -PathType Leaf)) { Write-Host "ERROR: CSV $CsvPath not found." -ForegroundColor Red; exit 2 }
+    $Rows = @(Import-Csv -LiteralPath $CsvPath)
+    if ($Rows.Count -gt 0 -and @($Rows[0].PSObject.Properties.Name) -notcontains 'servername') {
+        Write-Host "ERROR: $CsvPath has no column servername (the waves CSV of Staged-Reboot.ps1)." -ForegroundColor Red; exit 2
+    }
+    $Names += @($Rows | ForEach-Object { "$($_.servername)".Trim() } | Where-Object { $_ -and $_ -notmatch '^#' })
+}
+$Names = @($Names | Where-Object { $_ } | Sort-Object -Unique)
+$Bad = @($Names | Where-Object { $_ -notmatch '^[A-Za-z0-9._-]+$' })
+foreach ($B in $Bad) { Write-Warning "skipped '$B': not a computer name" }
+$Names = @($Names | Where-Object { $Bad -notcontains $_ })
+if ($Names.Count -eq 0) { Write-Host 'ERROR: no computers - give -CsvPath <waves CSV> or -ComputerName.' -ForegroundColor Red; exit 2 }
+
+if (-not $SiteServer) {
+    $SettingsPath = Join-Path $Here 'Staged-Reboot.settings.psd1'
+    if (Test-Path -LiteralPath $SettingsPath -PathType Leaf) {
+        try { $SiteServer = [string](Import-PowerShellDataFile -LiteralPath $SettingsPath -ErrorAction Stop).SiteServer }
+        catch { Write-Warning "settings file $SettingsPath could not be read: $($_.Exception.Message)" }
+    }
+}
+
+# 1. On each computer
+Write-Host "Checking the SCCM client on $($Names.Count) computer(s)..."
+$Failed = $null
+# Same columns on every row (Export-Csv takes them from the first row)
+$Columns = 'Computer', 'ClientVersion', 'ManagementPoint', 'Services', 'LastScan', 'WsusServer', 'FreeGB', 'CbsRebootPending', 'Updates',
+           'UpdatesHandler', 'WUAHandler', 'UpdatesDeployment', 'Download', 'CAS', 'CBS', 'Note'
+$Client = @(Invoke-Command -ComputerName $Names -ScriptBlock (New-RemoteBlock) -ErrorAction SilentlyContinue -ErrorVariable Failed |
+    Select-Object -Property $Columns)
+foreach ($F in @($Failed)) { if ($F) { Write-Warning $F.Exception.Message } }
+$Answered = @($Client | ForEach-Object { "$($_.Computer)".ToUpper() })
+$Answers  = $Client.Count
+foreach ($N in $Names) {
+    if ($Answered -notcontains ($N -split '\.')[0].ToUpper()) {
+        $Client += [pscustomobject]@{ Computer = $N; Note = 'no answer over WinRM (see the warnings)' } | Select-Object -Property $Columns
+    }
+}
+Write-Host "$Answers of $($Names.Count) computer(s) answered."
+
+# 2. On the SCCM site server
+$Site = @()
+if ($SiteServer) {
+    Write-Host "Reading SCCM on $SiteServer..."
+    try { $Site = @(Get-SiteSccmStatus -SiteServer $SiteServer -SiteCode $SiteCode -Computers $Names -Kb $Kb) }
+    catch { Write-Warning "SCCM site check failed: $($_.Exception.Message)" }
+} else {
+    Write-Warning 'No SCCM site server (-SiteServer, or SiteServer in Staged-Reboot.settings.psd1): site check skipped.'
+}
+
+# 3. Files, a short table, the grids
+if (-not (Test-Path -LiteralPath $OutputDir)) { $null = New-Item -ItemType Directory -Path $OutputDir -Force }
+$ClientCsv = Join-Path $OutputDir 'sccm_client_check.csv'
+$SiteCsv   = Join-Path $OutputDir 'sccm_site_check.csv'
+$Client = @($Client | Sort-Object Computer)
+$Client | Export-Csv -LiteralPath $ClientCsv -NoTypeInformation -Encoding UTF8
+Write-Host "Written: $ClientCsv"
+if ($Site.Count -gt 0) {
+    $Site | Export-Csv -LiteralPath $SiteCsv -NoTypeInformation -Encoding UTF8
+    Write-Host "Written: $SiteCsv"
+}
+$Client | Format-Table Computer, ClientVersion, LastScan, FreeGB, Updates, Note -AutoSize | Out-String -Width 300 | Write-Host
+if ($Site.Count -gt 0) { $Site | Format-Table Computer, InSccm, Active, ClientHealth, LastPolicyRequest, KbStatus, Note -AutoSize | Out-String -Width 300 | Write-Host }
+Write-Host 'The CSV files hold real computer names: check them before you send them anywhere.' -ForegroundColor Yellow
+if (-not $NoGridView) {
+    try {
+        $Client | Out-GridView -Title 'SCCM client - on each computer'
+        if ($Site.Count -gt 0) { $Site | Out-GridView -Title 'SCCM site - client health and update status' }
+    } catch { Write-Warning "Out-GridView not available: $($_.Exception.Message)" }
+}
+exit 0

@@ -86,6 +86,9 @@ required)" with the log line "no Windows Update reboot pending
                              is reported BEHIND.
   Update-ExpectedBuilds.ps1  Writes expected_builds.csv from SCCM (7a),
                              with the update files for -InstallOnly (6b).
+  Get-SccmClientStatus.ps1   Read-only check of the SCCM client on the
+                             computers of a waves CSV whose updates fail
+                             (section 6h). Changes nothing.
   Install-StagedRebootTask.ps1
                              Sets up a gMSA and a scheduled task that runs
                              the script as that account (section 6a).
@@ -951,6 +954,21 @@ client line for each Windows 11 version (23H2, 24H2, 25H2) that has a
 deployed x64 cumulative update in SCCM (section 7a). Other client
 versions (e.g. Windows 10) need a line by hand; it is kept as it is.
 
+SCCM errors on the workstations (the SccmBefore column, e.g. "KB5143579
+Error 0x80010002"): Get-SccmClientStatus.ps1 reads, without changing
+anything, the SCCM client of every computer of a waves CSV over WinRM
+(client version, management point, services, last update scan, WSUS
+server, free space on C:, each update's state and error code, the last
+error lines of UpdatesHandler, WUAHandler, UpdatesDeployment,
+DataTransferService, CAS and CBS.log) and, from the SCCM site server of
+the settings file, client health and one update's status per computer:
+
+  .\Get-SccmClientStatus.ps1 -CsvPath .\workstation_waves.csv -Kb 5143579
+
+It writes sccm_client_check.csv and sccm_site_check.csv next to the script
+(-OutputDir to change) and shows both in Out-GridView (-NoGridView to
+skip). The files hold real computer names.
+
 
 ------------------------------------------------------------------------------
 7. WHAT HAPPENS IN EACH WAVE TYPE
@@ -1537,6 +1555,8 @@ Server "Skipped (SCCM busy)" or "Deferred (SCCM busy)"
 ------------------------------------------------------------------------------
 14. CHANGE HISTORY
 ------------------------------------------------------------------------------
+  Get-SccmClientStatus.ps1 1.0.0: read-only SCCM client check of the
+         computers of a waves CSV (section 6h).
   Update-ExpectedBuilds.ps1 1.11.0: Windows 11 23H2 / 24H2 / 25H2 lines
          from SCCM, like the server lines (x64 cumulative updates; ARM64
          and Hotpatch skipped). Updates are matched to a Windows version by

@@ -994,6 +994,54 @@ $Cl = Format-CommandLine $B
 Assert-That ($Cl -eq "Staged-Reboot.ps1 -CsvPath .\msite_waves.appl.csv -Live -PowerCycle web-01,web-02 -OutputDir 'C:\My Logs\it''s' -RebootTimeoutMinutes 45 -SqlCredential <credential> -RebootAll:`$false") 'parameters as typed: switches, lists, quoted spaces, no credential' $Cl
 Assert-That ((Format-CommandLine ([ordered]@{})) -eq 'Staged-Reboot.ps1') 'no parameters: the script name alone' (Format-CommandLine ([ordered]@{}))
 
+Write-Host '=== Get-SccmClientStatus.ps1 (1.0.0)'
+$SccmScript = Join-Path (Split-Path -Path $PSScriptRoot -Parent) 'Get-SccmClientStatus.ps1'
+. ([scriptblock]::Create((Get-FunctionText 'ConvertFrom-CmLogLine', 'Get-LogErrors', 'Format-HexCode', 'Format-ClientUpdate', 'ConvertFrom-DmtfDate', 'Get-LocalSccmStatus', 'New-RemoteBlock' -Path $SccmScript)))
+$Line = '<![LOG[Update (Site_X/SUM_abc) failed with 0x80010002]LOG]!><time="09:30:12.345-120" date="12-20-2026" component="UpdatesHandler" context="" type="3" thread="1" file="x.cpp:1">'
+Assert-That ((ConvertFrom-CmLogLine $Line) -eq '12-20-2026 09:30:12 Update (Site_X/SUM_abc) failed with 0x80010002') 'SCCM log line: date, time and message' (ConvertFrom-CmLogLine $Line)
+Assert-That ((ConvertFrom-CmLogLine 'plain line') -eq 'plain line') 'other log line: kept as it is'
+$SccmDir = New-TestDir 'sccm'
+$Log = Join-Path $SccmDir 'UpdatesHandler.log'
+[IO.File]::WriteAllLines($Log, [string[]]@(
+    '<![LOG[Job started]LOG]!><time="09:00:00.000-120" date="12-20-2026" component="a">'
+    '<![LOG[old failure 1]LOG]!><time="09:01:00.000-120" date="12-20-2026" component="a">'
+    '<![LOG[ErrorCode = 0x00000000]LOG]!><time="09:02:00.000-120" date="12-20-2026" component="a">'
+    '<![LOG[Download failed 0x80D02002]LOG]!><time="09:03:00.000-120" date="12-20-2026" component="a">'
+    '<![LOG[Install error 0x80010002]LOG]!><time="09:04:00.000-120" date="12-20-2026" component="a">'
+    '<![LOG[Scan failed]LOG]!><time="09:05:00.000-120" date="12-20-2026" component="a">'
+    '<![LOG[Done]LOG]!><time="09:06:00.000-120" date="12-20-2026" component="a">'))
+$E = Get-LogErrors $Log
+Assert-That ($E -eq '12-20-2026 09:03:00 Download failed 0x80D02002 || 12-20-2026 09:04:00 Install error 0x80010002 || 12-20-2026 09:05:00 Scan failed') 'log: the last 3 error lines, a 0x00000000 result is not an error' $E
+Assert-That ((Get-LogErrors (Join-Path $SccmDir 'none.log')) -eq '(no log)') 'missing log: (no log)'
+Assert-That ((Format-HexCode -2147418110) -eq '0x80010002' -and (Format-HexCode ([uint32]2147942403)) -eq '0x80070003' -and (Format-HexCode 0) -eq '0x00000000' -and (Format-HexCode $null) -eq '') 'error codes as 8-digit hex (negative, unsigned, 0, none)'
+Assert-That ((Format-ClientUpdate '5143579' 13 ([uint32]2147549186)) -eq 'KB5143579 Error 0x80010002' -and (Format-ClientUpdate '5137282' 8 0) -eq 'KB5137282 PendingSoftReboot' -and (Format-ClientUpdate '1' 99 0) -eq 'KB1 State99') 'client update: KB, state name, error code only when not 0'
+Assert-That ((ConvertFrom-DmtfDate '20261220093000.000000+000') -match '^2026-12-2\d \d\d:\d\d$' -and (ConvertFrom-DmtfDate '') -eq '' -and (ConvertFrom-DmtfDate 'garbage') -eq '') 'SCCM date: yyyy-MM-dd HH:mm, empty or bad: empty'
+$S = Get-LocalSccmStatus
+Assert-That ($S.Computer -eq $env:COMPUTERNAME -and -not $S.ClientVersion -and $S.Services -match 'ccmexec=missing' -and $S.UpdatesHandler -eq '(no log)') 'no SCCM client here: one row, no client version, ccmexec missing, no log' ($S | Out-String)
+# The block sent to the computers must work on its own (no function of this session there)
+$Enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes((New-RemoteBlock).ToString() + ' | ConvertTo-Json -Compress'))
+$Json = (& powershell.exe -NoProfile -EncodedCommand $Enc 2>&1 | Out-String)
+Assert-That ($Json -match '"Computer":"' -and $Json -match 'ccmexec=missing') 'remote block runs in a fresh PowerShell (all helpers inside)' $Json
+# The whole script (copied away from any settings file)
+Copy-Item -LiteralPath $SccmScript -Destination $SccmDir
+$SccmCopy = Join-Path $SccmDir 'Get-SccmClientStatus.ps1'
+function Invoke-Sccm { param([string[]]$ArgList)
+    $Out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $SccmCopy @ArgList 2>&1 | Out-String)
+    return [pscustomobject]@{ Out = $Out; Code = $LASTEXITCODE }
+}
+$R = Invoke-Sccm @('-NoGridView')
+Assert-That ($R.Code -eq 2 -and $R.Out -match 'no computers') 'no -CsvPath and no -ComputerName: exit 2' "exit $($R.Code) $($R.Out)"
+[IO.File]::WriteAllText((Join-Path $SccmDir 'bad.csv'), "server,wave`r`npc-a,W1`r`n")
+$R = Invoke-Sccm @('-CsvPath', (Join-Path $SccmDir 'bad.csv'), '-NoGridView')
+Assert-That ($R.Code -eq 2 -and $R.Out -match 'no column servername') 'CSV without servername: exit 2' "exit $($R.Code) $($R.Out)"
+$R = Invoke-Sccm @('-ComputerName', 'pc-a.invalid', '-Kb', 'KB12x', '-NoGridView')
+Assert-That ($R.Code -eq 2 -and $R.Out -match 'not a KB number') 'bad -Kb: exit 2' "exit $($R.Code) $($R.Out)"
+[IO.File]::WriteAllText((Join-Path $SccmDir 'waves.csv'), "servername,wave`r`npc-a.invalid,W1`r`n#pc-c.invalid,W1`r`npc-b.invalid,W2`r`npc-a.invalid,W2`r`n")
+$R = Invoke-Sccm @('-CsvPath', (Join-Path $SccmDir 'waves.csv'), '-Kb', 'KB5143579', '-OutputDir', $SccmDir, '-NoGridView')
+$Rows = @(Import-Csv -LiteralPath (Join-Path $SccmDir 'sccm_client_check.csv'))
+Assert-That ($R.Code -eq 0 -and $R.Out -match 'on 2 computer\(s\)' -and $R.Out -match 'site check skipped' -and $R.Out -match '0 of 2 computer\(s\) answered') 'waves CSV: 2 names (comment and duplicate dropped), no site server: site check skipped' "exit $($R.Code) $($R.Out)"
+Assert-That ($Rows.Count -eq 2 -and @($Rows | Where-Object { $_.Note -match 'no answer' }).Count -eq 2) 'computers that did not answer are rows of the CSV too' ($Rows | Out-String)
+
 Write-Host '=== New-CredentialFile.ps1 (2.27.0)'
 $CredScript = Join-Path (Split-Path -Path $PSScriptRoot -Parent) 'New-CredentialFile.ps1'
 $CredWork = Join-Path ([IO.Path]::GetTempPath()) ("credtest_" + [guid]::NewGuid().ToString('N'))

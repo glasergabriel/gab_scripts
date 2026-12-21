@@ -18,7 +18,7 @@
 #
 # --show-names skips anonymization (passwords are still redacted). Internal use only.
 #
-# Version 2.1.1
+# Version 2.1.2
 
 set -u
 umask 077
@@ -98,10 +98,14 @@ PROFILES=$(tmsh -q list ltm virtual "$VS" profiles | awk '
         depth += o - c
         if (depth<=0) inp=0
     }')
-PERSIST=$(tmsh -q list ltm virtual "$VS" persist one-line | grep -oE 'persist \{.*\}' | grep -oE '[A-Za-z0-9_./-]+ \{ default' | awk '{print $1}')
+# tmsh refuses "one-line" after a single property ("persist one-line") and two properties after a
+# property group: read the whole virtual server once and take the parts from that line.
+VSLINE=$(tmsh -q list ltm virtual "$VS" one-line 2>/dev/null)
+PERSIST=$(echo "$VSLINE" | grep -oE 'persist \{ [A-Za-z0-9_./-]+ \{ default yes' | awk '{print $3}')
 POOL=$(tmsh -q list ltm virtual "$VS" pool | awk '/ pool /{print $2}')
-RULES=$(tmsh -q list ltm virtual "$VS" rules | awk '/rules \{/{inr=1; next} inr && /\}/{inr=0} inr{for(i=1;i<=NF;i++) print $i}')
-ALLPROF=$(tmsh -q list ltm profile recursive one-line 2>/dev/null)
+RULES=$(echo "$VSLINE" | grep -oE 'rules \{[^}]*\}' | sed -E 's/rules \{ *//; s/ *\}$//' | tr ' ' '\n' | grep -v '^$')
+# all-properties: a property left at its default is not listed otherwise
+ALLPROF=$(tmsh -q list ltm profile recursive one-line all-properties 2>/dev/null)
 
 # ptype <profile> : profile type (http, one-connect, ntlm, tcp, client-ssl, ...)
 ptype() {
@@ -142,7 +146,9 @@ else
     od=$(pdef "$ONECONNECT")
     mask=$(prop "$od" source-mask); maxreuse=$(prop "$od" max-reuse); idle=$(prop "$od" idle-timeout-override)
     if [ -n "$NTLM" ]; then
-        chk CHECK F1 "OneConnect '$(base "$ONECONNECT")' with NTLM profile '$(base "$NTLM")' (connections should be pooled per user)" "source-mask ${mask:-?}, max-reuse ${maxreuse:-?}. Confirm the NTLM profile is the one meant for OneConnect; if 'does not belong to' errors continue, remove OneConnect."
+        ocs=$(tmsh -q show ltm profile one-connect "$(base "$ONECONNECT")" field-fmt 2>/dev/null)
+        reuses=$(echo "$ocs" | awk '$1 == "reuses" {print $2}'); connects=$(echo "$ocs" | awk '$1 == "connects" {print $2}')
+        chk CHECK F1 "OneConnect '$(base "$ONECONNECT")' with NTLM profile '$(base "$NTLM")': server connections are reused ($reuses reuses of $connects connects)" "The NTLM profile keys server connections by NTLM user only. A request authenticated with Kerberos (Negotiate), or one that sends no Authorization header because the connection is already authenticated, is not keyed and can reuse a server connection SSRS knows as another user from the same client address (source-mask ${mask:-?}: every user behind one Citrix/terminal server/proxy address). max-reuse ${maxreuse:-?}, idle-timeout-override ${idle:-?}. If SSRS logs 'Session ... does not belong to <user>': remove OneConnect (and the NTLM profile) from this virtual server."
     elif [ "$mask" = "255.255.255.255" ]; then
         chk FAIL F1 "OneConnect '$(base "$ONECONNECT")' without NTLM profile, source-mask 255.255.255.255" "connections are shared only per client IP, but every user behind one proxy/NAT/Citrix address shares them: SSRS sees the wrong Windows user ('Session ... does not belong to'). Fix: remove OneConnect from this VS, or add an NTLM profile."
     else
@@ -160,7 +166,7 @@ fi
 if [ -n "$PERSIST" ]; then
     pd=""; ptxt=""
     for p in $PERSIST; do
-        pd=$(tmsh -q list ltm persistence recursive one-line 2>/dev/null | awk -v n="$(base "$p")" '{ x = $4; sub(/.*\//, "", x); if (x == n) { print; exit } }')
+        pd=$(tmsh -q list ltm persistence recursive one-line all-properties 2>/dev/null | awk -v n="$(base "$p")" '{ x = $4; sub(/.*\//, "", x); if (x == n) { print; exit } }')
         ptxt="$ptxt $(base "$p") (type $(echo "$pd" | awk '{print $3}'), timeout $(prop "$pd" timeout), method $(prop "$pd" method), match-across-virtuals $(prop "$pd" match-across-virtuals))"
     done
     chk PASS F3 "Default persistence on the virtual server" "$ptxt"
@@ -170,8 +176,6 @@ fi
 FB=$(tmsh -q list ltm virtual "$VS" fallback-persistence | awk '/fallback-persistence/{print $2}')
 [ -n "$FB" ] && [ "$FB" != "none" ] && chk INFO F3b "Fallback persistence" "$FB"
 
-# A property group (source-address-translation) cannot take one-line or a second property: read the whole VS once.
-VSLINE=$(tmsh -q list ltm virtual "$VS" one-line 2>/dev/null)
 SNAT=$(echo "$VSLINE" | grep -oE 'source-address-translation \{[^}]*\}' | grep -oE 'type [a-z]+' | awk '{print $2}')
 chk INFO F4 "Source address translation: ${SNAT:-none}" "with SNAT, SSRS and SQL see the F5 self/SNAT address instead of the user's PC (expected)."
 
@@ -195,7 +199,7 @@ for p in $PROFILES; do
 done
 
 {
-    echo "Get-F5SsrsConfig 2.1.1 - $(date '+%Y-%m-%d %H:%M:%S')"
+    echo "Get-F5SsrsConfig 2.1.2 - $(date '+%Y-%m-%d %H:%M:%S')"
     if [ "$SHOW_NAMES" = 1 ]; then
         echo "Read-only. Secrets redacted. NAMES NOT ANONYMIZED - internal use only."
     else
@@ -242,10 +246,6 @@ done
     if [ -n "$ONECONNECT" ]; then
         section "OneConnect statistics"
         run show ltm profile one-connect "$(base "$ONECONNECT")" field-fmt
-    fi
-    if [ -n "$NTLM" ]; then
-        section "NTLM profile statistics"
-        run show ltm profile ntlm "$(base "$NTLM")" field-fmt
     fi
 
     section "Statistics"

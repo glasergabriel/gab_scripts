@@ -114,7 +114,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '1.8.1'
+$ScriptVersion = '1.8.2'
 $script:SqlDown = [bool]$SkipSql
 
 # ---------------------------------------------------------------------------
@@ -1137,6 +1137,8 @@ if ($Anonymize) {
         foreach ($qr in $allQueries) {
             foreach ($row in $qr.Rows) {
                 foreach ($col in 'MachineName', 'InstanceName', 'ServerName') {
+                    # dbo.Keys.InstanceName is the bare instance name (SSRS), not a machine: only HOST\INSTANCE names a node.
+                    if ($col -eq 'InstanceName' -and [string]$row.$col -notmatch '\\') { continue }
                     if ($row.PSObject.Properties[$col] -and $row.$col) { Register-Host (($row.$col -split '\\')[0]) 'NODE' }
                 }
                 # Report paths can name departments or customers: replace them outright.

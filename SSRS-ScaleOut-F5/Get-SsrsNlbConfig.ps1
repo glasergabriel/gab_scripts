@@ -63,6 +63,10 @@
 .PARAMETER SqlPort
     TCP port of the listener, for the MSSQLSvc SPN names. Default 1433.
 
+.PARAMETER SkipSql
+    Do not connect to SQL Server (no catalog access needed). The SQL-based checks show CHECK; the
+    Kerberos ticket check K11 on the SSRS nodes still works and gives an answer without SQL.
+
 .PARAMETER ShowNames
     Do not anonymize. For use inside your organization only.
 
@@ -84,13 +88,14 @@ param(
     [string]$SqlServiceAccount,
     [int]$SqlPort = 1433,
     [string]$ConfigPath,
+    [switch]$SkipSql,
     [switch]$ShowNames,
     [string]$OutputFolder = (Get-Location).Path
 )
 
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '1.2.1'
-$script:SqlDown = $false
+$ScriptVersion = '1.3.0'
+$script:SqlDown = [bool]$SkipSql
 
 # ---------------------------------------------------------------------------
 # Per-node collection. Runs on the node itself and returns JSON, so nested data
@@ -231,6 +236,26 @@ $collectNode = {
         }
     } catch { $r.Errors += "LogScan: $($_.Exception.Message)" }
 
+    # --- Kerberos tickets in the service's logon session (needs admin on the node, no SQL access) ---
+    try {
+        $acct = $r.ServiceAccount
+        if ($acct -and $acct -notmatch '^(NT SERVICE|NT AUTHORITY)\\') {
+            $ErrorActionPreference = 'Continue'
+            $short = ($acct -split '\\')[-1]
+            $sess = @(& klist.exe sessions 2>$null | Where-Object { $_ -match '0:(0x[0-9a-fA-F]+)' -and $_ -match [regex]::Escape($short) })
+            $found = @()
+            foreach ($line in $sess) {
+                $luid = [regex]::Match($line, '0:(0x[0-9a-fA-F]+)').Groups[1].Value
+                foreach ($l in @(& klist.exe -li $luid tickets 2>$null)) {
+                    $m = [regex]::Match([string]$l, 'Server:\s*(MSSQLSvc/\S+)')
+                    if ($m.Success) { $found += $m.Groups[1].Value }
+                }
+            }
+            $ErrorActionPreference = 'Stop'
+            $r.ServiceTickets = [ordered]@{ Sessions = $sess.Count; MssqlTickets = @($found | Select-Object -Unique) }
+        }
+    } catch { $ErrorActionPreference = 'Stop'; $r.Errors += "klist: $($_.Exception.Message)" }
+
     # --- Loopback check registry values ---
     try {
         $lsa = Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa' -ErrorAction SilentlyContinue
@@ -275,7 +300,7 @@ function Invoke-ReadQuery {
 function Get-QueryResult {
     param([string]$Name, [string]$Server, [string]$Database, [string]$Query)
     Write-Host "  SQL: $Name"
-    if ($script:SqlDown) { return [ordered]@{ Name = $Name; Rows = @(); Error = 'skipped: no connection to the catalog server' } }
+    if ($script:SqlDown) { return [ordered]@{ Name = $Name; Rows = @(); Error = $(if ($SkipSql) { 'skipped: -SkipSql' } else { 'skipped: no connection to the catalog server' }) } }
     try { [ordered]@{ Name = $Name; Rows = @(Invoke-ReadQuery -Server $Server -Database $Database -Query $Query); Error = $null } }
     catch {
         # Report the SqlException (clearer than the wrapper or the inner Win32 error).
@@ -555,6 +580,15 @@ FROM sys.database_files;
     # K8, K9b, K10 from the per-node data
     foreach ($n in $report.Nodes) {
         $nm = $n.Computer
+        if ($n.ServiceTickets) {
+            $tk = @($n.ServiceTickets.MssqlTickets)
+            $lshort = $ListenerName.Split('.')[0]
+            $hit = @($tk | Where-Object { $_ -like "MSSQLSvc/$lshort*" })
+            if ($n.ServiceTickets.Sessions -eq 0) { Add-Check 'K11' 'CHECK' "Kerberos ticket for the listener in the SSRS service logon session, $nm" 'no logon session of the service account found (virtual account, or klist needs an elevated shell)' }
+            elseif ($hit.Count) { Add-Check 'K11' 'PASS' "Kerberos ticket for the listener in the SSRS service logon session, $nm (no SQL access needed)" ($hit -join '; ') }
+            elseif ($tk.Count) { Add-Check 'K11' 'CHECK' "Kerberos ticket for the listener in the SSRS service logon session, $nm" "tickets for other SQL names only: $($tk -join '; ')" }
+            else { Add-Check 'K11' 'FAIL' "Kerberos ticket for the listener in the SSRS service logon session, $nm" 'none: SSRS uses NTLM to SQL, or no report has run since the last klist purge / restart (open reports, run again)' }
+        }
         if ($n.LogScan) {
             $t = [int]$n.LogScan.CleanExpiredSessionsTimeouts
             Add-Check 'K8' $(if ($t -gt 0) { 'FAIL' } else { 'PASS' }) "CleanExpiredSessions without timeouts, $nm (newest $($n.LogScan.Files) log files)" "cleanup timeouts $t, rsExecutionNotFound $($n.LogScan.ExecutionNotFound), error 5023 $($n.LogScan.Error5023), SQL timeouts $($n.LogScan.SqlTimeouts)"
@@ -820,6 +854,13 @@ foreach ($n in $report.Nodes) {
         Add-Block ([pscustomobject]@{
             DisableLoopbackCheck    = $n.Loopback.DisableLoopbackCheck
             BackConnectionHostNames = ($n.Loopback.BackConnectionHostNames -join ', ')
+        } | Format-List)
+    }
+    if ($n.ServiceTickets) {
+        Add-Line '-- Kerberos tickets of the service account (MSSQLSvc only)'
+        Add-Block ([pscustomobject]@{
+            LogonSessions = $n.ServiceTickets.Sessions
+            MssqlTickets  = ($n.ServiceTickets.MssqlTickets -join ', ')
         } | Format-List)
     }
     if ($n.Errors) { Add-Line '-- Errors'; foreach ($e in $n.Errors) { Add-Line "   $e" } }

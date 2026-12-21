@@ -476,6 +476,11 @@ PASS / FAIL / CHECK / MANUAL per test (read-only; run it on GEN, with both nodes
     -VipFqdn <vip-fqdn> -SqlServiceAccount <DOMAIN>\<sql-svc>
 ```
 
+No SQL access? Add `-SkipSql`. K11 then answers the main question without SQL: run the script elevated on
+each SSRS node, after the purge/restart and a few reports, and look for `MSSQLSvc/<listener>:1433` among the
+service account's Kerberos tickets (`klist -li <LUID> tickets`; NTLM leaves no ticket). A ticket means the SSRS to SQL
+hop is Kerberos; none after reports ran means NTLM.
+
 K5 (F5) stays manual. The queries and commands below show what each check does. Run on GEN-PRD-MDB3 (SSRS and Primary Replica of
 `AN_AG_PRD_HADR`); where noted, compare with TA-PRD-MDB3. Symptom being fixed: `MSITE\Reports-Svc` falls back to
 NTLM (error 5023) and `rsExecutionNotFound` appears only on GEN.

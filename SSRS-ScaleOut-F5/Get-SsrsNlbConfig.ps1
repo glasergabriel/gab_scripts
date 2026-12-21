@@ -73,6 +73,12 @@
 .PARAMETER SmtpServer
     SMTP relay for -MailTo (port 25, no authentication). Default: email.
 
+.PARAMETER PersistenceRequests
+    K5, F5 sticky sessions, tested from this machine without F5 access: this many requests to the VIP in one
+    web session, plus 5 requests each in a fresh session. Reads the BIGipServer persistence cookie and decodes
+    the pool member it points to. URL: https://<VipFqdn>/ReportServer, or UrlRoot from the node config.
+    0 skips the test. Default 10.
+
 .PARAMETER SkipSql
     Do not connect to SQL Server (no catalog access needed). The SQL-based checks show CHECK; the
     Kerberos ticket check K11 on the SSRS nodes still works and gives an answer without SQL.
@@ -99,6 +105,7 @@ param(
     [int]$SqlPort = 1433,
     [string]$ConfigPath,
     [switch]$SkipSql,
+    [int]$PersistenceRequests = 10,
     [string[]]$MailTo,
     [string]$MailFrom,
     [string]$SmtpServer = 'email',
@@ -107,7 +114,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '1.5.1'
+$ScriptVersion = '1.6.0'
 $script:SqlDown = [bool]$SkipSql
 
 # ---------------------------------------------------------------------------
@@ -539,6 +546,56 @@ if ($ServiceAccount -and $ServiceAccount -notmatch '^(NT SERVICE|NT AUTHORITY)\\
 if ($spn.Count) { $report.Spn = $spn }
 
 # ---------------------------------------------------------------------------
+# 3a. F5 persistence (K5) from the client side, no F5 access needed.
+#     Cookie persistence sets BIGipServer<pool> = "<ip as int>.<port byte-swapped>.0000";
+#     an encrypted cookie starts with '!'. No cookie = source-address persistence or none.
+# ---------------------------------------------------------------------------
+function Convert-BigIpCookie([string]$Value) {
+    if ($Value -match '^(\d+)\.(\d+)\.\d+$') {
+        $ip = (New-Object System.Net.IPAddress ([int64]$Matches[1])).ToString()
+        $p = [int]$Matches[2]
+        return '{0}:{1}' -f $ip, ((($p -band 0xFF) -shl 8) -bor ($p -shr 8))
+    }
+    if ($Value -like '!*') { return 'encrypted' }
+    'unknown format'
+}
+if ($PersistenceRequests -gt 0) {
+    $vipUrl = if ($VipFqdn) { "https://$VipFqdn/ReportServer" } else { @($report.Nodes | ForEach-Object { if ($_.Config) { $_.Config.UrlRoot } } | Where-Object { $_ }) | Select-Object -First 1 }
+    $f5 = [ordered]@{ Url = $vipUrl; Requests = @(); FreshSessions = @(); Error = $null }
+    if ($vipUrl) {
+        Write-Host "F5 persistence test: $vipUrl ($PersistenceRequests requests + 5 fresh sessions)"
+        try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
+        $getCookie = {
+            param($session)
+            $c = @($session.Cookies.GetCookies([uri]$vipUrl) | Where-Object { $_.Name -like 'BIGipServer*' }) | Select-Object -First 1
+            if ($c) { [ordered]@{ Cookie = $c.Name; Member = (Convert-BigIpCookie $c.Value); ValueHash = ([string]$c.Value).GetHashCode() } }
+            else { [ordered]@{ Cookie = $null; Member = $null; ValueHash = $null } }
+        }
+        try {
+            $s = $null
+            for ($i = 1; $i -le $PersistenceRequests; $i++) {
+                $sw = [Diagnostics.Stopwatch]::StartNew()
+                if ($i -eq 1) { $resp = Invoke-WebRequest -Uri $vipUrl -UseDefaultCredentials -UseBasicParsing -SessionVariable s -TimeoutSec 30 }
+                else { $resp = Invoke-WebRequest -Uri $vipUrl -UseDefaultCredentials -UseBasicParsing -WebSession $s -TimeoutSec 30 }
+                $row = & $getCookie $s
+                $row.N = $i; $row.Status = [int]$resp.StatusCode; $row.Ms = $sw.ElapsedMilliseconds
+                $f5.Requests += $row
+            }
+            for ($i = 1; $i -le 5; $i++) {
+                $resp = Invoke-WebRequest -Uri $vipUrl -UseDefaultCredentials -UseBasicParsing -SessionVariable fresh -TimeoutSec 30
+                $row = & $getCookie $fresh
+                $row.N = $i; $row.Status = [int]$resp.StatusCode
+                $f5.FreshSessions += $row
+            }
+        } catch { $f5.Error = $_.Exception.Message }
+    } else { $f5.Error = 'no VIP URL: give -VipFqdn' }
+    # Map a decoded member IP to a node, using the IPs the nodes reported
+    $f5.NodeByIp = [ordered]@{}
+    foreach ($n in $report.Nodes) { foreach ($ip in @($n.SqlTransport.LocalIPv4)) { if ($ip) { $f5.NodeByIp[[string]$ip] = $n.Computer } } }
+    $report.F5Persistence = $f5
+}
+
+# ---------------------------------------------------------------------------
 # 3b. Kerberos checks K1-K10 (Amnon's action plan of 21 Dec 2026). Read-only.
 #     Run this on the SSRS node that hosts the Primary Replica (GEN) so the
 #     "own connection" check (K3) tests the same loopback path SSRS uses.
@@ -707,7 +764,25 @@ FROM sys.database_files;
     } else {
         Add-Check 'K10b' 'CHECK' 'MachineKey identical on all nodes (hash)' 'only one node given: add the other node to -ComputerName'
     }
-    Add-Check 'K5' 'MANUAL' 'F5 sticky sessions (persistence profile on the VIP)' 'tmsh list ltm virtual vs_ssrs persist (F5 owner)'
+    $f5 = $report.F5Persistence
+    $k5name = 'F5 sticky sessions (persistence cookie on the VIP, tested from this machine)'
+    if (-not $f5) { Add-Check 'K5' 'MANUAL' 'F5 sticky sessions (persistence profile on the VIP)' 'skipped (-PersistenceRequests 0). F5 owner: tmsh list ltm virtual <vs> persist' }
+    elseif (-not @($f5.Requests).Count) { Add-Check 'K5' 'CHECK' $k5name "could not test: $($f5.Error)" }
+    else {
+        $nodeOf = { param($m) if ($m -match '^([\d.]+):') { $ip = $Matches[1]; if ($f5.NodeByIp.Contains($ip)) { "$m = $($f5.NodeByIp[$ip])" } else { "$m (not a node IP seen by this script)" } } else { $m } }
+        $withCookie = @($f5.Requests | Where-Object { $_.Cookie })
+        $values = @($withCookie | ForEach-Object { $_.ValueHash } | Select-Object -Unique)
+        $freshMembers = @($f5.FreshSessions | Where-Object { $_.Member } | ForEach-Object { & $nodeOf $_.Member } | Select-Object -Unique)
+        $freshText = if ($freshMembers.Count) { " Fresh sessions landed on: $($freshMembers -join '; ')." } else { '' }
+        $errText = if ($f5.Error) { " (stopped early: $($f5.Error))" } else { '' }
+        if (-not $withCookie.Count) {
+            Add-Check 'K5' 'CHECK' $k5name "no BIGipServer cookie in $(@($f5.Requests).Count) request(s): persistence is by source address or there is none. With a priority-group pool all users land on one node anyway; before round robin, ask the F5 owner (tmsh list ltm virtual <vs> persist).$errText"
+        } elseif ($values.Count -eq 1 -and $withCookie.Count -eq @($f5.Requests).Count) {
+            Add-Check 'K5' 'PASS' $k5name "cookie $($withCookie[0].Cookie) stayed the same for all $($withCookie.Count) requests; member $(& $nodeOf $withCookie[0].Member).$freshText$errText"
+        } else {
+            Add-Check 'K5' 'FAIL' $k5name "persistence cookie changed or went missing within one session ($($values.Count) value(s) in $(@($f5.Requests).Count) requests): users can jump between nodes.$freshText$errText"
+        }
+    }
     Add-Check 'K4*' 'MANUAL' 'Purge and restart before K4 counts' 'klist -li 0x3e7 purge, or restart the ReportServer service (drained), then open a few reports and re-run this script'
 } else {
     Write-Warning 'No listener name (give -ListenerName); skipping the Kerberos checks.'
@@ -1031,6 +1106,22 @@ if ($report.Dns -or $report.Spn) {
         Add-Line
     }
     if ($report.Spn) { foreach ($k in $report.Spn.Keys) { Add-Line "-- setspn for $k"; Add-Line $report.Spn[$k]; Add-Line } }
+}
+
+if ($report.F5Persistence) {
+    $f5 = $report.F5Persistence
+    Add-Header 'F5 PERSISTENCE TEST (K5, from this machine)'
+    Add-Line "URL: $($f5.Url)"
+    if ($f5.Error) { Add-Line "Error: $($f5.Error)" }
+    if (@($f5.Requests).Count) {
+        Add-Line '-- one web session (the cookie should not change)'
+        Add-Block (@($f5.Requests) | ForEach-Object { [pscustomobject]@{ N = $_.N; Status = $_.Status; Ms = $_.Ms; Cookie = $_.Cookie; Member = $_.Member } } | Format-Table -AutoSize)
+    }
+    if (@($f5.FreshSessions).Count) {
+        Add-Line '-- fresh session each time (shows where new users land)'
+        Add-Block (@($f5.FreshSessions) | ForEach-Object { [pscustomobject]@{ N = $_.N; Status = $_.Status; Cookie = $_.Cookie; Member = $_.Member } } | Format-Table -AutoSize)
+    }
+    Add-Line
 }
 
 if ($report.Kerberos -and $report.Kerberos.Checks.Count) {

@@ -494,7 +494,12 @@ To get the report by mail when the run ends, add `-MailTo <address>` (SMTP relay
 `-SmtpServer`; sender with `-MailFrom`). The body is the anonymized text report and the .json is attached; the
 private MAP file is never mailed.
 
-K5 (F5) stays manual. The queries and commands below show what each check does. Run on GEN-PRD-MDB3 (SSRS and Primary Replica of
+K5 (F5 sticky sessions) is tested from the machine running the script, without F5 access: it sends
+`-PersistenceRequests` (default 10) requests to `https://<VipFqdn>/ReportServer` in one web session and 5 in fresh
+sessions, reads the `BIGipServer<pool>` cookie and decodes the pool member (IP:port) it points to. PASS = the cookie
+stays the same; FAIL = it changes within one session; CHECK = no cookie (source-address persistence or none: ask
+the F5 owner for `tmsh list ltm virtual <vs> persist`). With a priority-group pool (GEN first, TA as fallback)
+every user lands on one node anyway, so persistence matters only with round robin or after a failover. The queries and commands below show what each check does. Run on GEN-PRD-MDB3 (SSRS and Primary Replica of
 `AN_AG_PRD_HADR`); where noted, compare with TA-PRD-MDB3. Symptom being fixed: `MSITE\Reports-Svc` falls back to
 NTLM (error 5023) and `rsExecutionNotFound` appears only on GEN.
 

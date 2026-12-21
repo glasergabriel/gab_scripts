@@ -89,7 +89,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '1.2.0'
+$ScriptVersion = '1.2.1'
 $script:SqlDown = $false
 
 # ---------------------------------------------------------------------------
@@ -303,7 +303,7 @@ function Invoke-Setspn {
         $lines = & setspn.exe @Arguments 2>&1 | ForEach-Object {
             if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { "$_" }
         }
-        ($lines | Where-Object { $_ -and $_.Trim() }) -join [Environment]::NewLine
+        ($lines | Where-Object { $_ -and $_.Trim() -and $_ -notmatch '^Processing entry' }) -join [Environment]::NewLine
     }
     catch { "setspn failed: $($_.Exception.Message)" }
 }
@@ -472,7 +472,7 @@ if ($ListenerName) {
     $dupOut = [string]$kerb.Spn['Duplicate SPN search (setspn -X)']
     # A duplicate group only matters here if it involves MSSQLSvc (kadmin/changepw on every krbtgt is normal in a forest).
     $dupMssql = $dupOut -match '(?i)MSSQLSvc'
-    $dupRes = if ($dupOut -match 'found 0 groups of duplicate SPNs') { 'PASS' } elseif ($dupMssql) { 'FAIL' } elseif ($dupOut -match 'duplicate') { 'CHECK' } else { 'CHECK' }
+    $dupRes = if ($dupOut -match 'found 0 groups? of duplicate SPNs') { 'PASS' } elseif ($dupMssql) { 'FAIL' } elseif ($dupOut -match 'duplicate') { 'CHECK' } else { 'CHECK' }
     $dupTxt = if ($dupRes -eq 'PASS') { 'none found' } elseif ($dupRes -eq 'FAIL') { 'duplicate MSSQLSvc SPN: read the setspn -X output below' } else { 'duplicates exist but none involve MSSQLSvc, or output unreadable: read the setspn -X output below' }
     Add-Check 'K2' $dupRes 'No duplicate MSSQLSvc SPNs in the domain (setspn -X)' $dupTxt
 

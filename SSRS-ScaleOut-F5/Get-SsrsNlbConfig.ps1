@@ -94,7 +94,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '1.4.0'
+$ScriptVersion = '1.4.1'
 $script:SqlDown = [bool]$SkipSql
 
 # ---------------------------------------------------------------------------
@@ -625,8 +625,8 @@ FROM sys.database_files;
             $st = $n.SqlTransport
             if (-not $st.ProcessFound) { Add-Check 'K12' 'CHECK' "SSRS reaches SQL over TCP (live connections), $nm" 'ReportingServicesService process not found' }
             elseif ($st.TcpToSqlPort -gt 0) { Add-Check 'K12' 'PASS' "SSRS reaches SQL over TCP (live connections), $nm (no SQL access needed)" "$($st.TcpToSqlPort) established TCP connection(s) to port $SqlPort; remote: $(@($st.RemoteAddresses) -join ', '); to this machine itself: $($st.LoopbackOrLocal)" }
-            elseif ($st.HostIsLocal -or $st.LocalSqlService) { Add-Check 'K12' 'FAIL' "SSRS reaches SQL over TCP (live connections), $nm" "no TCP connection to port $SqlPort and SQL runs on this machine (catalog '$($st.Host)', prefix '$($st.Prefix)'): the catalog connection is probably Shared Memory / Named Pipes. Set tcp:<listener>, restart, open reports, run again" }
-            else { Add-Check 'K12' 'CHECK' "SSRS reaches SQL over TCP (live connections), $nm" "no established connection to port $SqlPort right now: open reports and run again (prefix '$($st.Prefix)')" }
+            elseif ($st.HostIsLocal) { Add-Check 'K12' 'FAIL' "SSRS reaches SQL over TCP (live connections), $nm" "no TCP connection to port $SqlPort and the catalog name '$($st.Host)' resolves to this machine (prefix '$($st.Prefix)'): the catalog connection is probably Shared Memory / Named Pipes. Set tcp:<listener>, restart, open reports, run again" }
+            else { Add-Check 'K12' 'CHECK' "SSRS reaches SQL over TCP (live connections), $nm" "no established connection to port $SqlPort right now. The catalog name does not resolve to this machine, so Shared Memory is unlikely: this node is probably idle (is the F5 sending it traffic?). Open reports through this node and run again (prefix '$($st.Prefix)')" }
         }
         $db = [string]$n.DatabaseServer
         Add-Check 'K9b' $(if ($db -match '^(?i)tcp:') { 'PASS' } else { 'CHECK' }) "Catalog server set as tcp:<listener> in Configuration Manager, $nm" "configured value: $db"

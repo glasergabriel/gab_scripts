@@ -466,35 +466,28 @@ backups and NTFS permissions instead.
 | 10 | TempDB space query after one business day | Within the pre-grown size, no autogrow events | SSRS/DBA |
 | 11 | Run a 10-15 minute report | Completes, no reset (failure B) | F5/DBA |
 
-## Phase 6: Kerberos verification tests (SSRS to SQL hop)
+## Phase 6: verification tests for the 21 Dec action plan (Amnon)
 
-Phase 3 covers the client to VIP hop (`HTTP/` SPNs). This phase covers the second hop: the SSRS service account
-(`MSITE\Reports-Svc`) connecting to the catalog on the AG listener (`AN_AG_PRD_HADR`). Symptom when it is wrong:
-the connection silently uses NTLM (security error 5023) and `rsExecutionNotFound` appears, only on the node that
-hosts the Primary Replica (GEN-PRD-MDB3), while the other node (TA-PRD-MDB3) is clean.
+One test per action in Amnon's mail of 21 Dec 2026. Run on GEN-PRD-MDB3 (SSRS and Primary Replica of
+`AN_AG_PRD_HADR`); where noted, compare with TA-PRD-MDB3. Symptom being fixed: `MSITE\Reports-Svc` falls back to
+NTLM (error 5023) and `rsExecutionNotFound` appears only on GEN.
 
-Run the tests in order. Stop at the first failure: later tests depend on earlier ones. Everything here is read-only
-except the `klist purge` and the service restart in test 9.
+| # | Action from the mail | Test | Expected |
+|---|---|---|---|
+| 1 | SPNs for listener and GEN | K1 | One owner (the SQL service account) for each name |
+| 2 | No duplicate SPNs | K2 | `setspn -X` lists none of these names |
+| 3 | Loopback / BackConnectionHostNames | K3 | Local connection to the listener is `KERBEROS` |
+| 4 | Purge Kerberos tickets or restart ReportServer | K4 | After purge/restart, new connections are `KERBEROS` |
+| 5 | F5 sticky sessions | K5 | Persistence profile is on the VIP |
+| 6 | Clean orphaned SessionLock rows | K6 | Rows close to the active session count (about 164, not about 10,832) |
+| 7 | Auto-growth: data 256 MB, log 1024 MB | K7 | Values match, log backed up (and shrunk if needed) |
+| 8 | CleanExpiredSessions runs without timeouts | K8 | Job succeeds, no timeouts in the SSRS log |
+| 9 | Explicit TCP to `tcp:AN_AG_PRD_HADR` | K9 | `net_transport` is `TCP`, not `Shared memory` |
+| 10 | `DatabaseQueryTimeout` 120 and identical MachineKey | K10 | 120 on both nodes, same hash |
 
-| # | Test | Where | Expected | Owner |
-|---|---|---|---|---|
-| K1 | SPNs exist for the listener and the node | DC / any domain PC | See K1 below | AD/Windows |
-| K2 | No duplicate SPNs | any domain PC | `setspn -X` shows none for these names | AD/Windows |
-| K3 | SQL service account matches the SPN owner | SQL node | Same account in K1 and in `services.msc` | AD/Windows |
-| K4 | Loopback or `BackConnectionHostNames` | GEN (listener is local) | A Kerberos ticket is obtained locally | AD/Windows |
-| K5 | Explicit TCP to the listener, not Shared Memory | GEN | Connection string `tcp:AN_AG_PRD_HADR` | SSRS/DBA |
-| K6 | Which scheme do the SSRS connections use? | SQL, on the primary | `KERBEROS` for every `Reports-Svc` row | SSRS/DBA |
-| K7 | Ticket for `MSSQLSvc` in the service logon session | SSRS node | A ticket exists | AD/Windows |
-| K8 | SQL error log and Windows logs are clean | SQL and SSRS nodes | No 5023 or SSPI failures after the change | SSRS/DBA |
-| K9 | Purge, restart, repeat K6 | SSRS node | Still `KERBEROS` after a clean pool | SSRS/DBA |
-| K10 | Same K6 result on both nodes and after a failover | both nodes | `KERBEROS` everywhere | SSRS/DBA |
-| K11 | Client to VIP hop is still Kerberos | client PC | `Authorization: Negotiate YII...` | AD/Windows |
-| K12 | Sticky sessions and key parity | F5 and both nodes | Persistence on, same MachineKey hash | F5/SSRS |
-| K13 | Functional run: 5 reports plus a 90-minute idle | client PC | No `rsExecutionNotFound` | SSRS/DBA |
+### K1-K2 SPNs and duplicates (AD/Windows)
 
-### K1-K3 SPNs for SQL Server (AD/Windows)
-
-Replace the placeholders. `<sql-svc>` is the account the SQL Server engine runs as, not the SSRS account.
+`<sql-svc>` is the account the SQL Server engine runs as. Use the real port if it is not 1433.
 
 ```
 setspn -Q MSSQLSvc/AN_AG_PRD_HADR
@@ -502,128 +495,81 @@ setspn -Q MSSQLSvc/<listener-fqdn>
 setspn -Q MSSQLSvc/<listener-fqdn>:1433
 setspn -Q MSSQLSvc/GEN-PRD-MDB3
 setspn -Q MSSQLSvc/<gen-fqdn>:1433
-setspn -Q MSSQLSvc/TA-PRD-MDB3
-setspn -Q MSSQLSvc/<ta-fqdn>:1433
 setspn -L <DOMAIN>\<sql-svc>
 setspn -X -F
 ```
 
-Each query must return exactly one account, and it must be `<sql-svc>`. Use the real port if it is not 1433. `-X -F`
-lists duplicates across the forest; a duplicate SPN makes Kerberos fail and clients fall back to NTLM. If a name is
-missing, add it with `setspn -S MSSQLSvc/<name> <DOMAIN>\<sql-svc>` (`-S` refuses duplicates). With a gMSA or a
-single account on both nodes, the SPNs go on that account; with separate accounts per node, the listener SPN can
-only live on one account, so check how the AG was built before adding it.
+Each `-Q` must return exactly one account. Add a missing one with `setspn -S MSSQLSvc/<name> <DOMAIN>\<sql-svc>`
+(`-S` refuses duplicates).
 
-### K4 Local connection from SSRS to the listener on the same server
+### K3 Loopback
 
-GEN hosts both SSRS and the Primary Replica, so SSRS calls a listener that resolves to its own machine. Test, do
-not assume: Microsoft documents `BackConnectionHostNames` for local NTLM loopback 401s, so change the registry only
-if this test fails.
+SSRS on GEN calls a listener that lives on the same server. Test first, change the registry only if it fails.
 
 ```powershell
-# On GEN, as the SSRS service account's context if possible (otherwise interactive is a good first signal)
 klist purge
-Test-NetConnection AN_AG_PRD_HADR -Port 1433
-sqlcmd -S tcp:AN_AG_PRD_HADR -E -Q "SELECT auth_scheme FROM sys.dm_exec_connections WHERE session_id = @@SPID"
-klist | Select-String 'MSSQLSvc'
+sqlcmd -S tcp:AN_AG_PRD_HADR -E -Q "SELECT auth_scheme, net_transport FROM sys.dm_exec_connections WHERE session_id = @@SPID"
 ```
 
-Expected: `KERBEROS` and a `MSSQLSvc/...` ticket. If it returns `NTLM` while the same command from TA returns
-`KERBEROS`, the local loopback is the cause: set `BackConnectionHostNames` (see 3.2 for the script, adding the
-listener short name and FQDN), reboot GEN in a maintenance window, and re-run K4.
+`KERBEROS` and `TCP` = pass. `NTLM` on GEN but `KERBEROS` from TA = set `BackConnectionHostNames` (script in 3.2,
+listener short name and FQDN), reboot in a maintenance window, re-run. Or set `DisableLoopbackCheck` if that is the
+organisation's policy.
 
-### K5 Force TCP
+### K4 Purge and restart, then the key check (SQL, on the primary)
 
-In Reporting Services Configuration Manager > Database, or the catalog connection string, use
-`tcp:AN_AG_PRD_HADR`. Shared Memory is local-only and authenticates with NTLM, which matches the symptom on GEN.
-Confirm with the `net_transport` column in K6: it must be `TCP`, not `Shared memory`.
+```
+klist -li 0x3e7 purge
+Restart-Service SQLServerReportingServices
+```
 
-### K6 The key test: authentication scheme per connection (SQL Server, run on the primary)
+Run a few reports, then:
 
 ```sql
-SELECT s.login_name, c.auth_scheme, c.net_transport, c.client_net_address,
-       s.program_name, COUNT(*) AS connections
+SELECT s.login_name, c.auth_scheme, c.net_transport, c.client_net_address, COUNT(*) AS connections
 FROM sys.dm_exec_connections AS c
 JOIN sys.dm_exec_sessions    AS s ON s.session_id = c.session_id
-WHERE s.login_name LIKE N'%Reports-Svc%' OR s.program_name LIKE N'%Report Server%'
-GROUP BY s.login_name, c.auth_scheme, c.net_transport, c.client_net_address, s.program_name
-ORDER BY connections DESC;
+WHERE s.login_name LIKE N'%Reports-Svc%'
+GROUP BY s.login_name, c.auth_scheme, c.net_transport, c.client_net_address;
 ```
 
-Expected: every row `KERBEROS` over `TCP`. Any `NTLM` row is the problem; `client_net_address` tells you which SSRS
-node it came from. Run it before the fix (baseline), after the fix with a drained pool (K9), and again after normal
-use for an hour.
-
-### K7 Ticket in the service's logon session (SSRS node, elevated)
-
-The service runs as `Reports-Svc` or as a gMSA/Network Service, so it has its own logon session (`0x3e7` is the
-SYSTEM session, which covers services running as Network Service or Local System; for a domain account, list
-sessions first).
-
-```
-klist sessions
-klist -li 0x3e7 tickets
-```
-
-Look for a ticket to `MSSQLSvc/<listener-fqdn>:1433`. The absence of a ticket before first use is normal; check it
-after a report has run.
-
-### K8 Logs
-
-SQL error log (SSMS), SSPI or login failures from the SSRS account:
-
-```sql
-EXEC sp_readerrorlog 0, 1, N'SSPI';
-EXEC sp_readerrorlog 0, 1, N'Reports-Svc';
-```
-
-Windows, both nodes, last 2 hours:
-
-```powershell
-Get-WinEvent -FilterHashtable @{LogName='Security'; Id=4624,4625; StartTime=(Get-Date).AddHours(-2)} |
-  Where-Object { $_.Message -match 'Reports-Svc' } |
-  Select-Object TimeCreated, Id, @{n='AuthPkg';e={($_.Message -split "`n" | Select-String 'Authentication Package').Line.Trim()}} -First 20
-```
-
-In event 4624 `Authentication Package: Kerberos` is good,
-`NTLM` is not. Compare the count of 5023 errors in the SSRS log
+Every row must be `KERBEROS`. Pooled connections keep the scheme they were opened with, so a result taken before
+the purge/restart proves nothing. Also compare the count of 5023 errors in the SSRS log
 (`C:\Program Files\Microsoft SQL Server Reporting Services\SSRS\LogFiles`) before and after.
 
-### K9 Clean the pool, then retest
-
-```powershell
-klist -li 0x3e7 purge
-Restart-Service SQLServerReportingServices   # drained node, one at a time
-```
-
-Then run a few reports and re-run K6. Existing pooled connections keep the scheme they were opened with, so a result
-taken before the restart proves nothing.
-
-### K10 Both nodes and failover
-
-Run K6 against the primary, then fail the AG over (maintenance window, after a backup) and run K6 on the new
-primary. The listener SPN and the SSRS tickets must keep working when the primary moves, otherwise the problem will
-come back on the next failover.
-
-### K11 Client to VIP
-
-In the browser developer tools (Network tab), open the report request and check `Authorization`:
-`Negotiate YII...` is Kerberos, `NTLM ...` or `Negotiate TlRM...` is NTLM. The F5 NTLM profile from 4.3 is only a
-fallback; once K6 and K11 are clean it can be removed (agree with the F5 owner first).
-
-### K12 Sticky sessions and key parity
+### K5 Sticky sessions (F5)
 
 ```
 tmsh list ltm virtual vs_ssrs persist
 ```
 
-Then run the MachineKey drift check from Guardrails on both nodes; all hashes must match. Also confirm
-`DatabaseQueryTimeout` = 120 in `RSReportServer.config` on both nodes.
+### K6-K8 Database maintenance (script `SSRS_DB_Maintenance_and_Remediation.sql`)
 
-### K13 Functional check
+```sql
+-- K6: orphaned rows vs active sessions
+SELECT (SELECT COUNT(*) FROM ReportServerTempDB.dbo.SessionLock) AS SessionLockRows,
+       (SELECT COUNT(*) FROM ReportServerTempDB.dbo.SessionData)  AS ActiveSessions;
 
-Repeat acceptance tests 1, 3 and 9 from Phase 5. Success criterion for the whole phase: K6 shows no NTLM rows, and
-no `rsExecutionNotFound` on GEN for one full business day.
+-- K7: auto-growth (growth is in 8 KB pages when is_percent_growth = 0)
+SELECT name, is_percent_growth,
+       CASE WHEN is_percent_growth = 1 THEN growth ELSE growth * 8 / 1024 END AS growth_value_mb_or_pct,
+       size * 8 / 1024 AS size_mb
+FROM ReportServer.sys.database_files;
+```
+
+K7 expected: data file 256 MB, log file 1024 MB, `is_percent_growth` = 0 for both. K8: check the SQL Agent job
+history for the SSRS cleanup job and search the SSRS log for `Timeout`; both must be clean after one full cycle.
+
+### K9 Explicit TCP
+
+In Reporting Services Configuration Manager > Database the server must read `tcp:AN_AG_PRD_HADR`. Confirm with the
+`net_transport` column of the K4 query: `TCP`.
+
+### K10 Query timeout and MachineKey
+
+`DatabaseQueryTimeout` must be 120 in `RSReportServer.config` on both nodes. Run the MachineKey drift check from
+Guardrails; the hash must be identical on GEN-PRD-MDB3 and TA-PRD-MDB3.
+
+Phase pass: K4 shows no NTLM rows and no `rsExecutionNotFound` on GEN for one full business day.
 
 ## Rollback
 

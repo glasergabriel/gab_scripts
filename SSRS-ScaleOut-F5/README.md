@@ -490,6 +490,10 @@ same machine as NTLM even with correct SPNs, because Windows does not use Kerber
 while GEN is primary, `auth_scheme = NTLM` for SSRS is by design and cannot be fixed with SPNs; only the other node
 (TA) shows `KERBEROS`. Measured 21 Dec 13:45: GEN all NTLM over TCP, TA Kerberos over TCP.
 
+To get the report by mail when the run ends, add `-MailTo <address>` (SMTP relay `email` by default, change with
+`-SmtpServer`; sender with `-MailFrom`). The body is the anonymized text report and the .json is attached; the
+private MAP file is never mailed.
+
 K5 (F5) stays manual. The queries and commands below show what each check does. Run on GEN-PRD-MDB3 (SSRS and Primary Replica of
 `AN_AG_PRD_HADR`); where noted, compare with TA-PRD-MDB3. Symptom being fixed: `MSITE\Reports-Svc` falls back to
 NTLM (error 5023) and `rsExecutionNotFound` appears only on GEN.

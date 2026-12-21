@@ -63,6 +63,16 @@
 .PARAMETER SqlPort
     TCP port of the listener, for the MSSQLSvc SPN names. Default 1433.
 
+.PARAMETER MailTo
+    Send the report by mail to these addresses when the run ends: the text report as the body and the
+    .json as an attachment. The private MAP file is never sent. Without -MailTo nothing is mailed.
+
+.PARAMETER MailFrom
+    Sender address. Default: <user>@<DNS domain of the logged-on user>.
+
+.PARAMETER SmtpServer
+    SMTP relay for -MailTo (port 25, no authentication). Default: email.
+
 .PARAMETER SkipSql
     Do not connect to SQL Server (no catalog access needed). The SQL-based checks show CHECK; the
     Kerberos ticket check K11 on the SSRS nodes still works and gives an answer without SQL.
@@ -89,12 +99,15 @@ param(
     [int]$SqlPort = 1433,
     [string]$ConfigPath,
     [switch]$SkipSql,
+    [string[]]$MailTo,
+    [string]$MailFrom,
+    [string]$SmtpServer = 'email',
     [switch]$ShowNames,
     [string]$OutputFolder = (Get-Location).Path
 )
 
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '1.4.4'
+$ScriptVersion = '1.5.0'
 $script:SqlDown = [bool]$SkipSql
 
 # ---------------------------------------------------------------------------
@@ -1050,4 +1063,27 @@ if ($Anonymize) {
     Write-Host '        The map turns tokens back into real names. Keep it private; share only the report.' -ForegroundColor Yellow
 } else {
     Write-Host 'Names are NOT anonymized (-ShowNames). Do not share this report outside your organization.' -ForegroundColor Yellow
+}
+
+# ---------------------------------------------------------------------------
+# 6. Mail the report (only with -MailTo). Never the MAP file.
+# ---------------------------------------------------------------------------
+if ($MailTo) {
+    $from = if ($MailFrom) { $MailFrom } elseif ($env:USERDNSDOMAIN) { "$($env:USERNAME)@$($env:USERDNSDOMAIN.ToLower())" } else { "$($env:USERNAME)@$($env:COMPUTERNAME)" }
+    $checks = @(if ($report.Kerberos) { $report.Kerberos.Checks })
+    $nFail  = @($checks | Where-Object { $_.Result -eq 'FAIL' }).Count
+    $nCheck = @($checks | Where-Object { $_.Result -eq 'CHECK' }).Count
+    $nPass  = @($checks | Where-Object { $_.Result -eq 'PASS' }).Count
+    $subject = "Get-SsrsNlbConfig $ScriptVersion $stamp - FAIL $nFail, CHECK $nCheck, PASS $nPass"
+    if (-not $Anonymize) {
+        $subject += ' (NOT anonymized)'
+        Write-Warning 'Mailing a report that is NOT anonymized (-ShowNames).'
+    }
+    try {
+        Send-MailMessage -SmtpServer $SmtpServer -From $from -To $MailTo -Subject $subject -Body $text `
+            -Attachments $jsonPath -Encoding ([System.Text.Encoding]::UTF8) -ErrorAction Stop -WarningAction SilentlyContinue
+        Write-Host "Mailed: $($MailTo -join ', ') via $SmtpServer"
+    } catch {
+        Write-Warning "Mail via $SmtpServer failed: $($_.Exception.Message). The report is still in $txtPath"
+    }
 }

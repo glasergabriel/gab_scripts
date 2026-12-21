@@ -94,7 +94,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '1.4.1'
+$ScriptVersion = '1.4.2'
 $script:SqlDown = [bool]$SkipSql
 
 # ---------------------------------------------------------------------------
@@ -272,11 +272,12 @@ $collectNode = {
             } catch { $tr.HostIsLocal = $null }
         }
         $tr.LocalSqlService = [bool](@(Get-Service -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq 'MSSQLSERVER' -or $_.Name -like 'MSSQL$*' } | Where-Object { $_.Status -eq 'Running' }).Count)
-        $proc = Get-Process -Name ReportingServicesService -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($proc) {
+        # SSRS 2022 runs several processes; all of them open catalog connections.
+        $procs = @(Get-Process -Name RSHostingService, ReportingServicesService, RSPortal, RSPowerBI, RSManagement -ErrorAction SilentlyContinue)
+        if ($procs.Count) {
             $tr.ProcessFound = $true
             $localIps2 = @(Get-NetIPAddress -ErrorAction SilentlyContinue | ForEach-Object { $_.IPAddress }) + @('127.0.0.1', '::1')
-            $c = @(Get-NetTCPConnection -OwningProcess $proc.Id -State Established -ErrorAction SilentlyContinue | Where-Object { $_.RemotePort -eq $Port })
+            $c = @(Get-NetTCPConnection -OwningProcess @($procs | ForEach-Object { $_.Id }) -State Established -ErrorAction SilentlyContinue | Where-Object { $_.RemotePort -eq $Port })
             $tr.TcpToSqlPort = $c.Count
             $tr.RemoteAddresses = @($c | ForEach-Object { $_.RemoteAddress } | Select-Object -Unique)
             $tr.LoopbackOrLocal = @($c | Where-Object { $_.RemoteAddress -in $localIps2 }).Count
@@ -623,7 +624,7 @@ FROM sys.database_files;
         } else { Add-Check 'K8' 'CHECK' "CleanExpiredSessions without timeouts, $nm" 'log scan not available' }
         if ($n.SqlTransport) {
             $st = $n.SqlTransport
-            if (-not $st.ProcessFound) { Add-Check 'K12' 'CHECK' "SSRS reaches SQL over TCP (live connections), $nm" 'ReportingServicesService process not found' }
+            if (-not $st.ProcessFound) { Add-Check 'K12' 'CHECK' "SSRS reaches SQL over TCP (live connections), $nm" 'no SSRS process found (RSHostingService, ReportingServicesService, RSPortal, RSPowerBI, RSManagement)' }
             elseif ($st.TcpToSqlPort -gt 0) { Add-Check 'K12' 'PASS' "SSRS reaches SQL over TCP (live connections), $nm (no SQL access needed)" "$($st.TcpToSqlPort) established TCP connection(s) to port $SqlPort; remote: $(@($st.RemoteAddresses) -join ', '); to this machine itself: $($st.LoopbackOrLocal)" }
             elseif ($st.HostIsLocal) { Add-Check 'K12' 'FAIL' "SSRS reaches SQL over TCP (live connections), $nm" "no TCP connection to port $SqlPort and the catalog name '$($st.Host)' resolves to this machine (prefix '$($st.Prefix)'): the catalog connection is probably Shared Memory / Named Pipes. Set tcp:<listener>, restart, open reports, run again" }
             else { Add-Check 'K12' 'CHECK' "SSRS reaches SQL over TCP (live connections), $nm" "no established connection to port $SqlPort right now. The catalog name does not resolve to this machine, so Shared Memory is unlikely: this node is probably idle (is the F5 sending it traffic?). Open reports through this node and run again (prefix '$($st.Prefix)')" }

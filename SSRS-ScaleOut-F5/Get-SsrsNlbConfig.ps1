@@ -94,7 +94,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '1.3.0'
+$ScriptVersion = '1.4.0'
 $script:SqlDown = [bool]$SkipSql
 
 # ---------------------------------------------------------------------------
@@ -102,7 +102,7 @@ $script:SqlDown = [bool]$SkipSql
 # survives remoting intact.
 # ---------------------------------------------------------------------------
 $collectNode = {
-    param([string]$ConfigOverride)
+    param([string]$ConfigOverride, [int]$Port = 1433)
     $ErrorActionPreference = 'Stop'
     $r = [ordered]@{ Computer = $env:COMPUTERNAME; Errors = @() }
 
@@ -256,6 +256,34 @@ $collectNode = {
         }
     } catch { $ErrorActionPreference = 'Stop'; $r.Errors += "klist: $($_.Exception.Message)" }
 
+    # --- How does SSRS reach SQL? Live TCP connections of the SSRS process (no SQL access needed) ---
+    # Shared Memory and Named Pipes leave no TCP connection, so "none while SSRS is busy" points to them.
+    try {
+        $tr = [ordered]@{ ProcessFound = $false; Prefix = $null; Host = $null; HostIsLocal = $null; LocalSqlService = $null; TcpToSqlPort = 0; RemoteAddresses = @(); LoopbackOrLocal = 0 }
+        $dbs = [string]$r.DatabaseServer
+        if ($dbs) {
+            if ($dbs -match '^(?i)(tcp|np|lpc):') { $tr.Prefix = $Matches[1].ToLower() }
+            $h = ($dbs -replace '^(?i)(tcp|np|lpc):', '') -split '[\\,]' | Select-Object -First 1
+            $tr.Host = $h
+            $localIps = @(Get-NetIPAddress -ErrorAction SilentlyContinue | ForEach-Object { $_.IPAddress })
+            try {
+                $ips = @([System.Net.Dns]::GetHostAddresses($h) | ForEach-Object { $_.ToString() })
+                $tr.HostIsLocal = [bool](@($ips | Where-Object { $_ -in $localIps -or $_ -in @('127.0.0.1', '::1') }).Count)
+            } catch { $tr.HostIsLocal = $null }
+        }
+        $tr.LocalSqlService = [bool](@(Get-Service -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq 'MSSQLSERVER' -or $_.Name -like 'MSSQL$*' } | Where-Object { $_.Status -eq 'Running' }).Count)
+        $proc = Get-Process -Name ReportingServicesService -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($proc) {
+            $tr.ProcessFound = $true
+            $localIps2 = @(Get-NetIPAddress -ErrorAction SilentlyContinue | ForEach-Object { $_.IPAddress }) + @('127.0.0.1', '::1')
+            $c = @(Get-NetTCPConnection -OwningProcess $proc.Id -State Established -ErrorAction SilentlyContinue | Where-Object { $_.RemotePort -eq $Port })
+            $tr.TcpToSqlPort = $c.Count
+            $tr.RemoteAddresses = @($c | ForEach-Object { $_.RemoteAddress } | Select-Object -Unique)
+            $tr.LoopbackOrLocal = @($c | Where-Object { $_.RemoteAddress -in $localIps2 }).Count
+        }
+        $r.SqlTransport = $tr
+    } catch { $r.Errors += "SqlTransport: $($_.Exception.Message)" }
+
     # --- Loopback check registry values ---
     try {
         $lsa = Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa' -ErrorAction SilentlyContinue
@@ -351,9 +379,9 @@ foreach ($c in $ComputerName) {
     Write-Host "Node: $c"
     try {
         if ($c -eq $env:COMPUTERNAME -or $c -eq 'localhost' -or $c -eq '.') {
-            $json = & $collectNode $ConfigPath
+            $json = & $collectNode $ConfigPath $SqlPort
         } else {
-            $json = Invoke-Command -ComputerName $c -ScriptBlock $collectNode -ArgumentList $ConfigPath
+            $json = Invoke-Command -ComputerName $c -ScriptBlock $collectNode -ArgumentList $ConfigPath, $SqlPort
         }
         $report.Nodes += ($json | ConvertFrom-Json)
     } catch {
@@ -593,6 +621,13 @@ FROM sys.database_files;
             $t = [int]$n.LogScan.CleanExpiredSessionsTimeouts
             Add-Check 'K8' $(if ($t -gt 0) { 'FAIL' } else { 'PASS' }) "CleanExpiredSessions without timeouts, $nm (newest $($n.LogScan.Files) log files)" "cleanup timeouts $t, rsExecutionNotFound $($n.LogScan.ExecutionNotFound), error 5023 $($n.LogScan.Error5023), SQL timeouts $($n.LogScan.SqlTimeouts)"
         } else { Add-Check 'K8' 'CHECK' "CleanExpiredSessions without timeouts, $nm" 'log scan not available' }
+        if ($n.SqlTransport) {
+            $st = $n.SqlTransport
+            if (-not $st.ProcessFound) { Add-Check 'K12' 'CHECK' "SSRS reaches SQL over TCP (live connections), $nm" 'ReportingServicesService process not found' }
+            elseif ($st.TcpToSqlPort -gt 0) { Add-Check 'K12' 'PASS' "SSRS reaches SQL over TCP (live connections), $nm (no SQL access needed)" "$($st.TcpToSqlPort) established TCP connection(s) to port $SqlPort; remote: $(@($st.RemoteAddresses) -join ', '); to this machine itself: $($st.LoopbackOrLocal)" }
+            elseif ($st.HostIsLocal -or $st.LocalSqlService) { Add-Check 'K12' 'FAIL' "SSRS reaches SQL over TCP (live connections), $nm" "no TCP connection to port $SqlPort and SQL runs on this machine (catalog '$($st.Host)', prefix '$($st.Prefix)'): the catalog connection is probably Shared Memory / Named Pipes. Set tcp:<listener>, restart, open reports, run again" }
+            else { Add-Check 'K12' 'CHECK' "SSRS reaches SQL over TCP (live connections), $nm" "no established connection to port $SqlPort right now: open reports and run again (prefix '$($st.Prefix)')" }
+        }
         $db = [string]$n.DatabaseServer
         Add-Check 'K9b' $(if ($db -match '^(?i)tcp:') { 'PASS' } else { 'CHECK' }) "Catalog server set as tcp:<listener> in Configuration Manager, $nm" "configured value: $db"
         $to = if ($n.Config) { [string]$n.Config.DatabaseQueryTimeout } else { $null }
@@ -854,6 +889,18 @@ foreach ($n in $report.Nodes) {
         Add-Block ([pscustomobject]@{
             DisableLoopbackCheck    = $n.Loopback.DisableLoopbackCheck
             BackConnectionHostNames = ($n.Loopback.BackConnectionHostNames -join ', ')
+        } | Format-List)
+    }
+    if ($n.SqlTransport) {
+        Add-Line '-- SSRS to SQL transport (live TCP connections of the SSRS process)'
+        Add-Block ([pscustomobject]@{
+            CatalogServer       = $n.DatabaseServer
+            Prefix              = $n.SqlTransport.Prefix
+            CatalogHostIsLocal  = $n.SqlTransport.HostIsLocal
+            LocalSqlRunning     = $n.SqlTransport.LocalSqlService
+            TcpToSqlPort        = $n.SqlTransport.TcpToSqlPort
+            ToThisMachineItself = $n.SqlTransport.LoopbackOrLocal
+            RemoteAddresses     = (@($n.SqlTransport.RemoteAddresses) -join ', ')
         } | Format-List)
     }
     if ($n.ServiceTickets) {

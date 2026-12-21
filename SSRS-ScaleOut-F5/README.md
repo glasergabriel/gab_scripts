@@ -481,6 +481,10 @@ each SSRS node, after the purge/restart and a few reports, and look for `MSSQLSv
 service account's Kerberos tickets (`klist -li <LUID> tickets`; NTLM leaves no ticket). A ticket means the SSRS to SQL
 hop is Kerberos; none after reports ran means NTLM.
 
+K12 (also without SQL): counts the SSRS process's live TCP connections to the SQL port. On GEN, which hosts the
+Primary Replica, zero connections while SSRS is busy means the catalog connection is Shared Memory or Named Pipes
+(no Kerberos ticket): set `tcp:<listener>` in Configuration Manager, restart, open reports, run again.
+
 K5 (F5) stays manual. The queries and commands below show what each check does. Run on GEN-PRD-MDB3 (SSRS and Primary Replica of
 `AN_AG_PRD_HADR`); where noted, compare with TA-PRD-MDB3. Symptom being fixed: `MSITE\Reports-Svc` falls back to
 NTLM (error 5023) and `rsExecutionNotFound` appears only on GEN.

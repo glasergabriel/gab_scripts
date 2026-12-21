@@ -114,7 +114,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '1.8.0'
+$ScriptVersion = '1.8.1'
 $script:SqlDown = [bool]$SkipSql
 
 # ---------------------------------------------------------------------------
@@ -245,7 +245,7 @@ $collectNode = {
             $cats = [ordered]@{
                 ExecutionNotFound = 'rsExecutionNotFound|ExecutionNotFoundException'
                 SessionNotOwner   = '(?i)does not belong to'
-                SessionInvalid    = '(?i)rsInvalidSession|SessionNotFound|session (has )?expired'
+                SessionInvalid    = '(?i)rsInvalidSession|SessionNotFound|session (has )?expired|Invalid or Expired Session'
                 StorageException  = 'ReportServerStorageException'
                 Error5023         = '\b5023\b'
                 SqlTimeout        = '(?i)Timeout expired|Execution Timeout'
@@ -260,7 +260,7 @@ $collectNode = {
             $tsRx    = [regex]'!(\d\d)/(\d\d)/(\d{4})-(\d\d):\d\d:\d\d::'
             $catRx   = [ordered]@{}; foreach ($k in $cats.Keys) { $catRx[$k] = [regex]$cats[$k] }
             $anyRx   = [regex]((@($cats.Values) + @($noiseRx.ToString(), 'Initializing \w+ to', 'Cleaned \d+ batch records')) -join '|')
-            $mask    = { param($s) $s = $s -replace "'/[^']*'", "'<item>'" -replace '!(\d\d)/(\d\d)/(\d{4})-(\d\d:\d\d:\d\d)::', '!$3-$1-$2 $4 |';   # 13:38:21:: would read as an IPv6 address when anonymized
+            $mask    = { param($s) $s = $s -replace "'/[^']*'", "'<item>'" -replace '\(/[^)]*\)', '(<item>)' -replace '!(\d\d)/(\d\d)/(\d{4})-(\d\d:\d\d:\d\d)::', '!$3-$1-$2 $4 |';   # 13:38:21:: would read as an IPv6 address when anonymized
                                      if ($s.Length -gt 400) { $s.Substring(0, 400) + '...' } else { $s } }
             $hourOf  = { param($s) $m = $tsRx.Match($s); if ($m.Success) { '{0}-{1}-{2} {3}:00' -f $m.Groups[3].Value, $m.Groups[1].Value, $m.Groups[2].Value, $m.Groups[4].Value } else { $null } }
             $count = [ordered]@{}; foreach ($k in $cats.Keys) { $count[$k] = 0 }
@@ -327,10 +327,10 @@ $collectNode = {
         } catch { if ($_.Exception.Message -notmatch '(?i)no events') { $r.Errors += "Events Application: $($_.Exception.Message)" } }
         try {
             $ev += @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; StartTime = $since; ProviderName = 'Service Control Manager'; Id = 7031, 7034, 7036, 7040, 7043 } -MaxEvents 5000 -ErrorAction Stop |
-                Where-Object { $_.Message -match '(?i)Reporting' })
+                Where-Object { $_.Message -match '(?i)SQL Server Reporting Services|Report Server|Power BI Report Server' })
         } catch { if ($_.Exception.Message -notmatch '(?i)no events') { $r.Errors += "Events System: $($_.Exception.Message)" } }
         $r.Events = @($ev | Sort-Object TimeCreated -Descending | Select-Object -First 80 | ForEach-Object {
-            $msg = ((([string]$_.Message) -replace '\s+', ' ') -replace "'/[^']*'", "'<item>'").Trim()
+            $msg = ((([string]$_.Message) -replace '\s+', ' ') -replace "'/[^']*'", "'<item>'" -replace '\(/[^)]*\)', '(<item>)').Trim()
             [ordered]@{ Time = $_.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss'); Log = $_.LogName; Source = $_.ProviderName; Id = $_.Id; Level = $_.LevelDisplayName
                         Message = $(if ($msg.Length -gt 300) { $msg.Substring(0, 300) + '...' } else { $msg }) }
         })
@@ -1120,8 +1120,9 @@ if ($Anonymize) {
         if ($n.Loopback) { foreach ($h in @($n.Loopback.BackConnectionHostNames)) { Register-Host $h 'HOST' } }
         # Accounts named in log lines and events (e.g. 'does not belong to DOMAIN\user')
         $logText = (@($n.LogScan.Recent | ForEach-Object { $_.Line; $_.Before }) + @($n.Events | ForEach-Object { $_.Message })) -join "`n"
-        foreach ($m in [regex]::Matches($logText, '(?<![\w\\])([A-Za-z][A-Za-z0-9-]{1,30})\\([A-Za-z0-9._$-]{2,64})')) {
-            if ($m.Groups[1].Value -notmatch $builtinDomains -and $m.Groups[1].Value -notmatch '^(?i)(Microsoft|System|Windows|ReportServer|Program|Users|LogFiles)$') { Register-Account $m.Value }
+        #     Only where SSRS names a user, so path parts such as SSRS\LogFiles are not taken for DOMAIN\user.
+        foreach ($m in [regex]::Matches($logText, '(?i)(?:belong to|User:|userName:)\s+([A-Za-z][A-Za-z0-9-]{1,30}\\[A-Za-z0-9._$-]{2,64})')) {
+            if ((($m.Groups[1].Value -split '\\')[0]) -notmatch $builtinDomains) { Register-Account $m.Groups[1].Value }
         }
     }
     Register-SqlInstance $SqlInstance

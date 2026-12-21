@@ -464,12 +464,17 @@ if ($ListenerName) {
         elseif ($owners -gt 1) { "owned by $owners accounts" }
         else { 'unreadable' }
     }
-    $badL = @(foreach ($n in $listenerSpns) { $s = & $spnState $n; if ($s -ne 'ok') { "$n ($s)" } })
-    $badN = @(foreach ($n in $nodeSpns)     { $s = & $spnState $n; if ($s -ne 'ok') { "$n ($s)" } })
+    # Clients ask for MSSQLSvc/<host>:<port>; the no-port names are queried for the report but not judged.
+    $badL = @(foreach ($n in @($listenerSpns | Where-Object { $_ -like "*:$SqlPort" })) { $s = & $spnState $n; if ($s -ne 'ok') { "$n ($s)" } })
+    $badN = @(foreach ($n in @($nodeSpns | Where-Object { $_ -like "*:$SqlPort" })) { $s = & $spnState $n; if ($s -ne 'ok') { "$n ($s)" } })
     Add-Check 'K1a' $(if ($badL.Count) { 'FAIL' } else { 'PASS' }) 'MSSQLSvc SPNs for the listener (short, FQDN, port): exactly one owner each' $(if ($badL.Count) { $badL -join '; ' } else { "$($listenerSpns.Count) names checked" })
     Add-Check 'K1b' $(if ($badN.Count) { 'CHECK' } else { 'PASS' }) 'MSSQLSvc SPNs for the SSRS/SQL nodes: exactly one owner each' $(if ($badN.Count) { $badN -join '; ' } else { "$($nodeSpns.Count) names checked" })
     $dupOut = [string]$kerb.Spn['Duplicate SPN search (setspn -X)']
-    Add-Check 'K2' $(if ($dupOut -match 'found 0 groups of duplicate SPNs') { 'PASS' } elseif ($dupOut -match 'duplicate') { 'FAIL' } else { 'CHECK' }) 'No duplicate SPNs in the domain (setspn -X)' $(if ($dupOut -match 'found 0 groups of duplicate SPNs') { 'none found' } else { 'read the setspn -X output below' })
+    # A duplicate group only matters here if it involves MSSQLSvc (kadmin/changepw on every krbtgt is normal in a forest).
+    $dupMssql = $dupOut -match '(?i)MSSQLSvc'
+    $dupRes = if ($dupOut -match 'found 0 groups of duplicate SPNs') { 'PASS' } elseif ($dupMssql) { 'FAIL' } elseif ($dupOut -match 'duplicate') { 'CHECK' } else { 'CHECK' }
+    $dupTxt = if ($dupRes -eq 'PASS') { 'none found' } elseif ($dupRes -eq 'FAIL') { 'duplicate MSSQLSvc SPN: read the setspn -X output below' } else { 'duplicates exist but none involve MSSQLSvc, or output unreadable: read the setspn -X output below' }
+    Add-Check 'K2' $dupRes 'No duplicate MSSQLSvc SPNs in the domain (setspn -X)' $dupTxt
 
     # --- SQL checks, through the listener over TCP (lands on the Primary Replica) ---
     $kServer = "tcp:$ListenerName"

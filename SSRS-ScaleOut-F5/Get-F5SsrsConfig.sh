@@ -18,7 +18,7 @@
 #
 # --show-names skips anonymization (passwords are still redacted). Internal use only.
 #
-# Version 2.0.0
+# Version 2.1.0
 
 set -u
 umask 077
@@ -100,14 +100,110 @@ PROFILES=$(tmsh -q list ltm virtual "$VS" profiles | awk '
     }')
 PERSIST=$(tmsh -q list ltm virtual "$VS" persist one-line | grep -oE 'persist \{.*\}' | grep -oE '[A-Za-z0-9_./-]+ \{ default' | awk '{print $1}')
 POOL=$(tmsh -q list ltm virtual "$VS" pool | awk '/ pool /{print $2}')
+RULES=$(tmsh -q list ltm virtual "$VS" rules | awk '/rules \{/{inr=1; next} inr && /\}/{inr=0} inr{for(i=1;i<=NF;i++) print $i}')
+ALLPROF=$(tmsh -q list ltm profile recursive one-line 2>/dev/null)
+
+# ptype <profile> : profile type (http, one-connect, ntlm, tcp, client-ssl, ...)
+ptype() {
+    echo "$ALLPROF" | awk -v n="$(base "$1")" '{ x = $4; sub(/.*\//, "", x); if (x == n) { print $3; exit } }'
+}
+# pdef <profile> : its one-line definition
+pdef() {
+    echo "$ALLPROF" | awk -v n="$(base "$1")" '{ x = $4; sub(/.*\//, "", x); if (x == n) { print; exit } }'
+}
+# prop <one-line definition> <property> : first value of that property
+prop() { echo "$1" | grep -oE "[ {]$2 [^ {}]+" | head -1 | awk '{print $2}'; }
+
+# ---------------------------------------------------------------------------
+# Checks for the SSRS errors (rsExecutionNotFound after "Session ... does not
+# belong to <user>"): with Windows authentication (NTLM / Negotiate) the
+# report server authenticates a TCP connection once (EnableAuthPersistence).
+# If the F5 shares one server-side connection between users (OneConnect),
+# user B's request can arrive on a connection that SSRS knows as user A.
+# ---------------------------------------------------------------------------
+CHECKS="$WORK/checks.txt"
+: > "$CHECKS"
+chk() { printf '[%-6s] %-3s %s\n                 %s\n' "$1" "$2" "$3" "$4" >> "$CHECKS"; }
+
+ONECONNECT=""; NTLM=""; HTTP=""; PTYPES=""
+for p in $PROFILES; do
+    t=$(ptype "$p")
+    PTYPES="$PTYPES $(base "$p")=${t:-?}"
+    case "$t" in
+        one-connect) ONECONNECT="$p" ;;
+        ntlm)        NTLM="$p" ;;
+        http)        HTTP="$p" ;;
+    esac
+done
+
+if [ -z "$ONECONNECT" ]; then
+    chk PASS F1 "No OneConnect profile on the virtual server (server connections are not shared between clients)" "profiles:$PTYPES"
+else
+    od=$(pdef "$ONECONNECT")
+    mask=$(prop "$od" source-mask); maxreuse=$(prop "$od" max-reuse); idle=$(prop "$od" idle-timeout-override)
+    if [ -n "$NTLM" ]; then
+        chk CHECK F1 "OneConnect '$(base "$ONECONNECT")' with NTLM profile '$(base "$NTLM")' (connections should be pooled per user)" "source-mask ${mask:-?}, max-reuse ${maxreuse:-?}. Confirm the NTLM profile is the one meant for OneConnect; if 'does not belong to' errors continue, remove OneConnect."
+    elif [ "$mask" = "255.255.255.255" ]; then
+        chk FAIL F1 "OneConnect '$(base "$ONECONNECT")' without NTLM profile, source-mask 255.255.255.255" "connections are shared only per client IP, but every user behind one proxy/NAT/Citrix address shares them: SSRS sees the wrong Windows user ('Session ... does not belong to'). Fix: remove OneConnect from this VS, or add an NTLM profile."
+    else
+        chk FAIL F1 "OneConnect '$(base "$ONECONNECT")' without NTLM profile (server connections shared between users)" "source-mask ${mask:-?}, max-reuse ${maxreuse:-?}, idle-timeout-override ${idle:-?}. With Windows authentication this gives 'Session ... does not belong to <user>' and rsExecutionNotFound. Fix: remove OneConnect from this VS (or add an NTLM profile), or set EnableAuthPersistence=False on SSRS."
+    fi
+fi
+
+if [ -n "$HTTP" ]; then
+    hd=$(pdef "$HTTP")
+    chk INFO F2 "HTTP profile '$(base "$HTTP")'" "insert-xforwarded-for $(prop "$hd" insert-xforwarded-for), oneconnect-transformations $(prop "$hd" oneconnect-transformations), redirect-rewrite $(prop "$hd" redirect-rewrite)"
+else
+    chk CHECK F2 "No HTTP profile (SSL passthrough or plain TCP)" "cookie persistence and OneConnect need an HTTP profile; with none the F5 cannot see the requests."
+fi
+
+if [ -n "$PERSIST" ]; then
+    pd=""; ptxt=""
+    for p in $PERSIST; do
+        pd=$(tmsh -q list ltm persistence recursive one-line 2>/dev/null | awk -v n="$(base "$p")" '{ x = $4; sub(/.*\//, "", x); if (x == n) { print; exit } }')
+        ptxt="$ptxt $(base "$p") (type $(echo "$pd" | awk '{print $3}'), timeout $(prop "$pd" timeout), method $(prop "$pd" method), match-across-virtuals $(prop "$pd" match-across-virtuals))"
+    done
+    chk PASS F3 "Default persistence on the virtual server" "$ptxt"
+else
+    chk FAIL F3 "No default persistence on the virtual server" "users can move between SSRS nodes between requests (only harmless while one node takes all traffic)."
+fi
+FB=$(tmsh -q list ltm virtual "$VS" fallback-persistence | awk '/fallback-persistence/{print $2}')
+[ -n "$FB" ] && [ "$FB" != "none" ] && chk INFO F3b "Fallback persistence" "$FB"
+
+SNAT=$(tmsh -q list ltm virtual "$VS" source-address-translation one-line | grep -oE 'type [a-z]+' | awk '{print $2}')
+chk INFO F4 "Source address translation: ${SNAT:-none}" "with SNAT, SSRS and SQL see the F5 self/SNAT address instead of the user's PC (expected)."
+
+if [ -n "$RULES" ]; then
+    chk CHECK F5 "iRules on the virtual server: $(for r in $RULES; do printf '%s ' "$(base "$r")"; done)" "read them in the iRules section: anything that changes Authorization, Cookie or Connection headers, or picks a pool member, can break SSRS sessions."
+else
+    chk PASS F5 "No iRules on the virtual server" ""
+fi
+
+if [ -n "$POOL" ]; then
+    pl=$(tmsh -q list ltm pool "$POOL" one-line all-properties 2>/dev/null)
+    chk INFO F6 "Pool load balancing" "load-balancing-mode $(prop "$pl" load-balancing-mode), min-active-members $(prop "$pl" min-active-members) (1 or more = priority groups), slow-ramp-time $(prop "$pl" slow-ramp-time)"
+fi
+
+for p in $PROFILES; do
+    t=$(ptype "$p")
+    if [ "$t" = "tcp" ] || [ "$t" = "fastl4" ]; then
+        td=$(pdef "$p")
+        chk INFO F7 "TCP profile '$(base "$p")' idle-timeout $(prop "$td" idle-timeout) s" "a short idle timeout closes authenticated connections; NTLM then authenticates again (harmless, slower)."
+    fi
+done
 
 {
-    echo "Get-F5SsrsConfig 2.0.0 - $(date '+%Y-%m-%d %H:%M:%S')"
+    echo "Get-F5SsrsConfig 2.1.0 - $(date '+%Y-%m-%d %H:%M:%S')"
     if [ "$SHOW_NAMES" = 1 ]; then
         echo "Read-only. Secrets redacted. NAMES NOT ANONYMIZED - internal use only."
     else
         echo "Read-only. Secrets redacted. Names, addresses and AD paths anonymized."
     fi
+
+    section "CHECKS (SSRS 'Session does not belong to' / rsExecutionNotFound)"
+    cat "$CHECKS"
+    echo
+    echo "PASS = as required. FAIL = fix needed. CHECK = read the detail. INFO = for the record."
 
     section "System"
     run show sys version
@@ -135,6 +231,19 @@ POOL=$(tmsh -q list ltm virtual "$VS" pool | awk '/ pool /{print $2}')
 
     section "SNAT and iRules"
     run list ltm virtual "$VS" source-address-translation rules
+    for r in $RULES; do
+        echo "--- iRule $r"
+        tmsh -q list ltm rule "$r" 2>&1 | redact
+    done
+
+    if [ -n "$ONECONNECT" ]; then
+        section "OneConnect statistics"
+        run show ltm profile one-connect "$(base "$ONECONNECT")" field-fmt
+    fi
+    if [ -n "$NTLM" ]; then
+        section "NTLM profile statistics"
+        run show ltm profile ntlm "$(base "$NTLM")" field-fmt
+    fi
 
     section "Statistics"
     run show ltm virtual "$VS" field-fmt

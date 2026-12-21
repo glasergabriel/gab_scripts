@@ -76,7 +76,16 @@ bash Get-F5SsrsConfig.sh vs_ssrs
 bash Get-F5SsrsConfig.sh vs_ssrs --show-names    # internal use only, not anonymized
 ```
 
-It uses only `tmsh list` and `tmsh show`, so it changes nothing. It captures:
+It uses only `tmsh list` and `tmsh show`, so it changes nothing. It starts with checks for the GEN finding
+(`rsExecutionNotFound` right after `Session ... does not belong to <user>`, 77% of the errors on GEN):
+- F1: OneConnect on the VS. With Windows authentication SSRS authenticates a TCP connection once
+  (`EnableAuthPersistence=True`); OneConnect shares server-side connections between users, so a request can
+  arrive on a connection SSRS knows as another user. FAIL without an NTLM profile. Fix: remove OneConnect (or add an
+  NTLM profile), or set `EnableAuthPersistence` to False on SSRS.
+- F2 HTTP profile, F3 persistence (type, timeout), F4 SNAT, F5 iRules (full text in the report), F6 pool
+  load balancing and priority groups, F7 TCP idle timeout
+
+It also captures:
 - the virtual server with all properties
 - every attached profile with all properties, including the TCP idle timeout, OneConnect and NTLM settings
 - the persistence profiles

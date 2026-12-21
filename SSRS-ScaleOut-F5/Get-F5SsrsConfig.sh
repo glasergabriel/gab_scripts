@@ -18,7 +18,7 @@
 #
 # --show-names skips anonymization (passwords are still redacted). Internal use only.
 #
-# Version 2.1.0
+# Version 2.1.1
 
 set -u
 umask 077
@@ -170,7 +170,9 @@ fi
 FB=$(tmsh -q list ltm virtual "$VS" fallback-persistence | awk '/fallback-persistence/{print $2}')
 [ -n "$FB" ] && [ "$FB" != "none" ] && chk INFO F3b "Fallback persistence" "$FB"
 
-SNAT=$(tmsh -q list ltm virtual "$VS" source-address-translation one-line | grep -oE 'type [a-z]+' | awk '{print $2}')
+# A property group (source-address-translation) cannot take one-line or a second property: read the whole VS once.
+VSLINE=$(tmsh -q list ltm virtual "$VS" one-line 2>/dev/null)
+SNAT=$(echo "$VSLINE" | grep -oE 'source-address-translation \{[^}]*\}' | grep -oE 'type [a-z]+' | awk '{print $2}')
 chk INFO F4 "Source address translation: ${SNAT:-none}" "with SNAT, SSRS and SQL see the F5 self/SNAT address instead of the user's PC (expected)."
 
 if [ -n "$RULES" ]; then
@@ -193,7 +195,7 @@ for p in $PROFILES; do
 done
 
 {
-    echo "Get-F5SsrsConfig 2.1.0 - $(date '+%Y-%m-%d %H:%M:%S')"
+    echo "Get-F5SsrsConfig 2.1.1 - $(date '+%Y-%m-%d %H:%M:%S')"
     if [ "$SHOW_NAMES" = 1 ]; then
         echo "Read-only. Secrets redacted. NAMES NOT ANONYMIZED - internal use only."
     else
@@ -230,7 +232,8 @@ done
     fi
 
     section "SNAT and iRules"
-    run list ltm virtual "$VS" source-address-translation rules
+    echo "# tmsh list ltm virtual $VS one-line (source-address-translation and rules)"
+    echo "$VSLINE" | grep -oE 'source-address-translation \{[^}]*\}|rules \{[^}]*\}' | redact
     for r in $RULES; do
         echo "--- iRule $r"
         tmsh -q list ltm rule "$r" 2>&1 | redact

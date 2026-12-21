@@ -53,6 +53,16 @@
     Full path of RSReportServer.config on the nodes, if WMI cannot supply it and SSRS is
     not in the default folder.
 
+.PARAMETER ListenerName
+    AG listener the catalog is reached through (for example AN_AG_PRD_HADR). Default: the catalog
+    server name read from WMI, without a tcp: prefix. Used by the Kerberos checks (K1-K10).
+
+.PARAMETER SqlServiceAccount
+    Account the SQL Server engine runs as (DOMAIN\name). Optional: lists its SPNs.
+
+.PARAMETER SqlPort
+    TCP port of the listener, for the MSSQLSvc SPN names. Default 1433.
+
 .PARAMETER ShowNames
     Do not anonymize. For use inside your organization only.
 
@@ -70,13 +80,16 @@ param(
     [string]$VipFqdn,
     [string]$ServiceAccount,
     [int]$Days = 7,
+    [string]$ListenerName,
+    [string]$SqlServiceAccount,
+    [int]$SqlPort = 1433,
     [string]$ConfigPath,
     [switch]$ShowNames,
     [string]$OutputFolder = (Get-Location).Path
 )
 
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '1.1.0'
+$ScriptVersion = '1.2.0'
 $script:SqlDown = $false
 
 # ---------------------------------------------------------------------------
@@ -151,6 +164,7 @@ $collectNode = {
             ExtendedProtectionLevel    = & $text '//Authentication/RSWindowsExtendedProtectionLevel'
             ExtendedProtectionScenario = & $text '//Authentication/RSWindowsExtendedProtectionScenario'
             EnableAuthPersistence      = & $text '//Authentication/EnableAuthPersistence'
+            DatabaseQueryTimeout       = & $text '//DatabaseQueryTimeout'
         }
 
         # MachineKey: never output the keys, only a short hash to compare nodes.
@@ -191,6 +205,31 @@ $collectNode = {
             ForEach-Object { $_.Name })
         $r.Config = $c
     } catch { $r.Errors += "Config: $($_.Exception.Message)" }
+
+    # --- SSRS log scan (newest 3 log files): counts only, no log text is kept ---
+    try {
+        $logDir = Join-Path (Split-Path -Parent (Split-Path -Parent $configPath)) 'LogFiles'
+        if (Test-Path -LiteralPath $logDir) {
+            $files = @(Get-ChildItem -LiteralPath $logDir -Filter '*.log' -File |
+                Sort-Object LastWriteTime -Descending | Select-Object -First 3)
+            $count = {
+                param($rx)
+                $n = 0
+                foreach ($f in $files) { $n += @(Select-String -LiteralPath $f.FullName -Pattern $rx -ErrorAction SilentlyContinue).Count }
+                $n
+            }
+            $r.LogScan = [ordered]@{
+                Files                     = $files.Count
+                OldestFileWritten         = if ($files.Count) { $files[-1].LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss') } else { $null }
+                ExecutionNotFound         = & $count 'rsExecutionNotFound'
+                Error5023                 = & $count '\b5023\b'
+                CleanExpiredSessionsTimeouts = & $count '(?i)CleanExpiredSessions.*(timeout|timed out)|(timeout|timed out).*CleanExpiredSessions'
+                SqlTimeouts               = & $count '(?i)Timeout expired'
+            }
+        } else {
+            $r.Errors += 'LogScan: LogFiles folder not found next to the config'
+        }
+    } catch { $r.Errors += "LogScan: $($_.Exception.Message)" }
 
     # --- Loopback check registry values ---
     try {
@@ -384,6 +423,156 @@ if ($ServiceAccount -and $ServiceAccount -notmatch '^(NT SERVICE|NT AUTHORITY)\\
 if ($spn.Count) { $report.Spn = $spn }
 
 # ---------------------------------------------------------------------------
+# 3b. Kerberos checks K1-K10 (Amnon's action plan of 21 Dec 2026). Read-only.
+#     Run this on the SSRS node that hosts the Primary Replica (GEN) so the
+#     "own connection" check (K3) tests the same loopback path SSRS uses.
+# ---------------------------------------------------------------------------
+if (-not $ListenerName -and $SqlInstance) { $ListenerName = (($SqlInstance -split '[\\,]')[0]) -replace '^(?i)tcp:', '' }
+$kerb = [ordered]@{ Listener = $ListenerName; Port = $SqlPort; Queries = @(); Spn = [ordered]@{}; Checks = @() }
+
+function Add-Check([string]$Id, [string]$Result, [string]$Check, [string]$Detail) {
+    $kerb.Checks += [pscustomobject]@{ Id = $Id; Result = $Result; Check = $Check; Detail = $Detail }
+}
+
+if ($ListenerName) {
+    Write-Host "Kerberos checks: listener $ListenerName"
+
+    # --- K1 / K2: MSSQLSvc SPNs ---
+    $domainSuffix = if ($VipFqdn -and $VipFqdn -match '\.') { $VipFqdn.Substring($VipFqdn.IndexOf('.') + 1) } else { $env:USERDNSDOMAIN }
+    function Get-SqlSpnNames([string]$HostName) {
+        if (-not $HostName) { return @() }
+        $short = $HostName.Split('.')[0]
+        $fqdn  = if ($HostName -match '\.') { $HostName } elseif ($domainSuffix) { "$short.$domainSuffix" } else { $null }
+        $names = @("MSSQLSvc/$short", "MSSQLSvc/${short}:$SqlPort")
+        if ($fqdn) { $names += "MSSQLSvc/$fqdn"; $names += "MSSQLSvc/${fqdn}:$SqlPort" }
+        $names
+    }
+    $listenerSpns = @(Get-SqlSpnNames $ListenerName)
+    $nodeSpns     = @($report.Nodes | ForEach-Object { Get-SqlSpnNames $_.Computer } | Select-Object -Unique)
+    foreach ($n in @($listenerSpns) + @($nodeSpns)) {
+        if (-not $kerb.Spn.Contains($n)) { $kerb.Spn[$n] = Invoke-Setspn -Arguments @('-Q', $n) }
+    }
+    if ($SqlServiceAccount) { $kerb.Spn["Account $SqlServiceAccount"] = Invoke-Setspn -Arguments @('-L', $SqlServiceAccount) }
+    $kerb.Spn['Duplicate SPN search (setspn -X)'] = Invoke-Setspn -Arguments @('-X')
+
+    $spnState = {
+        param([string]$Name)
+        $out = [string]$kerb.Spn[$Name]
+        $owners = @(($out -split "\r?\n") | Where-Object { $_ -match '^\s*CN=' }).Count
+        if ($out -match 'No such SPN found') { 'missing' }
+        elseif ($owners -eq 1) { 'ok' }
+        elseif ($owners -gt 1) { "owned by $owners accounts" }
+        else { 'unreadable' }
+    }
+    $badL = @(foreach ($n in $listenerSpns) { $s = & $spnState $n; if ($s -ne 'ok') { "$n ($s)" } })
+    $badN = @(foreach ($n in $nodeSpns)     { $s = & $spnState $n; if ($s -ne 'ok') { "$n ($s)" } })
+    Add-Check 'K1a' $(if ($badL.Count) { 'FAIL' } else { 'PASS' }) 'MSSQLSvc SPNs for the listener (short, FQDN, port): exactly one owner each' $(if ($badL.Count) { $badL -join '; ' } else { "$($listenerSpns.Count) names checked" })
+    Add-Check 'K1b' $(if ($badN.Count) { 'CHECK' } else { 'PASS' }) 'MSSQLSvc SPNs for the SSRS/SQL nodes: exactly one owner each' $(if ($badN.Count) { $badN -join '; ' } else { "$($nodeSpns.Count) names checked" })
+    $dupOut = [string]$kerb.Spn['Duplicate SPN search (setspn -X)']
+    Add-Check 'K2' $(if ($dupOut -match 'found 0 groups of duplicate SPNs') { 'PASS' } elseif ($dupOut -match 'duplicate') { 'FAIL' } else { 'CHECK' }) 'No duplicate SPNs in the domain (setspn -X)' $(if ($dupOut -match 'found 0 groups of duplicate SPNs') { 'none found' } else { 'read the setspn -X output below' })
+
+    # --- SQL checks, through the listener over TCP (lands on the Primary Replica) ---
+    $kServer = "tcp:$ListenerName"
+    $acctShort = if ($ServiceAccount -and $ServiceAccount -notmatch '^(NT SERVICE|NT AUTHORITY)\\') { (($ServiceAccount -split '\\')[-1]) -replace "'", "''" } else { $null }
+    $who = "s.program_name LIKE N'%Report Server%'"
+    if ($acctShort) { $who = "s.login_name LIKE N'%$acctShort%' OR $who" }
+
+    $kq = @()
+    $kq += Get-QueryResult 'K3 this script''s own connection (run it on the SSRS node)' $kServer $ReportServerDb @'
+SELECT @@SERVERNAME AS ServerName, c.auth_scheme, c.net_transport, c.client_net_address
+FROM sys.dm_exec_connections AS c WHERE c.session_id = @@SPID;
+'@
+    $kq += Get-QueryResult 'K4/K9 report server connections by authentication scheme' $kServer $ReportServerDb @"
+SELECT s.login_name, c.auth_scheme, c.net_transport, c.client_net_address, COUNT(*) AS connections
+FROM sys.dm_exec_connections AS c
+JOIN sys.dm_exec_sessions    AS s ON s.session_id = c.session_id
+WHERE $who
+GROUP BY s.login_name, c.auth_scheme, c.net_transport, c.client_net_address
+ORDER BY connections DESC;
+"@
+    $kq += Get-QueryResult 'K6 SessionLock rows versus active sessions' $kServer $tempDb @'
+SELECT (SELECT COUNT_BIG(*) FROM dbo.SessionLock WITH (NOLOCK)) AS SessionLockRows,
+       (SELECT COUNT_BIG(*) FROM dbo.SessionData WITH (NOLOCK)) AS SessionDataRows;
+'@
+    $kq += Get-QueryResult 'K7 ReportServer database file growth' $kServer $ReportServerDb @'
+SELECT name AS LogicalName, type_desc AS Type, size * 8 / 1024 AS SizeMB, is_percent_growth AS IsPercent,
+       CASE WHEN is_percent_growth = 1 THEN growth ELSE growth * 8 / 1024 END AS GrowthMBorPct
+FROM sys.database_files;
+'@
+    $kerb.Queries = $kq
+    $byName = { param($p) @($kq | Where-Object { $_.Name -like "$p*" } | Select-Object -First 1)[0] }
+
+    # K3
+    $r3 = & $byName 'K3'
+    if ($r3.Error) { Add-Check 'K3' 'CHECK' 'Own connection to the listener uses Kerberos (loopback test)' $r3.Error }
+    else {
+        $row = $r3.Rows | Select-Object -First 1
+        Add-Check 'K3' $(if ($row.auth_scheme -eq 'KERBEROS' -and $row.net_transport -eq 'TCP') { 'PASS' } else { 'FAIL' }) 'Own connection to the listener uses Kerberos over TCP (run on the SSRS node; FAIL on GEN only = loopback)' "scheme $($row.auth_scheme), transport $($row.net_transport), server $($row.ServerName)"
+    }
+
+    # K4 / K9
+    $r4 = & $byName 'K4'
+    if ($r4.Error) {
+        Add-Check 'K4' 'CHECK' 'All report server connections use Kerberos' $r4.Error
+        Add-Check 'K9' 'CHECK' 'Report server connections use TCP, not Shared Memory' $r4.Error
+    } elseif (-not $r4.Rows.Count) {
+        Add-Check 'K4' 'CHECK' 'All report server connections use Kerberos' 'no report server connections found: open a few reports and run again'
+        Add-Check 'K9' 'CHECK' 'Report server connections use TCP, not Shared Memory' 'no connections found'
+    } else {
+        $ntlm = @($r4.Rows | Where-Object { $_.auth_scheme -ne 'KERBEROS' })
+        $nNtlm = ($ntlm | Measure-Object connections -Sum).Sum
+        $nAll  = ($r4.Rows | Measure-Object connections -Sum).Sum
+        Add-Check 'K4' $(if ($ntlm.Count) { 'FAIL' } else { 'PASS' }) 'All report server connections use Kerberos (after klist purge / service restart)' "$([int]$nNtlm) of $nAll connections are not Kerberos"
+        $shm = @($r4.Rows | Where-Object { $_.net_transport -ne 'TCP' })
+        Add-Check 'K9a' $(if ($shm.Count) { 'FAIL' } else { 'PASS' }) 'Report server connections use TCP, not Shared Memory' $(if ($shm.Count) { "$($shm.Count) group(s) not on TCP" } else { 'all TCP' })
+    }
+
+    # K6
+    $r6 = & $byName 'K6'
+    if ($r6.Error) { Add-Check 'K6' 'CHECK' 'SessionLock rows cleaned up' $r6.Error }
+    else {
+        $row = $r6.Rows | Select-Object -First 1
+        $lock = [int64]$row.SessionLockRows; $data = [int64]$row.SessionDataRows
+        Add-Check 'K6' $(if ($lock -gt (2 * $data + 100)) { 'FAIL' } else { 'PASS' }) 'Orphaned SessionLock rows cleaned (reported before the fix: 10,832 against about 164 sessions)' "SessionLock $lock, SessionData $data"
+    }
+
+    # K7
+    $r7 = & $byName 'K7'
+    if ($r7.Error) { Add-Check 'K7' 'CHECK' 'Auto-growth: data file 256 MB, log file 1024 MB, fixed' $r7.Error }
+    else {
+        $bad = @(foreach ($f in $r7.Rows) {
+            $want = if ($f.Type -eq 'LOG') { 1024 } else { 256 }
+            if ($f.IsPercent -or [int]$f.GrowthMBorPct -ne $want) { "$($f.LogicalName) ($($f.Type)): $($f.GrowthMBorPct)$(if ($f.IsPercent) { '%' } else { ' MB' }), want $want MB" }
+        })
+        Add-Check 'K7' $(if ($bad.Count) { 'FAIL' } else { 'PASS' }) 'Auto-growth: data file 256 MB, log file 1024 MB, fixed (log size and backup: see the file list)' $(if ($bad.Count) { $bad -join '; ' } else { 'as required' })
+    }
+
+    # K8, K9b, K10 from the per-node data
+    foreach ($n in $report.Nodes) {
+        $nm = $n.Computer
+        if ($n.LogScan) {
+            $t = [int]$n.LogScan.CleanExpiredSessionsTimeouts
+            Add-Check 'K8' $(if ($t -gt 0) { 'FAIL' } else { 'PASS' }) "CleanExpiredSessions without timeouts, $nm (newest $($n.LogScan.Files) log files)" "cleanup timeouts $t, rsExecutionNotFound $($n.LogScan.ExecutionNotFound), error 5023 $($n.LogScan.Error5023), SQL timeouts $($n.LogScan.SqlTimeouts)"
+        } else { Add-Check 'K8' 'CHECK' "CleanExpiredSessions without timeouts, $nm" 'log scan not available' }
+        $db = [string]$n.DatabaseServer
+        Add-Check 'K9b' $(if ($db -match '^(?i)tcp:') { 'PASS' } else { 'CHECK' }) "Catalog server set as tcp:<listener> in Configuration Manager, $nm" "configured value: $db"
+        $to = if ($n.Config) { [string]$n.Config.DatabaseQueryTimeout } else { $null }
+        Add-Check 'K10a' $(if ($to -eq '120') { 'PASS' } elseif ($to) { 'FAIL' } else { 'CHECK' }) "DatabaseQueryTimeout = 120, $nm" "found: $(if ($to) { $to } else { 'not in the config file or config unreadable' })"
+    }
+    $hashes = @($report.Nodes | Where-Object { $_.Config -and $_.Config.MachineKey.Present } | ForEach-Object { $_.Config.MachineKey.Hash })
+    if ($report.Nodes.Count -gt 1) {
+        Add-Check 'K10b' $(if ($hashes.Count -eq $report.Nodes.Count -and @($hashes | Select-Object -Unique).Count -eq 1) { 'PASS' } else { 'FAIL' }) 'MachineKey identical on all nodes (hash)' "$($hashes.Count) of $($report.Nodes.Count) nodes readable, $(@($hashes | Select-Object -Unique).Count) distinct hash(es)"
+    } else {
+        Add-Check 'K10b' 'CHECK' 'MachineKey identical on all nodes (hash)' 'only one node given: add the other node to -ComputerName'
+    }
+    Add-Check 'K5' 'MANUAL' 'F5 sticky sessions (persistence profile on the VIP)' 'tmsh list ltm virtual vs_ssrs persist (F5 owner)'
+    Add-Check 'K4*' 'MANUAL' 'Purge and restart before K4 counts' 'klist -li 0x3e7 purge, or restart the ReportServer service (drained), then open a few reports and re-run this script'
+} else {
+    Write-Warning 'No listener name (give -ListenerName); skipping the Kerberos checks.'
+}
+$report.Kerberos = $kerb
+
+# ---------------------------------------------------------------------------
 # 4. Anonymize: every server name, IP, domain, account, AD path, URL host,
 #    GUID and report path becomes a token (NODE1, SQLHOST1, VIP1, IP1, DN1, ...).
 #    The same value always gets the same token, so nodes can still be compared.
@@ -545,11 +734,16 @@ if ($Anonymize) {
     }
     Register-SqlInstance $SqlInstance
     Register-Account $ServiceAccount
+    Register-Account $SqlServiceAccount
+    Register-Host $ListenerName 'SQLHOST'
     Register-Host $env:COMPUTERNAME 'HOST'
-    if ($report.Sql) {
-        foreach ($qr in $report.Sql.Queries) {
+    $allQueries = @()
+    if ($report.Sql) { $allQueries += @($report.Sql.Queries) }
+    if ($report.Kerberos) { $allQueries += @($report.Kerberos.Queries) }
+    if ($allQueries.Count) {
+        foreach ($qr in $allQueries) {
             foreach ($row in $qr.Rows) {
-                foreach ($col in 'MachineName', 'InstanceName') {
+                foreach ($col in 'MachineName', 'InstanceName', 'ServerName') {
                     if ($row.PSObject.Properties[$col] -and $row.$col) { Register-Host (($row.$col -split '\\')[0]) 'NODE' }
                 }
                 # Report paths can name departments or customers: replace them outright.
@@ -665,6 +859,25 @@ if ($report.Dns -or $report.Spn) {
         Add-Line
     }
     if ($report.Spn) { foreach ($k in $report.Spn.Keys) { Add-Line "-- setspn for $k"; Add-Line $report.Spn[$k]; Add-Line } }
+}
+
+if ($report.Kerberos -and $report.Kerberos.Checks.Count) {
+    Add-Header 'KERBEROS CHECKS (action plan of 21 Dec 2026)'
+    foreach ($ck in $report.Kerberos.Checks) {
+        Add-Line ('[{0,-6}] {1,-4} {2}' -f $ck.Result, $ck.Id, $ck.Check)
+        if ($ck.Detail) { Add-Line ('                 {0}' -f $ck.Detail) }
+    }
+    Add-Line
+    Add-Line 'PASS = as required. FAIL = fix needed. CHECK = could not decide, read the detail. MANUAL = do by hand.'
+    Add-Line
+    foreach ($qr in $report.Kerberos.Queries) {
+        Add-Line "-- $($qr.Name)"
+        if ($qr.Error) { Add-Line "   ERROR: $($qr.Error)" }
+        elseif (-not $qr.Rows.Count) { Add-Line '   (no rows)' }
+        else { Add-Block ($qr.Rows | Format-Table -AutoSize) }
+        Add-Line
+    }
+    foreach ($k in $report.Kerberos.Spn.Keys) { Add-Line "-- setspn for $k"; Add-Line $report.Kerberos.Spn[$k]; Add-Line }
 }
 
 $text = $sb.ToString()

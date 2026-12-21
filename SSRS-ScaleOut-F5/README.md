@@ -468,7 +468,15 @@ backups and NTFS permissions instead.
 
 ## Phase 6: verification tests for the 21 Dec action plan (Amnon)
 
-One test per action in Amnon's mail of 21 Dec 2026. Run on GEN-PRD-MDB3 (SSRS and Primary Replica of
+One test per action in Amnon's mail of 21 Dec 2026. `Get-SsrsNlbConfig.ps1` runs K1-K4 and K6-K10 and prints
+PASS / FAIL / CHECK / MANUAL per test (read-only; run it on GEN, with both nodes in `-ComputerName`):
+
+```powershell
+.\Get-SsrsNlbConfig.ps1 -ComputerName GEN-PRD-MDB3,TA-PRD-MDB3 -ListenerName AN_AG_PRD_HADR `
+    -VipFqdn <vip-fqdn> -SqlServiceAccount <DOMAIN>\<sql-svc>
+```
+
+K5 (F5) stays manual. The queries and commands below show what each check does. Run on GEN-PRD-MDB3 (SSRS and Primary Replica of
 `AN_AG_PRD_HADR`); where noted, compare with TA-PRD-MDB3. Symptom being fixed: `MSITE\Reports-Svc` falls back to
 NTLM (error 5023) and `rsExecutionNotFound` appears only on GEN.
 

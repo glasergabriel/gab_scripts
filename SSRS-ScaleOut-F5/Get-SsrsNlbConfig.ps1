@@ -94,7 +94,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '1.4.3'
+$ScriptVersion = '1.4.4'
 $script:SqlDown = [bool]$SkipSql
 
 # ---------------------------------------------------------------------------
@@ -256,36 +256,65 @@ $collectNode = {
         }
     } catch { $ErrorActionPreference = 'Stop'; $r.Errors += "klist: $($_.Exception.Message)" }
 
-    # --- How does SSRS reach SQL? Live TCP connections of the SSRS process (no SQL access needed) ---
+    # --- How does SSRS reach SQL? Live TCP connections (no SQL access needed) ---
     # Shared Memory and Named Pipes leave no TCP connection, so "none while SSRS is busy" points to them.
+    # Uses netstat -ano and .NET, not Get-NetTCPConnection / Get-NetIPAddress: those CIM cmdlets returned
+    # nothing on one production node, which made the node look idle.
     try {
-        $tr = [ordered]@{ ProcessFound = $false; Prefix = $null; Host = $null; HostIsLocal = $null; LocalSqlService = $null; TcpToSqlPort = 0; RemoteAddresses = @(); LoopbackOrLocal = 0 }
+        $tr = [ordered]@{ ProcessFound = $false; Prefix = $null; Host = $null; HostIsLocal = $null; LocalSqlService = $null; TcpToSqlPort = 0; RemoteAddresses = @(); LoopbackOrLocal = 0; Source = 'netstat' }
+
+        $ErrorActionPreference = 'Continue'
+        $conns = @(foreach ($line in @(& netstat.exe -ano -p TCP 2>$null) + @(& netstat.exe -ano -p TCPv6 2>$null)) {
+            $m = [regex]::Match([string]$line, '^\s*TCP\s+(\S+):(\d+)\s+(\S+):(\d+)\s+(\S+)\s+(\d+)\s*$')
+            if ($m.Success) {
+                [pscustomobject]@{
+                    LocalAddress  = $m.Groups[1].Value.Trim('[', ']')
+                    LocalPort     = [int]$m.Groups[2].Value
+                    RemoteAddress = $m.Groups[3].Value.Trim('[', ']')
+                    RemotePort    = [int]$m.Groups[4].Value
+                    State         = $m.Groups[5].Value
+                    OwningProcess = [int]$m.Groups[6].Value
+                }
+            }
+        })
+        $ErrorActionPreference = 'Stop'
+        $tr.NetstatRows = $conns.Count
+
+        $localIps = @([System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() |
+            ForEach-Object { $_.GetIPProperties().UnicastAddresses } |
+            ForEach-Object { ($_.Address.IPAddressToString -split '%')[0] } | Select-Object -Unique)
+        $localAll = @($localIps) + @('127.0.0.1', '::1', '0.0.0.0', '::')
+        $tr.LocalIPv4 = @($localIps | Where-Object { $_ -match '^\d+\.\d+\.\d+\.\d+$' -and $_ -ne '127.0.0.1' })
+
         $dbs = [string]$r.DatabaseServer
         if ($dbs) {
             if ($dbs -match '^(?i)(tcp|np|lpc):') { $tr.Prefix = $Matches[1].ToLower() }
             $h = ($dbs -replace '^(?i)(tcp|np|lpc):', '') -split '[\\,]' | Select-Object -First 1
             $tr.Host = $h
-            $localIps = @(Get-NetIPAddress -ErrorAction SilentlyContinue | ForEach-Object { $_.IPAddress })
             try {
                 $ips = @([System.Net.Dns]::GetHostAddresses($h) | ForEach-Object { $_.ToString() })
-                $tr.HostIsLocal = [bool](@($ips | Where-Object { $_ -in $localIps -or $_ -in @('127.0.0.1', '::1') }).Count)
                 $tr.HostAddresses = $ips
+                $tr.HostIsLocal = [bool](@($ips | Where-Object { $_ -in $localAll }).Count)
             } catch { $tr.HostIsLocal = $null }
         }
         $tr.LocalSqlService = [bool](@(Get-Service -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq 'MSSQLSERVER' -or $_.Name -like 'MSSQL$*' } | Where-Object { $_.Status -eq 'Running' }).Count)
+
+        $est = @($conns | Where-Object { $_.State -eq 'ESTABLISHED' })
         # SSRS 2022 runs several processes; all of them open catalog connections.
         $procs = @(Get-Process -Name RSHostingService, ReportingServicesService, RSPortal, RSPowerBI, RSManagement -ErrorAction SilentlyContinue)
+        $tr.SsrsProcesses = @($procs | ForEach-Object { "$($_.Name)/$($_.Id)" })
         if ($procs.Count) {
             $tr.ProcessFound = $true
-            $localIps2 = @(Get-NetIPAddress -ErrorAction SilentlyContinue | ForEach-Object { $_.IPAddress }) + @('127.0.0.1', '::1')
-            $c = @(Get-NetTCPConnection -OwningProcess @($procs | ForEach-Object { $_.Id }) -State Established -ErrorAction SilentlyContinue | Where-Object { $_.RemotePort -eq $Port })
+            $pids = @($procs | ForEach-Object { $_.Id })
+            $c = @($est | Where-Object { $_.OwningProcess -in $pids -and $_.RemotePort -eq $Port })
             $tr.TcpToSqlPort = $c.Count
             $tr.RemoteAddresses = @($c | ForEach-Object { $_.RemoteAddress } | Select-Object -Unique)
-            $tr.LoopbackOrLocal = @($c | Where-Object { $_.RemoteAddress -in $localIps2 }).Count
+            $tr.LoopbackOrLocal = @($c | Where-Object { $_.RemoteAddress -in $localAll }).Count
         }
-        # Diagnostics (same as netstat -ano | findstr :<port>): every established connection on the SQL port,
-        # grouped by owning process and by side (Client = this machine connects out, Server = SQL here accepts).
-        $all = @(Get-NetTCPConnection -State Established -ErrorAction SilentlyContinue | Where-Object { $_.RemotePort -eq $Port -or $_.LocalPort -eq $Port })
+
+        # Every established connection on the SQL port, by owning process and side
+        # (Client = this machine connects out, Server = SQL here accepts).
+        $all = @($est | Where-Object { $_.RemotePort -eq $Port -or $_.LocalPort -eq $Port })
         $tr.PortConnections = @($all | Group-Object OwningProcess, { if ($_.RemotePort -eq $Port) { 'Client' } else { 'Server' } } | ForEach-Object {
             $first = $_.Group[0]
             [ordered]@{
@@ -296,12 +325,12 @@ $collectNode = {
                 Peers   = @($_.Group | ForEach-Object { $_.RemoteAddress } | Select-Object -Unique)
             }
         })
+
         # Ports the local SQL engine listens on (if SQL is not on $Port, K12 looks at the wrong port)
         $sqlPids = @(Get-Process -Name sqlservr -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
-        $tr.SqlListenPorts = if ($sqlPids.Count) { @(Get-NetTCPConnection -State Listen -OwningProcess $sqlPids -ErrorAction SilentlyContinue | ForEach-Object { $_.LocalPort } | Sort-Object -Unique) } else { @() }
-        $tr.LocalIPv4 = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -ne '127.0.0.1' } | ForEach-Object { $_.IPAddress })
+        $tr.SqlListenPorts = @($conns | Where-Object { $_.State -eq 'LISTENING' -and $_.OwningProcess -in $sqlPids } | ForEach-Object { $_.LocalPort } | Sort-Object -Unique)
         $r.SqlTransport = $tr
-    } catch { $r.Errors += "SqlTransport: $($_.Exception.Message)" }
+    } catch { $ErrorActionPreference = 'Stop'; $r.Errors += "SqlTransport: $($_.Exception.Message)" }
 
     # --- Loopback check registry values ---
     try {
@@ -643,7 +672,8 @@ FROM sys.database_files;
         if ($n.SqlTransport) {
             $st = $n.SqlTransport
             $portHint = ''
-            if (@($st.SqlListenPorts).Count -and -not (@($st.SqlListenPorts) -contains $SqlPort)) { $portHint = " NOTE: local SQL listens on $(@($st.SqlListenPorts) -join ', '), not ${SqlPort}: re-run with -SqlPort." }
+            $lp = @(@($st.SqlListenPorts) | Where-Object { "$_" -ne '' })
+            if ($lp.Count -and -not ($lp -contains $SqlPort)) { $portHint = " NOTE: local SQL listens on $($lp -join ', '), not ${SqlPort}: re-run with -SqlPort." }
             $srvSide = @(@($st.PortConnections) | Where-Object { $_.Side -eq 'Server' } | Measure-Object Count -Sum).Sum
             if ($srvSide) { $portHint += " Local SQL accepts $srvSide connection(s) on port $SqlPort (see the per-process table)." }
             if (-not $st.ProcessFound) { Add-Check 'K12' 'CHECK' "SSRS reaches SQL over TCP (live connections), $nm" 'no SSRS process found (RSHostingService, ReportingServicesService, RSPortal, RSPowerBI, RSManagement)' }
@@ -927,6 +957,8 @@ foreach ($n in $report.Nodes) {
             CatalogResolvesTo   = (@($n.SqlTransport.HostAddresses) -join ', ')
             LocalIPv4           = (@($n.SqlTransport.LocalIPv4) -join ', ')
             SqlListenPorts      = (@($n.SqlTransport.SqlListenPorts) -join ', ')
+            SsrsProcesses       = (@($n.SqlTransport.SsrsProcesses) -join ', ')
+            NetstatRows         = $n.SqlTransport.NetstatRows
         } | Format-List)
         if (@($n.SqlTransport.PortConnections).Count) {
             Add-Line "-- All established connections on port $SqlPort, by process (Client = connects out, Server = local SQL accepts)"

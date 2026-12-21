@@ -107,7 +107,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '1.5.0'
+$ScriptVersion = '1.5.1'
 $script:SqlDown = [bool]$SkipSql
 
 # ---------------------------------------------------------------------------
@@ -182,7 +182,9 @@ $collectNode = {
             ExtendedProtectionLevel    = & $text '//Authentication/RSWindowsExtendedProtectionLevel'
             ExtendedProtectionScenario = & $text '//Authentication/RSWindowsExtendedProtectionScenario'
             EnableAuthPersistence      = & $text '//Authentication/EnableAuthPersistence'
-            DatabaseQueryTimeout       = & $text '//DatabaseQueryTimeout'
+            # Case-insensitive: hand-edited configs sometimes spell it DataBaseQueryTimeout and XPath is case-sensitive.
+            DatabaseQueryTimeout       = (@($x.SelectNodes("//*[translate(local-name(),'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz')='databasequerytimeout']") | ForEach-Object { $_.InnerText.Trim() }) | Select-Object -First 1)
+            DatabaseQueryTimeoutPath   = (@($x.SelectNodes("//*[translate(local-name(),'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz')='databasequerytimeout']") | ForEach-Object { $p = $_; $s = $_.Name; while ($p.ParentNode -and $p.ParentNode.NodeType -eq 'Element') { $p = $p.ParentNode; $s = "$($p.Name)/$s" }; $s }) | Select-Object -First 1)
         }
 
         # MachineKey: never output the keys, only a short hash to compare nodes.
@@ -697,7 +699,7 @@ FROM sys.database_files;
         $db = [string]$n.DatabaseServer
         Add-Check 'K9b' $(if ($db -match '^(?i)tcp:') { 'PASS' } else { 'CHECK' }) "Catalog server set as tcp:<listener> in Configuration Manager, $nm" "configured value: $db"
         $to = if ($n.Config) { [string]$n.Config.DatabaseQueryTimeout } else { $null }
-        Add-Check 'K10a' $(if ($to -eq '120') { 'PASS' } elseif ($to) { 'FAIL' } else { 'CHECK' }) "DatabaseQueryTimeout = 120, $nm" "found: $(if ($to) { $to } else { 'not in the config file or config unreadable' })"
+        Add-Check 'K10a' $(if ($to -eq '120') { 'PASS' } elseif ($to) { 'FAIL' } else { 'CHECK' }) "DatabaseQueryTimeout = 120, $nm" "found: $(if ($to) { "$to (at $($n.Config.DatabaseQueryTimeoutPath))" } else { 'not in the config file or config unreadable' })"
     }
     $hashes = @($report.Nodes | Where-Object { $_.Config -and $_.Config.MachineKey.Present } | ForEach-Object { $_.Config.MachineKey.Hash })
     if ($report.Nodes.Count -gt 1) {

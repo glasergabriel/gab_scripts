@@ -114,7 +114,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '1.6.0'
+$ScriptVersion = '1.7.0'
 $script:SqlDown = [bool]$SkipSql
 
 # ---------------------------------------------------------------------------
@@ -596,6 +596,41 @@ if ($PersistenceRequests -gt 0) {
 }
 
 # ---------------------------------------------------------------------------
+# 3a2. SSRS system properties (K13) through the SOAP API, read-only (GetSystemProperties).
+#      SessionAccessTimeout (default 600 s) can expire a session that SessionTimeout
+#      would still keep: a user idle longer than it gets rsExecutionNotFound.
+#      A property that was never set is not returned: then the default applies.
+# ---------------------------------------------------------------------------
+$propUrl = if ($VipFqdn) { "https://$VipFqdn/ReportServer" } else { @($report.Nodes | ForEach-Object { if ($_.Config) { $_.Config.UrlRoot } } | Where-Object { $_ }) | Select-Object -First 1 }
+$sysProps = [ordered]@{ Url = $null; Values = [ordered]@{}; NotSet = @(); Error = $null }
+if ($propUrl) {
+    $sysProps.Url = ($propUrl.TrimEnd('/')) + '/ReportService2010.asmx'
+    Write-Host "SSRS system properties: $($sysProps.Url)"
+    try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
+    $ns = 'http://schemas.microsoft.com/sqlserver/reporting/2010/03/01/ReportServer'
+    $wanted = @('SessionTimeout', 'SessionAccessTimeout')
+    $propXml = ($wanted | ForEach-Object { "<Property><Name>$_</Name></Property>" }) -join ''
+    $soap = '<?xml version="1.0" encoding="utf-8"?><soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Body>' +
+            "<GetSystemProperties xmlns=`"$ns`"><Properties>$propXml</Properties></GetSystemProperties></soap:Body></soap:Envelope>"
+    try {
+        $resp = Invoke-WebRequest -Uri $sysProps.Url -Method Post -Body ([Text.Encoding]::UTF8.GetBytes($soap)) -ContentType 'text/xml; charset=utf-8' `
+            -Headers @{ SOAPAction = "`"$ns/GetSystemProperties`"" } -UseDefaultCredentials -UseBasicParsing -TimeoutSec 30
+        $doc = [xml]$resp.Content
+        foreach ($p in @($doc.SelectNodes("//*[local-name()='Property']"))) {
+            $nm = $p.SelectSingleNode("*[local-name()='Name']"); $vl = $p.SelectSingleNode("*[local-name()='Value']")
+            if ($nm) { $sysProps.Values[$nm.InnerText] = $(if ($vl) { $vl.InnerText } else { $null }) }
+        }
+        $sysProps.NotSet = @($wanted | Where-Object { -not $sysProps.Values.Contains($_) -or [string]::IsNullOrEmpty([string]$sysProps.Values[$_]) })
+    } catch {
+        $msg = $_.Exception.Message
+        if ($_.Exception.Response) { try { $msg += ' ' + (New-Object IO.StreamReader ($_.Exception.Response.GetResponseStream())).ReadToEnd() } catch { } }
+        if ($msg.Length -gt 400) { $msg = $msg.Substring(0, 400) + '...' }
+        $sysProps.Error = $msg
+    }
+} else { $sysProps.Error = 'no report server URL: give -VipFqdn' }
+$report.SystemProperties = $sysProps
+
+# ---------------------------------------------------------------------------
 # 3b. Kerberos checks K1-K10 (Amnon's action plan of 21 Dec 2026). Read-only.
 #     Run this on the SSRS node that hosts the Primary Replica (GEN) so the
 #     "own connection" check (K3) tests the same loopback path SSRS uses.
@@ -786,6 +821,16 @@ FROM sys.database_files;
     Add-Check 'K4*' 'MANUAL' 'Purge and restart before K4 counts' 'klist -li 0x3e7 purge, or restart the ReportServer service (drained), then open a few reports and re-run this script'
 } else {
     Write-Warning 'No listener name (give -ListenerName); skipping the Kerberos checks.'
+}
+$sp = $report.SystemProperties
+$k13name = 'SessionAccessTimeout not shorter than SessionTimeout (idle sessions expire after SessionAccessTimeout)'
+if ($sp.Error) { Add-Check 'K13' 'CHECK' $k13name "could not read the system properties: $($sp.Error). Alternative: SSMS > Reporting Services > Server Properties > Advanced, or SELECT Name, Value FROM dbo.ConfigurationInfo WHERE Name LIKE 'Session%'" }
+else {
+    $st = if ($sp.NotSet -contains 'SessionTimeout') { 600 } else { [int]$sp.Values['SessionTimeout'] }
+    $sa = if ($sp.NotSet -contains 'SessionAccessTimeout') { 600 } else { [int]$sp.Values['SessionAccessTimeout'] }
+    $desc = "SessionTimeout $st s$(if ($sp.NotSet -contains 'SessionTimeout') { ' (not set, default)' }), SessionAccessTimeout $sa s$(if ($sp.NotSet -contains 'SessionAccessTimeout') { ' (not set, default)' })"
+    if ($sa -lt $st) { Add-Check 'K13' 'CHECK' $k13name "$desc`: a session idle longer than $([math]::Round($sa / 60)) min is gone although SessionTimeout allows $([math]::Round($st / 60)) min; paging/export after that gives rsExecutionNotFound. Fix: set SessionAccessTimeout = $st (SSMS > Reporting Services > Server Properties > Advanced)." }
+    else { Add-Check 'K13' 'PASS' $k13name $desc }
 }
 $report.Kerberos = $kerb
 
@@ -1121,6 +1166,16 @@ if ($report.F5Persistence) {
         Add-Line '-- fresh session each time (shows where new users land)'
         Add-Block (@($f5.FreshSessions) | ForEach-Object { [pscustomobject]@{ N = $_.N; Status = $_.Status; Cookie = $_.Cookie; Member = $_.Member } } | Format-Table -AutoSize)
     }
+    Add-Line
+}
+
+if ($report.SystemProperties) {
+    $sp = $report.SystemProperties
+    Add-Header 'SSRS SYSTEM PROPERTIES (K13, SOAP GetSystemProperties)'
+    Add-Line "URL: $($sp.Url)"
+    if ($sp.Error) { Add-Line "Error: $($sp.Error)" }
+    foreach ($k in $sp.Values.Keys) { Add-Line ("{0,-22} {1}" -f $k, $sp.Values[$k]) }
+    foreach ($k in $sp.NotSet) { Add-Line ("{0,-22} not set (default 600)" -f $k) }
     Add-Line
 }
 

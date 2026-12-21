@@ -1,4 +1,4 @@
-# SSRS-ScaleOut-F5
+﻿# SSRS-ScaleOut-F5
 
 Runbook: fix `rsExecutionNotFound` ("The report execution ... has expired or cannot be found") for an
 SSRS 2022 native-mode scale-out behind an F5 BIG-IP LTM virtual server.
@@ -499,7 +499,16 @@ K5 (F5 sticky sessions) is tested from the machine running the script, without F
 sessions, reads the `BIGipServer<pool>` cookie and decodes the pool member (IP:port) it points to. PASS = the cookie
 stays the same; FAIL = it changes within one session; CHECK = no cookie (source-address persistence or none: ask
 the F5 owner for `tmsh list ltm virtual <vs> persist`). With a priority-group pool (GEN first, TA as fallback)
-every user lands on one node anyway, so persistence matters only with round robin or after a failover. The queries and commands below show what each check does. Run on GEN-PRD-MDB3 (SSRS and Primary Replica of
+every user lands on one node anyway, so persistence matters only with round robin or after a failover.
+
+K13 (also without SQL) reads `SessionTimeout` and `SessionAccessTimeout` through the SOAP API
+(`ReportService2010.asmx`, `GetSystemProperties`, read-only; needs the System User role). A property that was never
+set is not returned and counts as its default, 600 s. CHECK = `SessionAccessTimeout` is shorter than
+`SessionTimeout`: a session idle longer than it is removed by the next cleanup, and paging or exporting after that
+gives `rsExecutionNotFound`. Fix: SSMS > Reporting Services > Server Properties > Advanced, set
+`SessionAccessTimeout` to the `SessionTimeout` value.
+
+The queries and commands below show what each check does. Run on GEN-PRD-MDB3 (SSRS and Primary Replica of
 `AN_AG_PRD_HADR`); where noted, compare with TA-PRD-MDB3. Symptom being fixed: `MSITE\Reports-Svc` falls back to
 NTLM (error 5023) and `rsExecutionNotFound` appears only on GEN.
 

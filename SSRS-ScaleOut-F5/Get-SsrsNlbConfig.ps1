@@ -47,7 +47,7 @@
     SSRS service account (DOMAIN\name). Default: read from the first node's WMI.
 
 .PARAMETER Days
-    How many days of ExecutionLog3 to summarise. Default 7.
+    How many days of ExecutionLog3, SSRS log files and Windows events to read. Default 7.
 
 .PARAMETER ConfigPath
     Full path of RSReportServer.config on the nodes, if WMI cannot supply it and SSRS is
@@ -114,7 +114,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '1.7.0'
+$ScriptVersion = '1.8.0'
 $script:SqlDown = [bool]$SkipSql
 
 # ---------------------------------------------------------------------------
@@ -122,7 +122,7 @@ $script:SqlDown = [bool]$SkipSql
 # survives remoting intact.
 # ---------------------------------------------------------------------------
 $collectNode = {
-    param([string]$ConfigOverride, [int]$Port = 1433)
+    param([string]$ConfigOverride, [int]$Port = 1433, [int]$Days = 7)
     $ErrorActionPreference = 'Stop'
     $r = [ordered]@{ Computer = $env:COMPUTERNAME; Errors = @() }
 
@@ -233,30 +233,108 @@ $collectNode = {
         $r.Config = $c
     } catch { $r.Errors += "Config: $($_.Exception.Message)" }
 
-    # --- SSRS log scan (newest 3 log files): counts only, no log text is kept ---
+    # --- SSRS logs of the last $Days days: everything that helps explain rsExecutionNotFound ---
+    #     Counts per category and per hour, the startup settings SSRS logs ("Initializing X to ..."),
+    #     CleanBatch runs with the sessions they removed, and the latest matching lines (item paths masked).
+    #     Noise (missing items of auto-refresh reports, orphan schedules) is counted but not listed.
     try {
         $logDir = Join-Path (Split-Path -Parent (Split-Path -Parent $configPath)) 'LogFiles'
         if (Test-Path -LiteralPath $logDir) {
-            $files = @(Get-ChildItem -LiteralPath $logDir -Filter '*.log' -File |
-                Sort-Object LastWriteTime -Descending | Select-Object -First 3)
-            $count = {
-                param($rx)
-                $n = 0
-                foreach ($f in $files) { $n += @(Select-String -LiteralPath $f.FullName -Pattern $rx -ErrorAction SilentlyContinue).Count }
-                $n
+            $since = (Get-Date).AddDays(-$Days)
+            $files = @(Get-ChildItem -LiteralPath $logDir -Filter '*.log' -File | Where-Object { $_.LastWriteTime -ge $since } | Sort-Object LastWriteTime)
+            $cats = [ordered]@{
+                ExecutionNotFound = 'rsExecutionNotFound|ExecutionNotFoundException'
+                SessionNotOwner   = '(?i)does not belong to'
+                SessionInvalid    = '(?i)rsInvalidSession|SessionNotFound|session (has )?expired'
+                StorageException  = 'ReportServerStorageException'
+                Error5023         = '\b5023\b'
+                SqlTimeout        = '(?i)Timeout expired|Execution Timeout'
+                SqlError          = '(?i)SqlException|transport-level error|network-related|Login failed|deadlock'
+                CleanupTimeout    = '(?i)CleanExpiredSessions.*(timeout|timed out)|(timeout|timed out).*CleanExpiredSessions'
+                AccessDenied      = 'rsAccessDenied'
+                ServiceStart      = '(?i)Reporting Services starting'
             }
+            $noiseRx = [regex]'(?i)rsItemNotFound|ItemNotFoundException|rsScheduleNotFound|rsSubscriptionNotFound|ScheduleNotFound'
+            $setRx   = [regex]"Initializing (\w+) to (?:default value of )?'([^']*)'"
+            $cleanRx = [regex]'(?i)Cleaned \d+ batch records, \d+ policies, (\d+) sessions'
+            $tsRx    = [regex]'!(\d\d)/(\d\d)/(\d{4})-(\d\d):\d\d:\d\d::'
+            $catRx   = [ordered]@{}; foreach ($k in $cats.Keys) { $catRx[$k] = [regex]$cats[$k] }
+            $anyRx   = [regex]((@($cats.Values) + @($noiseRx.ToString(), 'Initializing \w+ to', 'Cleaned \d+ batch records')) -join '|')
+            $mask    = { param($s) $s = $s -replace "'/[^']*'", "'<item>'" -replace '!(\d\d)/(\d\d)/(\d{4})-(\d\d:\d\d:\d\d)::', '!$3-$1-$2 $4 |';   # 13:38:21:: would read as an IPv6 address when anonymized
+                                     if ($s.Length -gt 400) { $s.Substring(0, 400) + '...' } else { $s } }
+            $hourOf  = { param($s) $m = $tsRx.Match($s); if ($m.Success) { '{0}-{1}-{2} {3}:00' -f $m.Groups[3].Value, $m.Groups[1].Value, $m.Groups[2].Value, $m.Groups[4].Value } else { $null } }
+            $count = [ordered]@{}; foreach ($k in $cats.Keys) { $count[$k] = 0 }
+            $count.Noise = 0; $count.CleanupRuns = 0; $count.SessionsCleaned = 0
+            $hours = @{}; $recent = New-Object System.Collections.Generic.List[object]; $settings = [ordered]@{}
+            $bump = { param($h, $k, $v) if (-not $h) { return }; if (-not $hours.ContainsKey($h)) { $hours[$h] = @{} }; $hours[$h][$k] = [int]$hours[$h][$k] + $v }
+            foreach ($f in $files) {
+                $fs = New-Object IO.FileStream($f.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+                $rd = New-Object IO.StreamReader($fs)
+                $p1 = ''; $p2 = ''; $lastTs = ''
+                try {
+                    while ($null -ne ($line = $rd.ReadLine())) {
+                        if ($line.IndexOf('::') -gt 0) { $lastTs = $line }
+                        if ($anyRx.IsMatch($line)) {
+                            $hr = & $hourOf $lastTs
+                            $m = $setRx.Match($line)
+                            if ($m.Success) { $settings[$m.Groups[1].Value] = $m.Groups[2].Value }
+                            $m = $cleanRx.Match($line)
+                            if ($m.Success) { $count.CleanupRuns++; $n = [int]$m.Groups[1].Value; $count.SessionsCleaned += $n; & $bump $hr 'SessionsCleaned' $n }
+                            elseif ($noiseRx.IsMatch($line)) { $count.Noise++ }
+                            else {
+                                $hits = @(foreach ($k in $catRx.Keys) { if ($catRx[$k].IsMatch($line)) { $k } })
+                                if ($hits.Count) {
+                                    foreach ($k in $hits) { $count[$k]++; & $bump $hr $k 1 }
+                                    $row = [ordered]@{ File = $f.Name; Hour = $hr; Category = ($hits -join ','); Line = (& $mask $line.Trim()) }
+                                    if ($hits -contains 'ExecutionNotFound' -or $hits -contains 'SessionNotOwner') { $row.Before = @(@($p1, $p2) | Where-Object { $_ } | ForEach-Object { & $mask $_.Trim() }) }
+                                    $recent.Add($row)
+                                    if ($recent.Count -gt 60) { $recent.RemoveAt(0) }
+                                }
+                            }
+                        }
+                        $p1 = $p2; $p2 = $line
+                    }
+                } finally { $rd.Dispose() }
+            }
+            # Built before the [ordered] literal: an [ordered] inside a pipeline inside one fails in 5.1 ("Argument types do not match")
+            $hourRows = @(foreach ($h in @($hours.Keys | Sort-Object)) { $o = New-Object System.Collections.Specialized.OrderedDictionary; $o.Add('Hour', $h); foreach ($k in @($hours[$h].Keys)) { $o.Add([string]$k, $hours[$h][$k]) }; $o })
             $r.LogScan = [ordered]@{
-                Files                     = $files.Count
-                OldestFileWritten         = if ($files.Count) { $files[-1].LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss') } else { $null }
-                ExecutionNotFound         = & $count 'rsExecutionNotFound'
-                Error5023                 = & $count '\b5023\b'
-                CleanExpiredSessionsTimeouts = & $count '(?i)CleanExpiredSessions.*(timeout|timed out)|(timeout|timed out).*CleanExpiredSessions'
-                SqlTimeouts               = & $count '(?i)Timeout expired'
+                Days                         = $Days
+                Files                        = $files.Count
+                FileNames                    = @($files | ForEach-Object { "$($_.Name) ($([math]::Round($_.Length / 1MB, 1)) MB, $($_.LastWriteTime.ToString('yyyy-MM-dd HH:mm')))" })
+                OldestFileWritten            = if ($files.Count) { $files[0].LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss') } else { $null }
+                ExecutionNotFound            = $count.ExecutionNotFound
+                Error5023                    = $count.Error5023
+                CleanExpiredSessionsTimeouts = $count.CleanupTimeout
+                SqlTimeouts                  = $count.SqlTimeout
+                Counts                       = $count
+                Settings                     = $settings
+                Hours                        = $hourRows
+                Recent                       = $recent.ToArray()   # not @($recent): 5.1 fails on a List of ordered dictionaries
             }
         } else {
             $r.Errors += 'LogScan: LogFiles folder not found next to the config'
         }
     } catch { $r.Errors += "LogScan: $($_.Exception.Message)" }
+
+    # --- Windows events of the last $Days days: SSRS errors/warnings and service starts/stops ---
+    try {
+        $since = (Get-Date).AddDays(-$Days)
+        $ev = @()
+        try {
+            $ev += @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; StartTime = $since; Level = 1, 2, 3 } -MaxEvents 5000 -ErrorAction Stop |
+                Where-Object { $_.ProviderName -match '(?i)report|SSRS' -or ($_.ProviderName -match '(?i)\.NET Runtime|ASP\.NET|Application Error' -and $_.Message -match '(?i)ReportingServices|RSHostingService|ReportServer|RSPortal') })
+        } catch { if ($_.Exception.Message -notmatch '(?i)no events') { $r.Errors += "Events Application: $($_.Exception.Message)" } }
+        try {
+            $ev += @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; StartTime = $since; ProviderName = 'Service Control Manager'; Id = 7031, 7034, 7036, 7040, 7043 } -MaxEvents 5000 -ErrorAction Stop |
+                Where-Object { $_.Message -match '(?i)Reporting' })
+        } catch { if ($_.Exception.Message -notmatch '(?i)no events') { $r.Errors += "Events System: $($_.Exception.Message)" } }
+        $r.Events = @($ev | Sort-Object TimeCreated -Descending | Select-Object -First 80 | ForEach-Object {
+            $msg = ((([string]$_.Message) -replace '\s+', ' ') -replace "'/[^']*'", "'<item>'").Trim()
+            [ordered]@{ Time = $_.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss'); Log = $_.LogName; Source = $_.ProviderName; Id = $_.Id; Level = $_.LevelDisplayName
+                        Message = $(if ($msg.Length -gt 300) { $msg.Substring(0, 300) + '...' } else { $msg }) }
+        })
+    } catch { $r.Errors += "Events: $($_.Exception.Message)" }
 
     # --- Kerberos tickets in the service's logon session (needs admin on the node, no SQL access) ---
     try {
@@ -449,9 +527,9 @@ foreach ($c in $ComputerName) {
     Write-Host "Node: $c"
     try {
         if ($c -eq $env:COMPUTERNAME -or $c -eq 'localhost' -or $c -eq '.') {
-            $json = & $collectNode $ConfigPath $SqlPort
+            $json = & $collectNode $ConfigPath $SqlPort $Days
         } else {
-            $json = Invoke-Command -ComputerName $c -ScriptBlock $collectNode -ArgumentList $ConfigPath, $SqlPort
+            $json = Invoke-Command -ComputerName $c -ScriptBlock $collectNode -ArgumentList $ConfigPath, $SqlPort, $Days
         }
         $report.Nodes += ($json | ConvertFrom-Json)
     } catch {
@@ -501,6 +579,37 @@ SELECT TOP 10 InstanceName, ItemPath, Format, TimeStart,
 FROM dbo.ExecutionLog3 WITH (NOLOCK)
 WHERE TimeStart >= DATEADD(day, -$Days, GETDATE())
 ORDER BY TimeDataRetrieval + TimeProcessing + TimeRendering DESC;
+"@
+    $q += Get-QueryResult "Non-success executions per hour, last $Days days (top 100)" $SqlInstance $ReportServerDb @"
+SELECT TOP 100 CONVERT(char(13), TimeStart, 120) + ':00' AS [Hour], InstanceName, [Status], COUNT(*) AS Executions
+FROM dbo.ExecutionLog3 WITH (NOLOCK)
+WHERE TimeStart >= DATEADD(day, -$Days, GETDATE()) AND [Status] <> 'rsSuccess'
+GROUP BY CONVERT(char(13), TimeStart, 120), InstanceName, [Status]
+ORDER BY [Hour] DESC, Executions DESC;
+"@
+    $q += Get-QueryResult "Idle gaps inside one execution session, last $Days days (SessionAccessTimeout test)" $SqlInstance $ReportServerDb @"
+WITH x AS (
+    SELECT InstanceName, [Status],
+           DATEDIFF(second, LAG(TimeStart) OVER (PARTITION BY ExecutionId ORDER BY TimeStart), TimeStart) AS GapSec
+    FROM dbo.ExecutionLog3 WITH (NOLOCK)
+    WHERE TimeStart >= DATEADD(day, -$Days, GETDATE()) AND ExecutionId IS NOT NULL)
+SELECT InstanceName,
+       CASE WHEN GapSec <= 600 THEN '1: 5-10 min' WHEN GapSec <= 1800 THEN '2: 10-30 min'
+            WHEN GapSec <= 7200 THEN '3: 30-120 min' ELSE '4: over 120 min' END AS IdleGap,
+       [Status], COUNT(*) AS Requests
+FROM x WHERE GapSec > 300
+GROUP BY InstanceName, CASE WHEN GapSec <= 600 THEN '1: 5-10 min' WHEN GapSec <= 1800 THEN '2: 10-30 min'
+            WHEN GapSec <= 7200 THEN '3: 30-120 min' ELSE '4: over 120 min' END, [Status]
+ORDER BY InstanceName, IdleGap, Requests DESC;
+"@
+    $q += Get-QueryResult "Longest idle gaps inside one execution session, last $Days days (top 25)" $SqlInstance $ReportServerDb @"
+WITH x AS (
+    SELECT InstanceName, UserName, ItemPath, ItemAction, TimeStart, [Status],
+           DATEDIFF(second, LAG(TimeStart) OVER (PARTITION BY ExecutionId ORDER BY TimeStart), TimeStart) AS GapSec
+    FROM dbo.ExecutionLog3 WITH (NOLOCK)
+    WHERE TimeStart >= DATEADD(day, -$Days, GETDATE()) AND ExecutionId IS NOT NULL)
+SELECT TOP 25 InstanceName, UserName, ItemPath, ItemAction, TimeStart, GapSec, [Status]
+FROM x WHERE GapSec > 300 ORDER BY GapSec DESC;
 "@
     $q += Get-QueryResult "$tempDb files" $SqlInstance $tempDb @'
 SELECT name AS LogicalName, physical_name AS PhysicalPath, type_desc AS Type,
@@ -774,7 +883,7 @@ FROM sys.database_files;
         }
         if ($n.LogScan) {
             $t = [int]$n.LogScan.CleanExpiredSessionsTimeouts
-            Add-Check 'K8' $(if ($t -gt 0) { 'FAIL' } else { 'PASS' }) "CleanExpiredSessions without timeouts, $nm (newest $($n.LogScan.Files) log files)" "cleanup timeouts $t, rsExecutionNotFound $($n.LogScan.ExecutionNotFound), error 5023 $($n.LogScan.Error5023), SQL timeouts $($n.LogScan.SqlTimeouts)"
+            Add-Check 'K8' $(if ($t -gt 0) { 'FAIL' } else { 'PASS' }) "CleanExpiredSessions without timeouts, $nm ($($n.LogScan.Files) log files, last $($n.LogScan.Days) days)" "cleanup timeouts $t, rsExecutionNotFound $($n.LogScan.ExecutionNotFound), error 5023 $($n.LogScan.Error5023), SQL timeouts $($n.LogScan.SqlTimeouts)"
         } else { Add-Check 'K8' 'CHECK' "CleanExpiredSessions without timeouts, $nm" 'log scan not available' }
         if ($n.SqlTransport) {
             $st = $n.SqlTransport
@@ -788,10 +897,17 @@ FROM sys.database_files;
             elseif ($st.HostIsLocal) { Add-Check 'K12' 'FAIL' "SSRS reaches SQL over TCP (live connections), $nm" "no TCP connection to port $SqlPort and the catalog name '$($st.Host)' resolves to this machine (prefix '$($st.Prefix)'): the catalog connection is probably Shared Memory / Named Pipes. Set tcp:<listener>, restart, open reports, run again.$portHint" }
             else { Add-Check 'K12' 'CHECK' "SSRS reaches SQL over TCP (live connections), $nm" "no established connection to port $SqlPort right now. The catalog name does not resolve to this machine, so Shared Memory is unlikely: this node is probably idle (is the F5 sending it traffic?). Open reports through this node and run again (prefix '$($st.Prefix)').$portHint" }
         }
+        if ($n.LogScan -and $n.LogScan.Counts) {
+            $lc = $n.LogScan.Counts
+            $setTxt = if ($n.LogScan.Settings -and $n.LogScan.Settings.SessionAccessTimeout) { "; logged at start: SessionTimeout $($n.LogScan.Settings.SessionTimeout), SessionAccessTimeout $($n.LogScan.Settings.SessionAccessTimeout)" } else { '' }
+            Add-Check 'K14' $(if ([int]$lc.ExecutionNotFound -gt 0) { 'CHECK' } else { 'PASS' }) "rsExecutionNotFound in the SSRS logs, $nm (last $($n.LogScan.Days) days, see the node section)" "rsExecutionNotFound $($lc.ExecutionNotFound), session of another user ('does not belong to') $($lc.SessionNotOwner), invalid/expired session $($lc.SessionInvalid), ReportServerStorageException $($lc.StorageException), SQL timeouts $($lc.SqlTimeout), SQL errors $($lc.SqlError), service starts $($lc.ServiceStart), CleanBatch runs $($lc.CleanupRuns) removing $($lc.SessionsCleaned) sessions, noise lines skipped $($lc.Noise)$setTxt"
+        }
         $db = [string]$n.DatabaseServer
         Add-Check 'K9b' $(if ($db -match '^(?i)tcp:') { 'PASS' } else { 'CHECK' }) "Catalog server set as tcp:<listener> in Configuration Manager, $nm" "configured value: $db"
         $to = if ($n.Config) { [string]$n.Config.DatabaseQueryTimeout } else { $null }
-        Add-Check 'K10a' $(if ($to -eq '120') { 'PASS' } elseif ($to) { 'FAIL' } else { 'CHECK' }) "DatabaseQueryTimeout = 120, $nm" "found: $(if ($to) { "$to (at $($n.Config.DatabaseQueryTimeoutPath))" } else { 'not in the config file or config unreadable' })"
+        $toLog = if ($n.LogScan -and $n.LogScan.Settings) { [string]$n.LogScan.Settings.DatabaseQueryTimeout } else { $null }
+        $toEff = if ($to) { $to } else { $toLog }
+        Add-Check 'K10a' $(if ($toEff -eq '120') { 'PASS' } elseif ($toEff) { 'FAIL' } else { 'CHECK' }) "DatabaseQueryTimeout = 120, $nm" "found: $(if ($to) { "$to (at $($n.Config.DatabaseQueryTimeoutPath))" } else { 'not in the config file or config unreadable' })$(if ($n.LogScan -and $n.LogScan.Settings -and $n.LogScan.Settings.DatabaseQueryTimeout) { "; SSRS logged at its last start: $($n.LogScan.Settings.DatabaseQueryTimeout)" })"
     }
     $hashes = @($report.Nodes | Where-Object { $_.Config -and $_.Config.MachineKey.Present } | ForEach-Object { $_.Config.MachineKey.Hash })
     if ($report.Nodes.Count -gt 1) {
@@ -824,11 +940,20 @@ FROM sys.database_files;
 }
 $sp = $report.SystemProperties
 $k13name = 'SessionAccessTimeout not shorter than SessionTimeout (idle sessions expire after SessionAccessTimeout)'
-if ($sp.Error) { Add-Check 'K13' 'CHECK' $k13name "could not read the system properties: $($sp.Error). Alternative: SSMS > Reporting Services > Server Properties > Advanced, or SELECT Name, Value FROM dbo.ConfigurationInfo WHERE Name LIKE 'Session%'" }
+$logSet = @($report.Nodes | Where-Object { $_.LogScan -and $_.LogScan.Settings -and $_.LogScan.Settings.SessionAccessTimeout } | Select-Object -First 1)
+if ($sp.Error -and -not $logSet.Count) { Add-Check 'K13' 'CHECK' $k13name "could not read the system properties: $($sp.Error). Alternative: SSMS > Reporting Services > Server Properties > Advanced, or SELECT Name, Value FROM dbo.ConfigurationInfo WHERE Name LIKE 'Session%'" }
 else {
-    $st = if ($sp.NotSet -contains 'SessionTimeout') { 600 } else { [int]$sp.Values['SessionTimeout'] }
-    $sa = if ($sp.NotSet -contains 'SessionAccessTimeout') { 600 } else { [int]$sp.Values['SessionAccessTimeout'] }
-    $desc = "SessionTimeout $st s$(if ($sp.NotSet -contains 'SessionTimeout') { ' (not set, default)' }), SessionAccessTimeout $sa s$(if ($sp.NotSet -contains 'SessionAccessTimeout') { ' (not set, default)' })"
+    if ($sp.Error) {
+        # SOAP failed: use what SSRS wrote to its log at the last start ("Initializing SessionAccessTimeout to ...")
+        $ls = $logSet[0].LogScan.Settings
+        $st = if ($ls.SessionTimeout) { [int]$ls.SessionTimeout } else { 600 }
+        $sa = [int]$ls.SessionAccessTimeout
+        $desc = "from the SSRS log of $($logSet[0].Computer) at its last start (SOAP failed: $($sp.Error)): SessionTimeout $st s, SessionAccessTimeout $sa s"
+    } else {
+        $st = if ($sp.NotSet -contains 'SessionTimeout') { 600 } else { [int]$sp.Values['SessionTimeout'] }
+        $sa = if ($sp.NotSet -contains 'SessionAccessTimeout') { 600 } else { [int]$sp.Values['SessionAccessTimeout'] }
+        $desc = "SessionTimeout $st s$(if ($sp.NotSet -contains 'SessionTimeout') { ' (not set, default)' }), SessionAccessTimeout $sa s$(if ($sp.NotSet -contains 'SessionAccessTimeout') { ' (not set, default)' })"
+    }
     if ($sa -lt $st) { Add-Check 'K13' 'CHECK' $k13name "$desc`: a session idle longer than $([math]::Round($sa / 60)) min is gone although SessionTimeout allows $([math]::Round($st / 60)) min; paging/export after that gives rsExecutionNotFound. Fix: set SessionAccessTimeout = $st (SSMS > Reporting Services > Server Properties > Advanced)." }
     else { Add-Check 'K13' 'PASS' $k13name $desc }
 }
@@ -993,6 +1118,11 @@ if ($Anonymize) {
             foreach ($u in @($n.Config.UrlReservations)) { Register-Account $u.Account }
         }
         if ($n.Loopback) { foreach ($h in @($n.Loopback.BackConnectionHostNames)) { Register-Host $h 'HOST' } }
+        # Accounts named in log lines and events (e.g. 'does not belong to DOMAIN\user')
+        $logText = (@($n.LogScan.Recent | ForEach-Object { $_.Line; $_.Before }) + @($n.Events | ForEach-Object { $_.Message })) -join "`n"
+        foreach ($m in [regex]::Matches($logText, '(?<![\w\\])([A-Za-z][A-Za-z0-9-]{1,30})\\([A-Za-z0-9._$-]{2,64})')) {
+            if ($m.Groups[1].Value -notmatch $builtinDomains -and $m.Groups[1].Value -notmatch '^(?i)(Microsoft|System|Windows|ReportServer|Program|Users|LogFiles)$') { Register-Account $m.Value }
+        }
     }
     Register-SqlInstance $SqlInstance
     Register-Account $ServiceAccount
@@ -1010,6 +1140,7 @@ if ($Anonymize) {
                 }
                 # Report paths can name departments or customers: replace them outright.
                 if ($row.PSObject.Properties['ItemPath'] -and $row.ItemPath) { $row.ItemPath = Get-Token 'REPORT' $row.ItemPath }
+                if ($row.PSObject.Properties['UserName'] -and $row.UserName) { $row.UserName = Get-Token 'USER' $row.UserName }
             }
         }
     }
@@ -1108,6 +1239,33 @@ foreach ($n in $report.Nodes) {
             LogonSessions = $n.ServiceTickets.Sessions
             MssqlTickets  = ($n.ServiceTickets.MssqlTickets -join ', ')
         } | Format-List)
+    }
+    if ($n.LogScan) {
+        $ls = $n.LogScan
+        Add-Line "-- SSRS logs, last $($ls.Days) days: $($ls.Files) file(s), oldest written $($ls.OldestFileWritten)"
+        foreach ($fn in @($ls.FileNames)) { Add-Line "   $fn" }
+        Add-Block ($ls.Counts | Format-List)
+        if ($ls.Settings -and @($ls.Settings.PSObject.Properties).Count) {
+            Add-Line '-- Settings SSRS logged at its last start (Initializing ...)'
+            Add-Block ($ls.Settings | Format-List)
+        }
+        $probHours = @($ls.Hours | Where-Object { @($_.PSObject.Properties | Where-Object { $_.Name -notin 'Hour', 'SessionsCleaned' }).Count })
+        if ($probHours.Count) {
+            Add-Line '-- Hours with problems (SessionsCleaned = sessions removed by CleanBatch in that hour)'
+            $cols = @('Hour') + @($probHours | ForEach-Object { $_.PSObject.Properties.Name } | Where-Object { $_ -ne 'Hour' } | Select-Object -Unique) + @('SessionsCleaned')
+            Add-Block (@($probHours | ForEach-Object { $h = $_; $o = [ordered]@{}; foreach ($c in ($cols | Select-Object -Unique)) { $o[$c] = $h.$c }; [pscustomobject]$o }) | Format-Table -AutoSize)
+        }
+        if (@($ls.Recent).Count) {
+            Add-Line "-- Latest $(@($ls.Recent).Count) matching lines (noise excluded, item paths masked)"
+            foreach ($rl in @($ls.Recent)) {
+                foreach ($bl in @(@($rl.Before) | Where-Object { $_ })) { Add-Line "     | $bl" }
+                Add-Line "   [$($rl.Category)] $($rl.Line)"
+            }
+        }
+    }
+    if (@($n.Events).Count) {
+        Add-Line "-- Windows events (SSRS errors/warnings, service start/stop), newest first"
+        Add-Block (@($n.Events) | ForEach-Object { [pscustomobject]@{ Time = $_.Time; Log = $_.Log; Id = $_.Id; Level = $_.Level; Source = $_.Source; Message = $_.Message } } | Format-Table -AutoSize -Wrap)
     }
     if ($n.Errors) { Add-Line '-- Errors'; foreach ($e in $n.Errors) { Add-Line "   $e" } }
     Add-Line

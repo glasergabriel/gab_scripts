@@ -501,6 +501,18 @@ stays the same; FAIL = it changes within one session; CHECK = no cookie (source-
 the F5 owner for `tmsh list ltm virtual <vs> persist`). With a priority-group pool (GEN first, TA as fallback)
 every user lands on one node anyway, so persistence matters only with round robin or after a failover.
 
+Logs (also without SQL): on each node the script reads every SSRS log file written in the last `-Days` days
+(default 7) and counts, per hour, what can explain `rsExecutionNotFound`: the error itself, sessions of another
+user (`does not belong to`), invalid or expired sessions, `ReportServerStorageException`, error 5023, SQL timeouts
+and errors, `rsAccessDenied` and service starts. It lists the latest 60 matching lines (with the 2 lines before
+each `rsExecutionNotFound`; item paths masked), the CleanBatch runs and how many sessions each hour removed, and
+the settings SSRS logs at start (`Initializing SessionAccessTimeout to ...`, `DatabaseQueryTimeout`, ...). Missing
+items of auto-refresh reports and orphan schedules are counted as noise and not listed. It also reads the
+Windows Application events of SSRS (errors and warnings) and the service start/stop events from the System log.
+K14 sums this up per node. With SQL access two more queries show idle gaps inside one execution session
+(ExecutionLog3, grouped 5-10 / 10-30 / 30-120 / over 120 minutes): many gaps over 10 minutes with errors after
+them confirm the SessionAccessTimeout cause.
+
 K13 (also without SQL) reads `SessionTimeout` and `SessionAccessTimeout` through the SOAP API
 (`ReportService2010.asmx`, `GetSystemProperties`, read-only; needs the System User role). A property that was never
 set is not returned and counts as its default, 600 s. CHECK = `SessionAccessTimeout` is shorter than

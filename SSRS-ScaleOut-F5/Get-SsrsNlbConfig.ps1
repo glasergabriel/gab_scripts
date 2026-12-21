@@ -94,7 +94,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '1.4.2'
+$ScriptVersion = '1.4.3'
 $script:SqlDown = [bool]$SkipSql
 
 # ---------------------------------------------------------------------------
@@ -269,6 +269,7 @@ $collectNode = {
             try {
                 $ips = @([System.Net.Dns]::GetHostAddresses($h) | ForEach-Object { $_.ToString() })
                 $tr.HostIsLocal = [bool](@($ips | Where-Object { $_ -in $localIps -or $_ -in @('127.0.0.1', '::1') }).Count)
+                $tr.HostAddresses = $ips
             } catch { $tr.HostIsLocal = $null }
         }
         $tr.LocalSqlService = [bool](@(Get-Service -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq 'MSSQLSERVER' -or $_.Name -like 'MSSQL$*' } | Where-Object { $_.Status -eq 'Running' }).Count)
@@ -282,6 +283,23 @@ $collectNode = {
             $tr.RemoteAddresses = @($c | ForEach-Object { $_.RemoteAddress } | Select-Object -Unique)
             $tr.LoopbackOrLocal = @($c | Where-Object { $_.RemoteAddress -in $localIps2 }).Count
         }
+        # Diagnostics (same as netstat -ano | findstr :<port>): every established connection on the SQL port,
+        # grouped by owning process and by side (Client = this machine connects out, Server = SQL here accepts).
+        $all = @(Get-NetTCPConnection -State Established -ErrorAction SilentlyContinue | Where-Object { $_.RemotePort -eq $Port -or $_.LocalPort -eq $Port })
+        $tr.PortConnections = @($all | Group-Object OwningProcess, { if ($_.RemotePort -eq $Port) { 'Client' } else { 'Server' } } | ForEach-Object {
+            $first = $_.Group[0]
+            [ordered]@{
+                Process = (Get-Process -Id $first.OwningProcess -ErrorAction SilentlyContinue).Name
+                PID     = $first.OwningProcess
+                Side    = if ($first.RemotePort -eq $Port) { 'Client' } else { 'Server' }
+                Count   = $_.Count
+                Peers   = @($_.Group | ForEach-Object { $_.RemoteAddress } | Select-Object -Unique)
+            }
+        })
+        # Ports the local SQL engine listens on (if SQL is not on $Port, K12 looks at the wrong port)
+        $sqlPids = @(Get-Process -Name sqlservr -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
+        $tr.SqlListenPorts = if ($sqlPids.Count) { @(Get-NetTCPConnection -State Listen -OwningProcess $sqlPids -ErrorAction SilentlyContinue | ForEach-Object { $_.LocalPort } | Sort-Object -Unique) } else { @() }
+        $tr.LocalIPv4 = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -ne '127.0.0.1' } | ForEach-Object { $_.IPAddress })
         $r.SqlTransport = $tr
     } catch { $r.Errors += "SqlTransport: $($_.Exception.Message)" }
 
@@ -624,10 +642,14 @@ FROM sys.database_files;
         } else { Add-Check 'K8' 'CHECK' "CleanExpiredSessions without timeouts, $nm" 'log scan not available' }
         if ($n.SqlTransport) {
             $st = $n.SqlTransport
+            $portHint = ''
+            if (@($st.SqlListenPorts).Count -and -not (@($st.SqlListenPorts) -contains $SqlPort)) { $portHint = " NOTE: local SQL listens on $(@($st.SqlListenPorts) -join ', '), not ${SqlPort}: re-run with -SqlPort." }
+            $srvSide = @(@($st.PortConnections) | Where-Object { $_.Side -eq 'Server' } | Measure-Object Count -Sum).Sum
+            if ($srvSide) { $portHint += " Local SQL accepts $srvSide connection(s) on port $SqlPort (see the per-process table)." }
             if (-not $st.ProcessFound) { Add-Check 'K12' 'CHECK' "SSRS reaches SQL over TCP (live connections), $nm" 'no SSRS process found (RSHostingService, ReportingServicesService, RSPortal, RSPowerBI, RSManagement)' }
             elseif ($st.TcpToSqlPort -gt 0) { Add-Check 'K12' 'PASS' "SSRS reaches SQL over TCP (live connections), $nm (no SQL access needed)" "$($st.TcpToSqlPort) established TCP connection(s) to port $SqlPort; remote: $(@($st.RemoteAddresses) -join ', '); to this machine itself: $($st.LoopbackOrLocal)" }
-            elseif ($st.HostIsLocal) { Add-Check 'K12' 'FAIL' "SSRS reaches SQL over TCP (live connections), $nm" "no TCP connection to port $SqlPort and the catalog name '$($st.Host)' resolves to this machine (prefix '$($st.Prefix)'): the catalog connection is probably Shared Memory / Named Pipes. Set tcp:<listener>, restart, open reports, run again" }
-            else { Add-Check 'K12' 'CHECK' "SSRS reaches SQL over TCP (live connections), $nm" "no established connection to port $SqlPort right now. The catalog name does not resolve to this machine, so Shared Memory is unlikely: this node is probably idle (is the F5 sending it traffic?). Open reports through this node and run again (prefix '$($st.Prefix)')" }
+            elseif ($st.HostIsLocal) { Add-Check 'K12' 'FAIL' "SSRS reaches SQL over TCP (live connections), $nm" "no TCP connection to port $SqlPort and the catalog name '$($st.Host)' resolves to this machine (prefix '$($st.Prefix)'): the catalog connection is probably Shared Memory / Named Pipes. Set tcp:<listener>, restart, open reports, run again.$portHint" }
+            else { Add-Check 'K12' 'CHECK' "SSRS reaches SQL over TCP (live connections), $nm" "no established connection to port $SqlPort right now. The catalog name does not resolve to this machine, so Shared Memory is unlikely: this node is probably idle (is the F5 sending it traffic?). Open reports through this node and run again (prefix '$($st.Prefix)').$portHint" }
         }
         $db = [string]$n.DatabaseServer
         Add-Check 'K9b' $(if ($db -match '^(?i)tcp:') { 'PASS' } else { 'CHECK' }) "Catalog server set as tcp:<listener> in Configuration Manager, $nm" "configured value: $db"
@@ -902,7 +924,16 @@ foreach ($n in $report.Nodes) {
             TcpToSqlPort        = $n.SqlTransport.TcpToSqlPort
             ToThisMachineItself = $n.SqlTransport.LoopbackOrLocal
             RemoteAddresses     = (@($n.SqlTransport.RemoteAddresses) -join ', ')
+            CatalogResolvesTo   = (@($n.SqlTransport.HostAddresses) -join ', ')
+            LocalIPv4           = (@($n.SqlTransport.LocalIPv4) -join ', ')
+            SqlListenPorts      = (@($n.SqlTransport.SqlListenPorts) -join ', ')
         } | Format-List)
+        if (@($n.SqlTransport.PortConnections).Count) {
+            Add-Line "-- All established connections on port $SqlPort, by process (Client = connects out, Server = local SQL accepts)"
+            Add-Block (@($n.SqlTransport.PortConnections) | ForEach-Object { [pscustomobject]@{ Process = $_.Process; PID = $_.PID; Side = $_.Side; Count = $_.Count; Peers = (@($_.Peers) -join ', ') } } | Format-Table -AutoSize)
+        } else {
+            Add-Line "-- All established connections on port ${SqlPort}: none"
+        }
     }
     if ($n.ServiceTickets) {
         Add-Line '-- Kerberos tickets of the service account (MSSQLSvc only)'

@@ -166,11 +166,17 @@ Assert 'a similar name is not ignored' (-not (Find-ExcludedName -Name $Name -Exc
 Assert 'nothing to ignore' (-not (Find-ExcludedName -Name $Name -Exclude @()))
 
 # --- report-only run: what -Apply would do ---
-function New-Place($Kind, $State, $CanUpdate) { [pscustomobject]@{ Kind = $Kind; State = $State; CanUpdate = $CanUpdate } }
+function New-Place($Kind, $State, $CanUpdate, $LogonRight = $null) { [pscustomobject]@{ Kind = $Kind; State = $State; CanUpdate = $CanUpdate; LogonRight = $LogonRight } }
 Assert 'running service: set and restart' ((Get-PlannedAction (New-Place 'Service' 'Running' $true) $true) -eq 'would set the password and restart')
 Assert 'stopped service: set only' ((Get-PlannedAction (New-Place 'Service' 'Stopped' $true) $true) -eq 'would set the password')
 Assert 'started pool: set and recycle' ((Get-PlannedAction (New-Place 'AppPool' 'Started' $true) $true) -eq 'would set the password and recycle')
 Assert '-NoRestart: set only' ((Get-PlannedAction (New-Place 'AppPool' 'Started' $true) $false) -eq 'would set the password')
+$NoRight = New-Place 'Service' 'Running' $true $false
+Assert 'service with the right: unchanged text' ((Get-PlannedAction (New-Place 'Service' 'Running' $true $true) $true) -eq 'would set the password and restart')
+Assert 'right unknown: unchanged text' ((Get-PlannedAction (New-Place 'Service' 'Running' $true $null) $true) -eq 'would set the password and restart')
+Assert 'service without the right: warns the start fails' ((Get-PlannedAction $NoRight $true) -like '*no "Log on as a service" right*-GrantLogonAsService*')
+Assert 'service without the right, -GrantLogonAsService: grants first' ((Get-PlannedAction $NoRight $true -Grant) -eq 'would grant "Log on as a service", set the password and restart')
+Assert 'pool is not asked for the right' ((Get-PlannedAction (New-Place 'AppPool' 'Started' $true $false) $true) -eq 'would set the password and recycle')
 Assert 'task without stored password stays' ((Get-PlannedAction (New-Place 'Task' 'Ready' $false) $true) -like 'no stored password*')
 $Dir = Join-Path $env:TEMP ('sap-run-{0}' -f [guid]::NewGuid().ToString('N'))
 try {

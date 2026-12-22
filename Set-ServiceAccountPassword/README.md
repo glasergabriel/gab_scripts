@@ -119,7 +119,7 @@ allowed to reset these passwords.
 | `-CsvPath` | New CSV for KeePass import (plain text) |
 | `-UpdateOnly` | With `-Apply`: no AD reset, put the KeePass passwords on the servers |
 | `-NoRestart` | No restarts or recycles |
-| `-GrantLogonAsService` | Before a service restart, give the account the "Log on as a service" right on that server if it lacks it (off by default; a Group Policy can remove it again). Without it, a failed start says when the right is missing |
+| `-GrantLogonAsService` | The scan always checks the "Log on as a service" right of service accounts and warns where it is missing. With this switch, before a service restart, give the account the "Log on as a service" right on that server if it lacks it (off by default; a Group Policy can remove it again). Without it, a failed start says when the right is missing |
 | `-IgnoreUnreachable` | Continue although a server could not be checked |
 | `-Credential` | Account for the servers and AD |
 | `-ReportDir` | Where the run folders go |

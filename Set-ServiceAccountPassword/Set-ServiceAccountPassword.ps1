@@ -48,12 +48,14 @@
     KeePass and put them on the servers (retry after a failed update).
 
 .PARAMETER GrantLogonAsService
+    The scan (also without -Apply) checks the "Log on as a service" right of
+    every service account on its server and warns where it is missing.
     With -Apply: before a service is restarted, give its account the "Log on
     as a service" right on that server when the account does not have it
     (Windows refuses to start the service otherwise). Off by default. Only the
     direct right is checked, and a Group Policy that sets this right can take
     it away again at its next refresh: then add the account to that policy.
-    Without this switch a failed start tells you when the right is missing.
+    Without this switch the check below still shows where the right is missing, in the report and in the log.
 
 .PARAMETER NoRestart
     Do not restart services or recycle application pools.
@@ -508,8 +510,9 @@ function Test-AccountPassword {
 # Returns one object per place where one of the SIDs is used, one ScanError
 # object per part that could not be read, and a final Done object.
 $ScanScript = {
-    param([string[]]$Sid, [string]$SidFunction, [string[]]$AccountName)
+    param([string[]]$Sid, [string]$SidFunction, [string[]]$AccountName, [string]$RightCode)
     $ErrorActionPreference = 'Stop'
+    . ([scriptblock]::Create($RightCode))
     $GetSid = [scriptblock]::Create($SidFunction)
     # A listed account that this server cannot translate (DC not reachable,
     # broken trust) must not be skipped silently
@@ -523,13 +526,18 @@ $ScanScript = {
         return $Found
     }
     function New-Usage($Kind, $Sid, $Name, $Path, $State, $CanUpdate) {
-        [pscustomobject]@{ Kind = $Kind; Sid = $Sid; Name = $Name; Path = $Path; State = "$State"; CanUpdate = [bool]$CanUpdate }
+        [pscustomobject]@{ Kind = $Kind; Sid = $Sid; Name = $Name; Path = $Path; State = "$State"; CanUpdate = [bool]$CanUpdate; LogonRight = $null }
     }
 
     try {
         foreach ($S in Get-CimInstance -ClassName Win32_Service) {
             $Found = Find-Sid $S.StartName
-            if ($Found -and $Sid -contains $Found) { New-Usage 'Service' $Found $S.Name '' $S.State $true }
+            if ($Found -and $Sid -contains $Found) {
+                $Usage = New-Usage 'Service' $Found $S.Name '' $S.State $true
+                # $null when it cannot be read (not an administrator, no access)
+                try { $Usage.LogonRight = [bool](Test-LogonRight -Sid $Found) } catch { }
+                $Usage
+            }
         }
     }
     catch { New-Usage 'ScanError' '' 'services' '' "$($_.Exception.Message)" $false }
@@ -716,7 +724,7 @@ function Find-AccountUsage {
     $Invoke = @{
         ComputerName = $Server
         ScriptBlock  = $ScanScript
-        ArgumentList = @($Account | ForEach-Object { $_.Sid }), ${function:Get-AccountSid}.ToString(), $Names
+        ArgumentList = @($Account | ForEach-Object { $_.Sid }), ${function:Get-AccountSid}.ToString(), $Names, $LogonRightCode
         ErrorAction  = 'SilentlyContinue'
         ErrorVariable = 'ScanErrors'
     }
@@ -737,7 +745,7 @@ function Find-AccountUsage {
         foreach ($U in ($Mine | Where-Object { $_.Kind -notin 'Done', 'ScanError' })) {
             $A = $Account | Where-Object { $_.Sid -eq $U.Sid } | Select-Object -First 1
             $Usage += [pscustomobject]@{ User = $A.DomainUser; Sid = $U.Sid; Server = $S; Kind = $U.Kind
-                Name = $U.Name; Path = $U.Path; State = $U.State; CanUpdate = $U.CanUpdate }
+                Name = $U.Name; Path = $U.Path; State = $U.State; CanUpdate = $U.CanUpdate; LogonRight = $U.LogonRight }
         }
     }
     return [pscustomobject]@{ Usage = $Usage; Unreachable = $Unreachable }
@@ -1039,11 +1047,16 @@ function Format-UsageLine {
 
 # What -Apply would do with one place; the same rules as $UpdateScript
 function Get-PlannedAction {
-    param($Item, [bool]$Restart)
+    param($Item, [bool]$Restart, [switch]$Grant)
     if (-not $Item.CanUpdate) { return 'no stored password - would not be changed' }
-    if ($Restart -and $Item.Kind -eq 'Service' -and $Item.State -eq 'Running') { return 'would set the password and restart' }
-    if ($Restart -and $Item.Kind -eq 'AppPool' -and $Item.State -eq 'Started') { return 'would set the password and recycle' }
-    return 'would set the password'
+    $Text = 'would set the password'
+    if ($Restart -and $Item.Kind -eq 'Service' -and $Item.State -eq 'Running') { $Text = 'would set the password and restart' }
+    if ($Restart -and $Item.Kind -eq 'AppPool' -and $Item.State -eq 'Started') { $Text = 'would set the password and recycle' }
+    if ($Item.Kind -eq 'Service' -and $Item.LogonRight -eq $false) {
+        if ($Grant -and $Restart) { return $Text.Replace('would set', 'would grant "Log on as a service", set') }
+        return "$Text - the account has no `"Log on as a service`" right here, the service will not start (add it in Group Policy, or use -GrantLogonAsService)"
+    }
+    return $Text
 }
 
 if ($FunctionsOnly) { return }
@@ -1219,13 +1232,18 @@ foreach ($A in $Accounts) {
     $Mine = @($Scan.Usage | Where-Object { $_.Sid -eq $A.Sid } | Sort-Object Server, Kind, Name)
     if (-not $Mine.Count) { Write-Log '  not found on any server' }
     foreach ($U in $Mine) {
-        $Note = if ($U.CanUpdate) { '' } else { '  (no stored password - not changed)' }
+        $Note = if (-not $U.CanUpdate) { '  (no stored password - not changed)' } elseif ($U.LogonRight -eq $false) { '  (NO "Log on as a service" right)' } else { '' }
         Write-Log (Format-UsageLine -Server $U.Server -Width $Width -Kind $U.Kind -Text ('{0,-9} {1}{2}{3}' -f $U.State, $U.Path, $U.Name, $Note))
     }
 }
 if ($Scan.Unreachable.Count) {
     Write-Log ''
     foreach ($X in $Scan.Unreachable) { Write-Log "$($X.Server): $($X.Message)" 'WARN' }
+}
+$NoRight = @($Scan.Usage | Where-Object { $_.Kind -eq 'Service' -and $_.LogonRight -eq $false })
+if ($NoRight.Count) {
+    Write-Log ''
+    Write-Log "$($NoRight.Count) service(s) run as an account without the `"Log on as a service`" right on that server: after the password change they would not start. Add the right in Group Policy, or use -Apply -GrantLogonAsService." 'WARN'
 }
 
 if (-not $Apply) {
@@ -1236,7 +1254,7 @@ if (-not $Apply) {
     foreach ($A in $Accounts) {
         $State = $Run.Users | Where-Object { $_.Name -eq $A.DomainUser } | Select-Object -First 1
         $Mine = @($Scan.Usage | Where-Object { $_.Sid -eq $A.Sid } | Sort-Object Server, Kind, Name)
-        foreach ($U in $Mine) { $U.Result = Get-PlannedAction -Item $U -Restart (-not $NoRestart) }
+        foreach ($U in $Mine) { $U.Result = Get-PlannedAction -Item $U -Restart (-not $NoRestart) -Grant:$GrantLogonAsService }
         $Change = @($Mine | Where-Object { $_.CanUpdate })
         Write-Log ''
         if (-not $Change.Count) {

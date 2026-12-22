@@ -3,3 +3,5 @@ __pycache__/
 # SecureBoot-PK-Report output: reports, history and the alias key (real names). Never commit.
 SecureBootPK_*.csv
 *_KEY_INTERNAL.csv
+# Portal address of this computer (the repository is public)
+portal-report.settings.psd1

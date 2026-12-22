@@ -71,3 +71,27 @@ Later just run it again (`-WhatIf` shows what would change). Behind a proxy:
 `-Proxy http://proxy:8080`; see the script's help.
 
 Use at your own risk: run a script in its report or dry run mode first.
+
+## Script reports in InfraPortal
+
+Every script here sends what it reported (console output, exit code and its
+report files) to the **Script Reports** page of InfraPortal. Run the script as
+usual; `Send-PortalReport.ps1` does the rest. Set the portal address once per
+computer (it is not in this public repository):
+
+```powershell
+[Environment]::SetEnvironmentVariable('INFRAPORTAL_URL', 'http://portal.corp.example', 'Machine')
+```
+
+- Without the address, a script runs as before and nothing is sent.
+- The account that runs the script must be in `InfraPortal-Users`,
+  `InfraPortal-Admins` or `InfraPortal-Reporters` on the portal server. For PDQ
+  Deploy as Local System that is the computer account.
+- A package that copies one script (PDQ Deploy) must copy
+  `Send-PortalReport.ps1` into the same folder or the one above.
+- Portal down: the report is kept in `%ProgramData%\PortalReports` and sent with
+  the next run.
+- Not covered: the Linux scripts (upload their output on the page) and
+  `InfraPortal\Deploy-InfraPortal.ps1`.
+- A new script gets the same block after its `param()` as the others have.
+

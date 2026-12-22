@@ -30,6 +30,16 @@ param(
     [switch]$ReportOnly
 )
 
+# Report this run to InfraPortal (Send-PortalReport.ps1; without it nothing changes)
+if (-not $env:PORTAL_REPORT_ACTIVE -and $PSScriptRoot -and $MyInvocation.InvocationName -ne '.') {
+    $PortalReport = @("$PSScriptRoot\..\Send-PortalReport.ps1", "$PSScriptRoot\Send-PortalReport.ps1") |
+        Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    if ($PortalReport) {
+        & $PortalReport -ScriptPath $PSCommandPath -Parameters $PSBoundParameters -Rest $args
+        exit $LASTEXITCODE
+    }
+}
+
 if (!(Test-Path $LogDir)) { New-Item -ItemType Directory -Path $LogDir -Force | Out-Null }
 Write-Host "Starting $(if ($ReportOnly) {'report-only'} else {'backup'}) process at $(Get-Date)..." -ForegroundColor Cyan
 
@@ -196,3 +206,5 @@ $TargetChannels
 
 $XmlOutput | Set-Content -Path $PrtgXmlPath -Force
 Write-Host "PRTG XML metrics updated at $PrtgXmlPath." -ForegroundColor Green
+$global:PortalReportFiles += @($NfsServerIP | ForEach-Object { Join-Path $LogDir ("NfsCopyLog_{0}.txt" -f $_) })
+exit 0

@@ -1,5 +1,5 @@
 #Requires -Version 5.1
-# Update-FromGitHub.ps1 - version 1.0.0
+# Update-FromGitHub.ps1 - version 1.1.0
 <#
 .SYNOPSIS
     Downloads every script of the gab_scripts repository from GitHub into this
@@ -72,6 +72,16 @@ param(
     # For tests\Test-Update-FromGitHub.ps1: only load the functions
     [switch]$FunctionsOnly
 )
+
+# Report this run to InfraPortal (Send-PortalReport.ps1; without it nothing changes)
+if (-not $env:PORTAL_REPORT_ACTIVE -and $PSScriptRoot -and $MyInvocation.InvocationName -ne '.') {
+    $PortalReport = @("$PSScriptRoot\..\Send-PortalReport.ps1", "$PSScriptRoot\Send-PortalReport.ps1") |
+        Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    if ($PortalReport) {
+        & $PortalReport -ScriptPath $PSCommandPath -Parameters $PSBoundParameters -Rest $args
+        exit $LASTEXITCODE
+    }
+}
 
 $ErrorActionPreference = 'Stop'
 # -WhatIf: handled here (preview list), not passed down - else Get-FileHash and

@@ -151,8 +151,18 @@ param(
     [switch]$FunctionsOnly
 )
 
+# Report this run to InfraPortal (Send-PortalReport.ps1; without it nothing changes)
+if (-not $env:PORTAL_REPORT_ACTIVE -and $PSScriptRoot -and $MyInvocation.InvocationName -ne '.') {
+    $PortalReport = @("$PSScriptRoot\..\Send-PortalReport.ps1", "$PSScriptRoot\Send-PortalReport.ps1") |
+        Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    if ($PortalReport) {
+        & $PortalReport -ScriptPath $PSCommandPath -Parameters $PSBoundParameters -Rest $args
+        exit $LASTEXITCODE
+    }
+}
+
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '1.5.1'
+$ScriptVersion = '1.6.0'
 $MailDebug = [bool]$PSBoundParameters['Debug']
 $DebugPreference = 'SilentlyContinue'
 
@@ -1104,6 +1114,8 @@ function Complete-Run {
         $Kind = if ($Run.Mode -like 'REPORT*') { 'REPORT' } elseif ($Run.Mode -like 'UPDATE*') { 'UPDATE' } else { 'CHANGE' }
         $Folder = Join-Path $ReportDir ('{0:yyyy-MM-dd_HHmmss}_{1}' -f $Run.Started, $Kind)
         $Output = Write-RunOutput -Folder $Folder -Run $Run -Line $script:LogLines.ToArray()
+        # The HTML report only (no passwords in it) - never the -CsvPath file or the alias map
+        $global:PortalReportFiles += @($Output.Report)
         Write-Host ''
         Write-Host "Report (real names):  $($Output.Report)"
         if ($Run.Preview.Count) { Write-Host "Sample password file (DEMO passwords):  $(Join-Path $Output.Local 'passwords_PREVIEW.csv')" }

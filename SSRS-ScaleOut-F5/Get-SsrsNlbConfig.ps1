@@ -16,6 +16,8 @@
       - Server properties (SessionTimeout, SessionAccessTimeout, CleanupCycleMinutes, ...)
       - Scale-out members (dbo.Keys, without key material)
       - Executions per node and status counts for the last N days, long renders
+      - Sessions that failed in the SSRS logs (rsExecutionNotFound), looked up in ExecutionLog3:
+        how long each one was idle before the error (K15)
       - ReportServerTempDB file sizes, growth settings and space per table
 
     Kerberos: SPNs registered for the VIP name and for the SSRS service account.
@@ -114,7 +116,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '1.8.2'
+$ScriptVersion = '1.9.0'
 $script:SqlDown = [bool]$SkipSql
 
 # ---------------------------------------------------------------------------
@@ -258,14 +260,21 @@ $collectNode = {
             $setRx   = [regex]"Initializing (\w+) to (?:default value of )?'([^']*)'"
             $cleanRx = [regex]'(?i)Cleaned \d+ batch records, \d+ policies, (\d+) sessions'
             $tsRx    = [regex]'!(\d\d)/(\d\d)/(\d{4})-(\d\d):\d\d:\d\d::'
+            $tsFullRx = [regex]'!(\d\d)/(\d\d)/(\d{4})-(\d\d:\d\d:\d\d)::'
+            # Session id in the three lines one failure writes (owner check, invalid/expired, ExecutionNotFound)
+            $sidRx   = [regex]'(?i)(?:Invalid or Expired Session: |Session |report execution )([a-z0-9]{24})\b'
+            $histRx  = [regex]'(?i)Session|Timeout|Cleanup'
             $catRx   = [ordered]@{}; foreach ($k in $cats.Keys) { $catRx[$k] = [regex]$cats[$k] }
             $anyRx   = [regex]((@($cats.Values) + @($noiseRx.ToString(), 'Initializing \w+ to', 'Cleaned \d+ batch records')) -join '|')
             $mask    = { param($s) $s = $s -replace "'/[^']*'", "'<item>'" -replace '\(/[^)]*\)', '(<item>)' -replace '!(\d\d)/(\d\d)/(\d{4})-(\d\d:\d\d:\d\d)::', '!$3-$1-$2 $4 |';   # 13:38:21:: would read as an IPv6 address when anonymized
                                      if ($s.Length -gt 400) { $s.Substring(0, 400) + '...' } else { $s } }
             $hourOf  = { param($s) $m = $tsRx.Match($s); if ($m.Success) { '{0}-{1}-{2} {3}:00' -f $m.Groups[3].Value, $m.Groups[1].Value, $m.Groups[2].Value, $m.Groups[4].Value } else { $null } }
+            $timeOf  = { param($s) $m = $tsFullRx.Match($s); if ($m.Success) { '{0}-{1}-{2} {3}' -f $m.Groups[3].Value, $m.Groups[1].Value, $m.Groups[2].Value, $m.Groups[4].Value } else { $null } }
             $count = [ordered]@{}; foreach ($k in $cats.Keys) { $count[$k] = 0 }
             $count.Noise = 0; $count.CleanupRuns = 0; $count.SessionsCleaned = 0
             $hours = @{}; $recent = New-Object System.Collections.Generic.List[object]; $settings = [ordered]@{}
+            $settingsAt = [ordered]@{}; $setHist = New-Object System.Collections.Generic.List[object]
+            $failed = @{}
             $bump = { param($h, $k, $v) if (-not $h) { return }; if (-not $hours.ContainsKey($h)) { $hours[$h] = @{} }; $hours[$h][$k] = [int]$hours[$h][$k] + $v }
             foreach ($f in $files) {
                 $fs = New-Object IO.FileStream($f.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
@@ -277,7 +286,14 @@ $collectNode = {
                         if ($anyRx.IsMatch($line)) {
                             $hr = & $hourOf $lastTs
                             $m = $setRx.Match($line)
-                            if ($m.Success) { $settings[$m.Groups[1].Value] = $m.Groups[2].Value }
+                            if ($m.Success) {
+                                $sn = $m.Groups[1].Value; $sv = $m.Groups[2].Value; $st0 = & $timeOf $lastTs
+                                # History of the session/timeout settings: when a value was first seen and when it changed
+                                if ($histRx.IsMatch($sn) -and (-not $settings.Contains($sn) -or $settings[$sn] -ne $sv)) {
+                                    $setHist.Add([ordered]@{ Time = $st0; Name = $sn; Value = $sv; Previous = $(if ($settings.Contains($sn)) { $settings[$sn] } else { $null }); File = $f.Name })
+                                }
+                                $settings[$sn] = $sv; $settingsAt[$sn] = $st0
+                            }
                             $m = $cleanRx.Match($line)
                             if ($m.Success) { $count.CleanupRuns++; $n = [int]$m.Groups[1].Value; $count.SessionsCleaned += $n; & $bump $hr 'SessionsCleaned' $n }
                             elseif ($noiseRx.IsMatch($line)) { $count.Noise++ }
@@ -285,6 +301,18 @@ $collectNode = {
                                 $hits = @(foreach ($k in $catRx.Keys) { if ($catRx[$k].IsMatch($line)) { $k } })
                                 if ($hits.Count) {
                                     foreach ($k in $hits) { $count[$k]++; & $bump $hr $k 1 }
+                                    $sm = $sidRx.Match($line)
+                                    if ($sm.Success -and ($hits -contains 'SessionInvalid' -or $hits -contains 'SessionNotOwner' -or $hits -contains 'ExecutionNotFound')) {
+                                        $sid = $sm.Groups[1].Value.ToLower(); $et = & $timeOf $lastTs
+                                        $kind = if ($hits -contains 'SessionNotOwner') { 'NotOwner' } elseif ($hits -contains 'SessionInvalid') { 'Invalid' } else { 'NotFound' }
+                                        if (-not $failed.ContainsKey($sid)) { $failed[$sid] = [ordered]@{ SessionId = $sid; Kind = $kind; FirstError = $et; LastError = $et; Errors = 0 } }
+                                        $fe = $failed[$sid]
+                                        if ($kind -ne 'NotFound' -and $fe.Kind -ne 'NotOwner') { $fe.Kind = $kind }
+                                        if ($et -and (-not $fe.FirstError -or $et -lt $fe.FirstError)) { $fe.FirstError = $et }
+                                        if ($et -and $et -gt $fe.LastError) { $fe.LastError = $et }
+                                        # one failure writes up to three lines: count the ExecutionNotFound line only
+                                        if ($hits -contains 'ExecutionNotFound') { $fe.Errors++ }
+                                    }
                                     $row = [ordered]@{ File = $f.Name; Hour = $hr; Category = ($hits -join ','); Line = (& $mask $line.Trim()) }
                                     if ($hits -contains 'ExecutionNotFound' -or $hits -contains 'SessionNotOwner') { $row.Before = @(@($p1, $p2) | Where-Object { $_ } | ForEach-Object { & $mask $_.Trim() }) }
                                     $recent.Add($row)
@@ -309,6 +337,10 @@ $collectNode = {
                 SqlTimeouts                  = $count.SqlTimeout
                 Counts                       = $count
                 Settings                     = $settings
+                SettingsAt                   = $settingsAt
+                SettingHistory               = $setHist.ToArray()
+                FailedSessionsTotal          = $failed.Count
+                FailedSessions               = @($failed.Values | Sort-Object { $_.LastError } -Descending | Select-Object -First 300)
                 Hours                        = $hourRows
                 Recent                       = $recent.ToArray()   # not @($recent): 5.1 fails on a List of ordered dictionaries
             }
@@ -611,6 +643,41 @@ WITH x AS (
 SELECT TOP 25 InstanceName, UserName, ItemPath, ItemAction, TimeStart, GapSec, [Status]
 FROM x WHERE GapSec > 300 ORDER BY GapSec DESC;
 "@
+    # K15: sessions that failed in the SSRS logs, looked up in ExecutionLog3 (ExecutionId = session id).
+    #      IdleSec = error time minus the end of the last logged request of that session. The report viewer
+    #      keeps a session alive with requests ExecutionLog3 does not record, so the real idle time is at most
+    #      IdleSec: IdleSec below SessionAccessTimeout means the session was lost while still in use.
+    $fsAll = @(foreach ($n in $report.Nodes) { if ($n.LogScan -and $n.LogScan.FailedSessions) { foreach ($x in @($n.LogScan.FailedSessions)) { if ($x.SessionId -match '^[a-z0-9]{24}$' -and $x.FirstError -match '^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$') { $x | Add-Member -NotePropertyName Node -NotePropertyValue $n.Computer -Force -PassThru } } } })
+    if ($fsAll.Count) {
+        $vals = (@($fsAll | ForEach-Object { "('$($_.SessionId)', N'$(([string]$_.Node) -replace "'", "''")', '$($_.Kind)', CONVERT(datetime, '$($_.FirstError)', 120), $([int]$_.Errors))" }) -join ",`n       ")
+        $q += Get-QueryResult "Failed sessions from the SSRS logs, looked up in ExecutionLog3 (K15)" $SqlInstance $ReportServerDb @"
+WITH f(SessionId, Node, Kind, FirstError, Errors) AS (
+    SELECT * FROM (VALUES
+       $vals) v(a, b, c, d, e)),
+e AS (
+    SELECT ExecutionId, InstanceName, UserName, ItemPath, TimeStart, TimeEnd
+    FROM dbo.ExecutionLog3 WITH (NOLOCK)
+    WHERE TimeStart >= DATEADD(day, -($Days + 1), GETDATE()) AND ExecutionId IN (SELECT SessionId FROM f))
+SELECT f.Node, f.Kind, f.SessionId, CONVERT(char(19), f.FirstError, 120) AS FirstError, f.Errors,
+       COUNT(e.ExecutionId) AS Requests,
+       CONVERT(char(19), MIN(e.TimeStart), 120) AS FirstRequest,
+       CONVERT(char(19), MAX(CASE WHEN e.TimeStart <= f.FirstError THEN e.TimeEnd END), 120) AS LastBefore,
+       DATEDIFF(second, MAX(CASE WHEN e.TimeStart <= f.FirstError THEN e.TimeEnd END), f.FirstError) AS IdleSec,
+       DATEDIFF(second, MIN(e.TimeStart), f.FirstError) AS AgeSec,
+       SUM(CASE WHEN e.TimeStart > f.FirstError THEN 1 ELSE 0 END) AS RequestsAfter,
+       MAX(e.InstanceName) AS InstanceName, MAX(e.UserName) AS UserName, MAX(e.ItemPath) AS ItemPath
+FROM f LEFT JOIN e ON e.ExecutionId = f.SessionId
+GROUP BY f.Node, f.Kind, f.SessionId, f.FirstError, f.Errors
+ORDER BY f.FirstError DESC;
+"@
+    }
+    $q += Get-QueryResult "Live sessions in $tempDb by timeout (the timeout new sessions get)" $SqlInstance $tempDb @'
+SELECT Timeout, COUNT(*) AS Sessions,
+       CONVERT(char(19), MIN(CreationTime), 120) AS OldestCreated, CONVERT(char(19), MAX(CreationTime), 120) AS NewestCreated,
+       CONVERT(char(19), MAX(Expiration), 120) AS LatestExpiration
+FROM dbo.SessionData WITH (NOLOCK)
+GROUP BY Timeout ORDER BY Timeout;
+'@
     $q += Get-QueryResult "$tempDb files" $SqlInstance $tempDb @'
 SELECT name AS LogicalName, physical_name AS PhysicalPath, type_desc AS Type,
        size * 8 / 1024 AS SizeMB,
@@ -899,7 +966,7 @@ FROM sys.database_files;
         }
         if ($n.LogScan -and $n.LogScan.Counts) {
             $lc = $n.LogScan.Counts
-            $setTxt = if ($n.LogScan.Settings -and $n.LogScan.Settings.SessionAccessTimeout) { "; logged at start: SessionTimeout $($n.LogScan.Settings.SessionTimeout), SessionAccessTimeout $($n.LogScan.Settings.SessionAccessTimeout)" } else { '' }
+            $setTxt = if ($n.LogScan.Settings -and $n.LogScan.Settings.SessionAccessTimeout) { "; logged at start: SessionTimeout $($n.LogScan.Settings.SessionTimeout), SessionAccessTimeout $($n.LogScan.Settings.SessionAccessTimeout)$(if ($n.LogScan.SettingsAt -and $n.LogScan.SettingsAt.SessionAccessTimeout) { " (loaded $($n.LogScan.SettingsAt.SessionAccessTimeout))" })" } else { '' }
             Add-Check 'K14' $(if ([int]$lc.ExecutionNotFound -gt 0) { 'CHECK' } else { 'PASS' }) "rsExecutionNotFound in the SSRS logs, $nm (last $($n.LogScan.Days) days, see the node section)" "rsExecutionNotFound $($lc.ExecutionNotFound), session of another user ('does not belong to') $($lc.SessionNotOwner), invalid/expired session $($lc.SessionInvalid), ReportServerStorageException $($lc.StorageException), SQL timeouts $($lc.SqlTimeout), SQL errors $($lc.SqlError), service starts $($lc.ServiceStart), CleanBatch runs $($lc.CleanupRuns) removing $($lc.SessionsCleaned) sessions, noise lines skipped $($lc.Noise)$setTxt"
         }
         $db = [string]$n.DatabaseServer
@@ -956,6 +1023,40 @@ else {
     }
     if ($sa -lt $st) { Add-Check 'K13' 'CHECK' $k13name "$desc`: a session idle longer than $([math]::Round($sa / 60)) min is gone although SessionTimeout allows $([math]::Round($st / 60)) min; paging/export after that gives rsExecutionNotFound. Fix: set SessionAccessTimeout = $st (SSMS > Reporting Services > Server Properties > Advanced)." }
     else { Add-Check 'K13' 'PASS' $k13name $desc }
+}
+
+# K15: how long the failed sessions were idle before the error (needs the K15 query above)
+$k15name = 'Failed sessions were idle longer than the session timeouts (normal expiry, not lost while in use)'
+# @() outside the if: an if returns a one-element array as the element (an OrderedDictionary, whose [0] is its first value)
+$k15q = @(if ($report.Sql) { $report.Sql.Queries | Where-Object { $_.Name -like 'Failed sessions*' } })
+$fsCount = @($report.Nodes | ForEach-Object { if ($_.LogScan) { [int]$_.LogScan.FailedSessionsTotal } }) | Measure-Object -Sum
+if (-not @($report.Nodes | Where-Object { $_.LogScan }).Count) { Add-Check 'K15' 'CHECK' $k15name 'log scan not available on any node' }
+elseif (-not $fsCount.Sum) { Add-Check 'K15' 'PASS' $k15name 'no failed sessions in the SSRS logs' }
+elseif (-not $k15q.Count -or $k15q[0].Error) { Add-Check 'K15' 'CHECK' $k15name "$($fsCount.Sum) failed session(s) in the logs; ExecutionLog3 lookup not available$(if ($k15q.Count) { ": $($k15q[0].Error)" })" }
+else {
+    $stK = if ($sp -and -not $sp.Error -and $sp.Values -and $sp.Values['SessionTimeout']) { [int]$sp.Values['SessionTimeout'] } else { 7200 }
+    $parts = @(); $lostSum = 0
+    foreach ($grp in @($k15q[0].Rows | Group-Object Node, Kind)) {
+        $first = $grp.Group[0]
+        # SessionAccessTimeout this node had loaded when the error happened
+        $nd = @($report.Nodes | Where-Object { $_.Computer -eq $first.Node } | Select-Object -First 1)
+        $hist = if ($nd.Count -and $nd[0].LogScan) { @($nd[0].LogScan.SettingHistory | Where-Object { $_.Name -eq 'SessionAccessTimeout' -and $_.Time }) } else { @() }
+        $b = [ordered]@{ 'not in ExecutionLog3' = 0; 'idle < SessionAccessTimeout (lost while in use)' = 0; 'idle >= SessionAccessTimeout' = 0; "idle >= SessionTimeout ($stK s)" = 0 }
+        foreach ($row in $grp.Group) {
+            $saAt = 600
+            foreach ($h in $hist) { if ($h.Time -le $row.FirstError) { $saAt = [int]$h.Value } }
+            if (-not [int]$row.Requests -or $null -eq $row.IdleSec) { $b['not in ExecutionLog3']++ }
+            elseif ([int]$row.IdleSec -ge $stK) { $b["idle >= SessionTimeout ($stK s)"]++ }
+            elseif ([int]$row.IdleSec -ge $saAt) { $b['idle >= SessionAccessTimeout']++ }
+            else { $b['idle < SessionAccessTimeout (lost while in use)']++ }
+        }
+        $parts += "$($first.Node) $($first.Kind): $($grp.Count) session(s): " + ((@($b.Keys | Where-Object { $b[$_] }) | ForEach-Object { "$($b[$_]) $_" }) -join ', ')
+        $lostSum += $b['idle < SessionAccessTimeout (lost while in use)']
+    }
+    $lost = $lostSum
+    $shown = @($k15q[0].Rows).Count
+    $note = if ($fsCount.Sum -gt $shown) { " (latest $shown of $($fsCount.Sum) looked up)" } else { '' }
+    Add-Check 'K15' $(if ($lost) { 'CHECK' } else { 'PASS' }) $k15name "$($parts -join '; ')$note. Idle = error time minus the end of the last request ExecutionLog3 has for that session; NotOwner sessions belonged to another user (F5 OneConnect).$(if ($lost) { ' Sessions lost while in use: see the K15 table in the catalog section.' })"
 }
 $report.Kerberos = $kerb
 
@@ -1251,6 +1352,14 @@ foreach ($n in $report.Nodes) {
         if ($ls.Settings -and @($ls.Settings.PSObject.Properties).Count) {
             Add-Line '-- Settings SSRS logged at its last start (Initializing ...)'
             Add-Block ($ls.Settings | Format-List)
+        }
+        if (@($ls.SettingHistory).Count) {
+            Add-Line '-- Session and timeout settings as SSRS loaded them (first value seen, then each change)'
+            Add-Block (@($ls.SettingHistory) | ForEach-Object { [pscustomobject]@{ Time = $_.Time; Name = $_.Name; Value = $_.Value; Previous = $_.Previous; File = $_.File } } | Format-Table -AutoSize)
+        }
+        if ([int]$ls.FailedSessionsTotal) {
+            Add-Line "-- Failed sessions in the logs: $($ls.FailedSessionsTotal) (latest 30; all of them, up to 300, are looked up in the catalog section, K15)"
+            Add-Block (@($ls.FailedSessions) | Select-Object -First 30 | ForEach-Object { [pscustomobject]@{ SessionId = $_.SessionId; Kind = $_.Kind; FirstError = $_.FirstError; LastError = $_.LastError; Errors = $_.Errors } } | Format-Table -AutoSize)
         }
         $probHours = @($ls.Hours | Where-Object { @($_.PSObject.Properties | Where-Object { $_.Name -notin 'Hour', 'SessionsCleaned' }).Count })
         if ($probHours.Count) {

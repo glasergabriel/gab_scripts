@@ -520,7 +520,25 @@ items of auto-refresh reports and orphan schedules are counted as noise and not 
 Windows Application events of SSRS (errors and warnings) and the service start/stop events from the System log.
 K14 sums this up per node. With SQL access two more queries show idle gaps inside one execution session
 (ExecutionLog3, grouped 5-10 / 10-30 / 30-120 / over 120 minutes): many gaps over 10 minutes with errors after
-them confirm the SessionAccessTimeout cause.
+them confirm the SessionAccessTimeout cause. These gaps alone cannot tell the causes apart: the report viewer keeps
+a session alive with requests ExecutionLog3 does not record, so successful gaps of hours are normal.
+
+The log scan also records, for the session and timeout settings, when SSRS loaded each value and every change
+(SSRS reloads them on an application-domain recycle, without a service start), and the session id of every
+failed session (`Invalid or Expired Session`, `does not belong to`, `rsExecutionNotFound`).
+
+K15 (needs SQL) looks the latest 300 failed sessions up in ExecutionLog3 (`ExecutionId` is the session id) and
+computes how long each one was idle before its first error: the error time minus the end of the last logged
+request. The real idle time is at most this value. Each session is then counted as:
+
+- idle less than the SessionAccessTimeout that node had loaded at the time of the error: lost while in use.
+  K15 shows CHECK, and the cause is still open.
+- idle at least SessionAccessTimeout, or at least SessionTimeout: a normal expiry, for example a user who comes
+  back to an old tab.
+- not in ExecutionLog3: the session left no logged request.
+
+K15 shows PASS when no session was lost while in use. A further query groups the live sessions in
+ReportServerTempDB `SessionData` by `Timeout`, which shows the timeout new sessions actually get.
 
 K13 (also without SQL) reads `SessionTimeout` and `SessionAccessTimeout` through the SOAP API
 (`ReportService2010.asmx`, `GetSystemProperties`, read-only; needs the System User role). A property that was never

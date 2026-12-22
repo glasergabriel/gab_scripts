@@ -46,7 +46,8 @@ function Invoke-WithHive {
         if ($LASTEXITCODE -ne 0) { return $false }
         $loaded = $true
     }
-    try { & $Action "HKU\$Name" | Out-Null }
+    # Full root name: the Registry:: provider does not understand "HKU"
+    try { & $Action "HKEY_USERS\$Name" | Out-Null }
     finally {
         if ($loaded) {
             [gc]::Collect(); [gc]::WaitForPendingFinalizers()

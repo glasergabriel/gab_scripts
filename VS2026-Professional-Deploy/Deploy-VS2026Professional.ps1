@@ -1,4 +1,5 @@
 #Requires -Version 5.1
+#Requires -PSEdition Desktop
 #Requires -RunAsAdministrator
 # ====================================================================================
 # VISUAL STUDIO 2026 PROFESSIONAL DIRECT ENGINE PAYLOAD INJECTOR + DIAGNOSTICS

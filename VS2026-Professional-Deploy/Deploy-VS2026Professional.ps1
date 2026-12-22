@@ -2,7 +2,7 @@
 #Requires -PSEdition Desktop
 #Requires -RunAsAdministrator
 # ====================================================================================
-# VISUAL STUDIO 2026 PROFESSIONAL DIRECT ENGINE PAYLOAD INJECTOR + DIAGNOSTICS
+# VISUAL STUDIO 2026 PROFESSIONAL DEPLOYMENT FROM A NETWORK LAYOUT + DIAGNOSTICS
 # Logs saved to: C:\Windows\Temp\VS_PDQ_Direct_Install.log
 # Failure Bundle: C:\Windows\Temp\VS_Diag_<ComputerName>_<Timestamp>.zip
 # ====================================================================================
@@ -11,10 +11,11 @@
     Installs or updates Visual Studio 2026 Professional from a network layout.
 
 .DESCRIPTION
-    No instance at -InstallPath: copies the Visual Studio Installer from the
-    layout and runs setup.exe install.
-    Instance already there: runs "update" and then "modify" (workloads) with
-    the layout's vs_professional.exe.
+    Runs the layout's bootstrapper (vs_professional.exe, else vs_setup.exe).
+    It first brings the local Visual Studio Installer to the version that the
+    layout needs (vs_installer.opc), then does the work:
+      no instance at -InstallPath: install
+      instance already there:      "update", then "modify" (workloads)
     Made for computers without internet: --noWeb, and the root certificates
     from <LayoutPath>\certificates are imported into Local Machine\Root when
     they are missing.
@@ -43,13 +44,17 @@ param(
     [switch]$CheckOnly
 )
 
-$ScriptVersion = '1.2.0'
+$ScriptVersion = '1.3.0'
 
 $scriptStart   = Get-Date
 $installerDir  = 'C:\Program Files (x86)\Microsoft Visual Studio\Installer'
 $localSetup    = Join-Path $installerDir 'setup.exe'
 $vswherePath   = Join-Path $installerDir 'vswhere.exe'
 $bootstrapper  = Join-Path $LayoutPath 'vs_professional.exe'
+if (-not (Test-Path $bootstrapper)) {
+    $other = Join-Path $LayoutPath 'vs_setup.exe'
+    if (Test-Path $other) { $bootstrapper = $other }
+}
 $customLog     = 'C:\Windows\Temp\VS_PDQ_Direct_Install.log'
 $successCodes  = @(0, 3010, 1641)
 $instancesText = ''
@@ -92,7 +97,8 @@ function Invoke-Installer {
     param([string]$FilePath, [string[]]$Arguments)
     Write-Log "Running: $FilePath $($Arguments -join ' ')"
     $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
-    $process = Start-Process -FilePath $FilePath -ArgumentList $Arguments -Wait -PassThru
+    # -NoNewWindow: no "Open File - Security Warning" for a program on a share
+    $process = Start-Process -FilePath $FilePath -ArgumentList $Arguments -Wait -PassThru -NoNewWindow
     $stopwatch.Stop()
     $script:exitCode = $process.ExitCode
     $minutes = [Math]::Round($stopwatch.Elapsed.TotalMinutes, 2)
@@ -110,7 +116,8 @@ function Save-DiagnosticBundle {
                     Where-Object { $_.LastWriteTime -ge $scriptStart })
         Write-Log "Found $($ddLogs.Count) Visual Studio log(s) from this run."
         foreach ($log in $ddLogs) {
-            $found = Select-String -Path $log.FullName -Pattern 'Error|Exception|ReturnCode|Failed' | Select-Object -Last 10
+            $found = Select-String -Path $log.FullName -Pattern 'Error|ReturnCode|Failed|Please ' |
+                     Where-Object { $_.Line -notmatch '^\s*(at |--- End of)' } | Select-Object -Last 10
             if ($found) {
                 Write-Log "--- Last error lines in $($log.Name) ---" 'ERROR'
                 $found | ForEach-Object { Write-Log $_.Line 'ERROR' }
@@ -154,9 +161,14 @@ $pendingReboot = (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Com
 Write-Log "Pending reboot: $pendingReboot"
 
 # --- 2. EXISTING INSTANCE ---
+if (Test-Path $localSetup) {
+    Write-Log "Local Visual Studio Installer: $((Get-Item $localSetup).VersionInfo.FileVersion)"
+} else {
+    Write-Log 'Local Visual Studio Installer: not installed'
+}
 $installed = Test-Path (Join-Path $InstallPath 'Common7\IDE\devenv.exe')
 if (Test-Path $vswherePath) {
-    $instancesText = & $vswherePath -all -prerelease -format json | Out-String
+    $instancesText = & $vswherePath -all -prerelease -products * -format json | Out-String
     Write-Log "Existing Visual Studio instances:`n$instancesText"
     $parsed = $instancesText | ConvertFrom-Json
     foreach ($instance in $parsed) {
@@ -169,15 +181,12 @@ if ($installed) { $action = 'update' } else { $action = 'install' }
 Write-Log "Planned action: $action ($InstallPath)"
 
 # --- 3. NETWORK LAYOUT VALIDATION (before anything is changed) ---
-if ($installed) {
-    $requiredFiles = @($bootstrapper)
-} else {
-    $requiredFiles = @(
-        (Join-Path $LayoutPath 'Installer\setup.exe'),
-        (Join-Path $LayoutPath 'Response.json'),
-        (Join-Path $LayoutPath 'ChannelManifest.json')
-    )
-}
+$requiredFiles = @(
+    $bootstrapper,
+    (Join-Path $LayoutPath 'vs_installer.opc'),
+    (Join-Path $LayoutPath 'Response.json'),
+    (Join-Path $LayoutPath 'ChannelManifest.json')
+)
 $missing = 0
 foreach ($file in $requiredFiles) {
     if (Test-Path $file) {
@@ -250,30 +259,15 @@ if ($installed) {
         if ($exitCode -eq 0) { $exitCode = $updateCode }
     }
 } else {
-    # Replace the local installer with the layout's; the old one is put back if the copy fails
-    $backupDir = "$installerDir.bak"
-    Remove-Item -Path $backupDir -Recurse -Force -ErrorAction SilentlyContinue
-    if (Test-Path $installerDir) { Move-Item -Path $installerDir -Destination $backupDir -ErrorAction Stop }
-    try {
-        New-Item -Path $installerDir -ItemType Directory -Force | Out-Null
-        Copy-Item -Path (Join-Path $LayoutPath 'Installer\*') -Destination $installerDir -Recurse -Force -ErrorAction Stop
-    } catch {
-        Remove-Item -Path $installerDir -Recurse -Force -ErrorAction SilentlyContinue
-        if (Test-Path $backupDir) { Move-Item -Path $backupDir -Destination $installerDir }
-        throw
-    }
-    Remove-Item -Path $backupDir -Recurse -Force -ErrorAction SilentlyContinue
-    Remove-Item -Path "$env:LOCALAPPDATA\Microsoft\VisualStudio\Packages\_Channels" -Recurse -Force -ErrorAction SilentlyContinue
-
     $arguments = @(
-        'install',
+        '--wait',   # no command word = install
         '--in', "`"$LayoutPath\Response.json`"",
         '--channelUri', "`"$LayoutPath\ChannelManifest.json`"",
         '--installPath', "`"$InstallPath`""
     )
     foreach ($w in $workloads) { $arguments += @('--add', $w) }
-    $arguments += @('--includeRecommended', '--includeOptional', '--addProductLang', 'en-US', '--noUpdateInstaller') + $quiet
-    Invoke-Installer $localSetup $arguments
+    $arguments += @('--includeRecommended', '--includeOptional', '--addProductLang', 'en-US') + $quiet
+    Invoke-Installer $bootstrapper $arguments
 }
 
 # --- 6. RESULT ---

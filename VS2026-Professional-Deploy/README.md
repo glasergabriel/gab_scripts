@@ -4,10 +4,14 @@
 Professional quietly from the network layout `\\vs\VS2026AIO`. Run it from PDQ
 Deploy (Windows PowerShell 5.1, local admin).
 
-| Computer | What runs |
-|----------|-----------|
-| No instance at the install path | `setup.exe install`, after replacing the local Visual Studio Installer with the layout's |
-| Instance already there | `vs_professional.exe update`, then `modify` (workloads), from the layout |
+Everything runs through the layout's own bootstrapper (`vs_professional.exe`,
+else `vs_setup.exe`). It first updates the local Visual Studio Installer from
+the layout's `vs_installer.opc` when needed.
+
+| Computer | Command |
+|----------|---------|
+| No instance at the install path | install (no command word) |
+| Instance already there | `update`, then `modify` (workloads) |
 
 Parameters: `-CheckOnly` (checks only, changes nothing), `-LayoutPath`,
 `-InstallPath`, `-MinFreeGB`.

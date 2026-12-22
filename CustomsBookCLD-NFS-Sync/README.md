@@ -11,8 +11,7 @@ NFS server) and `Get-PRTGStatus.ps1` (status only).
 1. For each NFS server (in order): mount the export on `N:`, run robocopy, unmount.
 2. Parse the tail of each robocopy log (copied / skipped / failed files, speed).
 3. Check the age of the newest file in the source folder.
-4. Write `C:\Logs\PRTGResult.xml` for a PRTG "EXE/Script Advanced" or
-   "HTTP Data Advanced" sensor to read.
+4. Write `C:\Logs\PRTGResult.xml` for a PRTG "HTTP Data Advanced" sensor to read (the sensor shows as type HTTP).
 
 A failure on one server does not stop the copy to the other.
 

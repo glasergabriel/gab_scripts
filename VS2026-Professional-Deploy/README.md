@@ -34,3 +34,16 @@ Logs: `C:\Windows\Temp\VS_PDQ_Direct_Install.log`. On a failure also
 - Build or update the layout on a computer with internet, then copy the whole
   folder in.
 - `Update-FromGitHub.ps1` needs internet: copy the script in by hand.
+
+## Is it still working?
+
+A quiet install shows no progress and can take a long time. In a second
+window (PowerShell 5.1 as administrator):
+
+```powershell
+.\Get-VS2026InstallStatus.ps1              # two samples, 5 minutes apart
+.\Get-VS2026InstallStatus.ps1 -Minutes 15  # slower, surer
+```
+
+Read-only. It compares CPU time, log size and free space, and ends with a
+verdict: `WORKING`, `PROBABLY WORKING`, `NO ACTIVITY` or `NOT RUNNING`.

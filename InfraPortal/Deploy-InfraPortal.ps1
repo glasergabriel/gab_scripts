@@ -12,7 +12,7 @@
     .\Deploy-InfraPortal.ps1 -SetAuth          # fix Windows Auth on existing site
 
 .NOTES
-    Version 2026.12.20.1337 (commit 52f5df4), built 2026-12-20T11:38:20Z
+    Version 2026.12.22.1654 (commit e81065b), built 2026-12-22T14:54:56Z
 #>
 param(
     [string]$RootPath    = "C:\inetpub\wwwroot\infraportal",
@@ -25,9 +25,9 @@ param(
 )
 $ErrorActionPreference = "Stop"
 
-$PortalVersion = "2026.12.20.1337"
-$PortalCommit  = "52f5df4"
-$PortalBuilt   = "2026-12-20T11:38:20Z"
+$PortalVersion = "2026.12.22.1654"
+$PortalCommit  = "e81065b"
+$PortalBuilt   = "2026-12-22T14:54:56Z"
 
 # What is installed now: data\version.json, written by the previous deploy (none before
 # versioned deploys existed). data\ is hidden from the browser and never cleaned up.

@@ -4,6 +4,10 @@ Newest first. The version is the date and time of the InfraPortal commit it
 was built from. Each version has a tag (infraportal-v<version>) and a
 release with the script attached.
 
+## 2026.12.22.1654 (commit e81065b)
+
+- Windows Update: setup guide for the worker, the gMSA and the script server
+
 ## 2026.12.20.1337 (commit 52f5df4)
 
 - Windows Update: engine Get-SccmClientStatus.ps1 1.2.0 (content check of the -Kb update)

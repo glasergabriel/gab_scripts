@@ -50,8 +50,8 @@ verdict: `WORKING`, `PROBABLY WORKING`, `NO ACTIVITY` or `NOT RUNNING`.
 
 ### The script window still waits, but the status says NOT RUNNING
 
-Known problem in 1.3.0 and older: the script also waits for background
-processes that the installer leaves behind, so it can wait long after the
+Fixed in 1.3.1. Version 1.3.0 and older also wait for background
+processes that the installer leaves behind, so they can wait long after the
 install ended (in PDQ: until the step times out).
 
 1. Check the result:

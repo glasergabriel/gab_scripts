@@ -44,7 +44,7 @@ param(
     [switch]$CheckOnly
 )
 
-$ScriptVersion = '1.3.0'
+$ScriptVersion = '1.3.1'
 
 $scriptStart   = Get-Date
 $installerDir  = 'C:\Program Files (x86)\Microsoft Visual Studio\Installer'
@@ -98,7 +98,11 @@ function Invoke-Installer {
     Write-Log "Running: $FilePath $($Arguments -join ' ')"
     $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
     # -NoNewWindow: no "Open File - Security Warning" for a program on a share
-    $process = Start-Process -FilePath $FilePath -ArgumentList $Arguments -Wait -PassThru -NoNewWindow
+    $process = Start-Process -FilePath $FilePath -ArgumentList $Arguments -PassThru -NoNewWindow
+    # Not Start-Process -Wait: that also waits for background processes that the
+    # installer leaves behind. Reading Handle keeps ExitCode available in 5.1.
+    $null = $process.Handle
+    $process.WaitForExit()
     $stopwatch.Stop()
     $script:exitCode = $process.ExitCode
     $minutes = [Math]::Round($stopwatch.Elapsed.TotalMinutes, 2)

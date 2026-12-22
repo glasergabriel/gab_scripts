@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Set-ServiceAccountPassword.ps1 1.5.0 - finds where domain accounts are used
+    Set-ServiceAccountPassword.ps1 1.5.1 - finds where domain accounts are used
     on a list of servers (services, IIS application pools, scheduled tasks),
     resets their passwords in Active Directory, updates the servers and keeps
     the new passwords in KeePass 2.x.
@@ -152,7 +152,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '1.5.0'
+$ScriptVersion = '1.5.1'
 $MailDebug = [bool]$PSBoundParameters['Debug']
 $DebugPreference = 'SilentlyContinue'
 

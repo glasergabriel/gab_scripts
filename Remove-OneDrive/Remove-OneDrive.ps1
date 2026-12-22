@@ -33,7 +33,8 @@ $run = 'Software\Microsoft\Windows\CurrentVersion\Run'
 
 # Local/domain (S-1-5-21) and Entra ID (S-1-12-1) users
 $profiles = @(Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\*' |
-    Where-Object { $_.PSChildName -match '^S-1-(5-21|12-1)-[\d-]+$' -and (Test-Path -LiteralPath $_.ProfileImagePath) } |
+    Where-Object { $_.PSChildName -match '^S-1-(5-21|12-1)-[\d-]+$' -and $_.ProfileImagePath -and
+                   (Test-Path -LiteralPath $_.ProfileImagePath) } |
     ForEach-Object { [pscustomobject]@{ SID = $_.PSChildName; Path = $_.ProfileImagePath } })
 
 # Runs $Action with the user's registry hive available, loading it if needed.
@@ -66,7 +67,7 @@ function Invoke-Setup {
     $p = Start-Process -FilePath $Path -ArgumentList $Arguments -WindowStyle Hidden -PassThru
     if (-not $p) { Write-Output "WARNING: could not start $Path"; return }
     if (-not $p.WaitForExit(300000)) {
-        $p.Kill()
+        try { $p.Kill() } catch { }
         Write-Output "WARNING: timed out after 5 minutes: $Path"
     }
 }
@@ -137,9 +138,13 @@ foreach ($exe in "$env:SystemRoot\System32\OneDriveSetup.exe", "$env:SystemRoot\
     if (Test-Path $exe) { Invoke-Setup $exe '/uninstall' }
 }
 
-Get-AppxPackage -AllUsers -Name '*OneDrive*' | Remove-AppxPackage -AllUsers
-Get-AppxProvisionedPackage -Online | Where-Object { $_.PackageName -like '*OneDrive*' } |
-    Remove-AppxProvisionedPackage -Online | Out-Null
+try {
+    Get-AppxPackage -AllUsers -Name '*OneDrive*' | Remove-AppxPackage -AllUsers
+    Get-AppxProvisionedPackage -Online | Where-Object { $_.PackageName -like '*OneDrive*' } |
+        Remove-AppxProvisionedPackage -Online | Out-Null
+} catch {
+    Write-Output "WARNING: could not remove AppX packages: $($_.Exception.Message)"
+}
 
 # =========================================================================
 # 4. PER-USER INSTALLS, AUTOSTART AND UNINSTALL KEYS

@@ -15,6 +15,9 @@
     layout and runs setup.exe install.
     Instance already there: runs "update" and then "modify" (workloads) with
     the layout's vs_professional.exe.
+    Made for computers without internet: --noWeb, and the root certificates
+    from <LayoutPath>\certificates are imported into Local Machine\Root when
+    they are missing.
 
 .PARAMETER LayoutPath
     The network layout.
@@ -40,7 +43,7 @@ param(
     [switch]$CheckOnly
 )
 
-$ScriptVersion = '1.1.0'
+$ScriptVersion = '1.2.0'
 
 $scriptStart   = Get-Date
 $installerDir  = 'C:\Program Files (x86)\Microsoft Visual Studio\Installer'
@@ -189,6 +192,32 @@ if ($missing -gt 0) {
     Write-Log 'The network layout is incomplete or not reachable. Nothing was changed.' 'ERROR'
     exit 1
 }
+# --- 3b. ROOT CERTIFICATES (no internet: Windows cannot fetch them itself) ---
+$certNames = @(
+    'manifestRootCertificate.cer',
+    'manifestCounterSignRootCertificate.cer',
+    'vs_installer_opc.RootCertificate.cer'
+)
+foreach ($name in $certNames) {
+    $certFile = Join-Path $LayoutPath "certificates\$name"
+    if (-not (Test-Path $certFile)) {
+        Write-Log "Certificate file not in the layout: $certFile" 'WARN'
+        continue
+    }
+    $cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 $certFile
+    if (Test-Path "Cert:\LocalMachine\Root\$($cert.Thumbprint)") {
+        Write-Log "OK: root certificate present ($name)"
+    } elseif ($CheckOnly) {
+        Write-Log "Root certificate missing, a real run imports it: $name ($($cert.Subject))" 'WARN'
+    } else {
+        Write-Log "Importing root certificate: $name ($($cert.Subject))"
+        $output = & certutil.exe -addstore -f Root $certFile | Out-String
+        if ($LASTEXITCODE -ne 0) {
+            Write-Log "certutil failed with exit code $($LASTEXITCODE): $output" 'WARN'
+        }
+    }
+}
+
 if ($CheckOnly) {
     Write-Log 'CheckOnly: nothing was changed.'
     exit 0

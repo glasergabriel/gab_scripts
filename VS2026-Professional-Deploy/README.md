@@ -21,3 +21,12 @@ failed. Add `3010` and `1641` to the success codes of the PDQ step.
 Logs: `C:\Windows\Temp\VS_PDQ_Direct_Install.log`. On a failure also
 `C:\Windows\Temp\VS_Diag_<ComputerName>_<Timestamp>.zip` with this log, the
 `vswhere` output and the `dd_*.log` files of the run.
+
+## Air-gapped computers
+
+- Every installer command uses `--noWeb`.
+- Missing root certificates are imported from `<layout>\certificates` into
+  Local Machine\Root. `-CheckOnly` only reports them.
+- Build or update the layout on a computer with internet, then copy the whole
+  folder in.
+- `Update-FromGitHub.ps1` needs internet: copy the script in by hand.

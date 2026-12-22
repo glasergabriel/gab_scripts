@@ -18,6 +18,11 @@ param([switch]$CheckOnly, [switch]$Force)
 
 $ErrorActionPreference = 'SilentlyContinue'
 $script:failed = @()
+$script:hiveLog = ''
+$version = '1.1.0'
+
+Write-Output "Remove-OneDrive $version | PowerShell $($PSVersionTable.PSVersion) | 64-bit process: $([Environment]::Is64BitProcess)"
+Write-Output "Computer: $env:COMPUTERNAME | Run as: $([Security.Principal.WindowsIdentity]::GetCurrent().Name) | CheckOnly: $CheckOnly | Force: $Force"
 
 if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
     Write-Output 'ERROR: run this in 64-bit PowerShell.'
@@ -41,9 +46,15 @@ $profiles = @(Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersi
 function Invoke-WithHive {
     param([string]$Name, [string]$DatFile, [scriptblock]$Action)
     $loaded = $false
-    if (-not (Test-Path "Registry::HKEY_USERS\$Name")) {
-        reg.exe load "HKU\$Name" "$DatFile" 2>&1 | Out-Null
-        if ($LASTEXITCODE -ne 0) { return $false }
+    if (Test-Path "Registry::HKEY_USERS\$Name") {
+        $script:hiveLog = 'hive already loaded'
+    } else {
+        $out = reg.exe load "HKU\$Name" "$DatFile" 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            $script:hiveLog = "reg load failed ($LASTEXITCODE): $out"
+            return $false
+        }
+        $script:hiveLog = "hive loaded from $DatFile"
         $loaded = $true
     }
     # Full root name: the Registry:: provider does not understand "HKU"
@@ -78,14 +89,23 @@ function Invoke-Setup {
 # =========================================================================
 $problems = @()
 foreach ($u in $profiles) {
-    $found = @{ Roots = @(); Folders = @(); Read = $false }
+    Write-Output "INFO: checking $($u.Path) ($($u.SID))"
+    $found = @{ Roots = @(); Folders = @(); Read = $false; Log = @() }
     $ok = Invoke-WithHive $u.SID "$($u.Path)\NTUSER.DAT" {
         param($hive)
         $base = "Registry::$hive\Software\Microsoft"
         $found.Roots = @(Get-ItemProperty "$base\OneDrive\Accounts\*" | ForEach-Object { $_.UserFolder })
-        $key = Get-Item "$base\Windows\CurrentVersion\Explorer\User Shell Folders"
-        if (-not $key) { return }
+        $keyPath = "$base\Windows\CurrentVersion\Explorer\User Shell Folders"
+        try { $key = Get-Item $keyPath -ErrorAction Stop }
+        catch {
+            $found.Log += "cannot open $keyPath : $($_.Exception.GetType().Name): $($_.Exception.Message)"
+            $query = reg.exe query "$hive\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders" 2>&1
+            $found.Log += "reg.exe query exit code $LASTEXITCODE : $($query | Select-Object -First 4)"
+            return
+        }
+        if (-not $key) { $found.Log += "no key returned for $keyPath"; return }
         $found.Read = $true
+        $found.Log += "shell folders read: $($key.GetValueNames().Count) values"
         foreach ($name in $key.GetValueNames()) {
             # Unexpanded: expanding here would use SYSTEM's profile, not the user's
             $value = $key.GetValue($name, $null, 'DoNotExpandEnvironmentNames')
@@ -93,6 +113,8 @@ foreach ($u in $profiles) {
         }
         $key.Close()
     }
+    Write-Output "INFO:   $script:hiveLog"
+    $found.Log | ForEach-Object { Write-Output "INFO:   $_" }
     if (-not $ok) { $problems += "$($u.Path): could not load registry hive, cannot verify" }
     elseif (-not $found.Read) { $problems += "$($u.Path): could not read shell folders, cannot verify" }
     foreach ($f in $found.Folders) { $problems += "$($u.Path): redirected folder $f" }
@@ -101,8 +123,13 @@ foreach ($u in $profiles) {
     $roots += Get-ChildItem -LiteralPath $u.Path -Directory -Force -Filter 'OneDrive*' | ForEach-Object { $_.FullName }
     foreach ($root in ($roots | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Sort-Object -Unique)) {
         # 0x400000 = recall on data access, 0x1000 = offline
-        $cloud = @(Get-ChildItem -LiteralPath $root -Recurse -File -Force |
-            Where-Object { [int]$_.Attributes -band 0x401000 }).Count
+        $scanErrors = $null
+        $files = @(Get-ChildItem -LiteralPath $root -Recurse -File -Force -ErrorVariable scanErrors)
+        $cloud = @($files | Where-Object { [int]$_.Attributes -band 0x401000 }).Count
+        Write-Output "INFO:   scanned $root : $($files.Count) files, $cloud online-only, $($scanErrors.Count) errors"
+        if ($scanErrors) {
+            $problems += "$($u.Path): could not scan all of $root ($($scanErrors[0].Exception.Message))"
+        }
         if ($cloud) { $problems += "$($u.Path): $cloud online-only file(s) in $root" }
     }
 }

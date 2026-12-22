@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Set-ServiceAccountPassword.ps1 1.4.0 - finds where domain accounts are used
+    Set-ServiceAccountPassword.ps1 1.5.0 - finds where domain accounts are used
     on a list of servers (services, IIS application pools, scheduled tasks),
     resets their passwords in Active Directory, updates the servers and keeps
     the new passwords in KeePass 2.x.
@@ -46,6 +46,14 @@
 .PARAMETER UpdateOnly
     With -Apply: do not reset anything in AD; take the passwords already in
     KeePass and put them on the servers (retry after a failed update).
+
+.PARAMETER GrantLogonAsService
+    With -Apply: before a service is restarted, give its account the "Log on
+    as a service" right on that server when the account does not have it
+    (Windows refuses to start the service otherwise). Off by default. Only the
+    direct right is checked, and a Group Policy that sets this right can take
+    it away again at its next refresh: then add the account to that policy.
+    Without this switch a failed start tells you when the right is missing.
 
 .PARAMETER NoRestart
     Do not restart services or recycle application pools.
@@ -124,6 +132,7 @@ param(
     [switch]$Apply,
     [switch]$UpdateOnly,
     [switch]$NoRestart,
+    [switch]$GrantLogonAsService,
     [switch]$IgnoreUnreachable,
     [string]$KeePassDatabase,
     [string]$KeyFile,
@@ -141,7 +150,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '1.4.0'
+$ScriptVersion = '1.5.0'
 $MailDebug = [bool]$PSBoundParameters['Debug']
 $DebugPreference = 'SilentlyContinue'
 
@@ -559,10 +568,80 @@ $ScanScript = {
     New-Usage 'Done' '' '' '' '' $false
 }
 
+# Reads and adds rights of the Windows Local Security Authority ("Log on as a
+# service" is SeServiceLogonRight). Runs on the server, so it is passed there
+# as text. Test-LogonRight: is the right given to this account directly.
+$LogonRightCode = @'
+if (-not ('LsaRights' -as [type])) {
+    Add-Type -TypeDefinition @"
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+public static class LsaRights {
+    [StructLayout(LayoutKind.Sequential)] struct ObjectAttributes { public int Length; public IntPtr Root; public IntPtr Name; public int Attributes; public IntPtr Descriptor; public IntPtr Quality; }
+    [StructLayout(LayoutKind.Sequential)] struct UnicodeString { public ushort Length; public ushort MaximumLength; public IntPtr Buffer; }
+    [DllImport("advapi32.dll")] static extern uint LsaOpenPolicy(IntPtr system, ref ObjectAttributes attributes, uint access, out IntPtr policy);
+    [DllImport("advapi32.dll")] static extern uint LsaEnumerateAccountRights(IntPtr policy, byte[] sid, out IntPtr rights, out uint count);
+    [DllImport("advapi32.dll")] static extern uint LsaAddAccountRights(IntPtr policy, byte[] sid, UnicodeString[] rights, uint count);
+    [DllImport("advapi32.dll")] static extern uint LsaFreeMemory(IntPtr buffer);
+    [DllImport("advapi32.dll")] static extern uint LsaClose(IntPtr policy);
+    [DllImport("advapi32.dll")] static extern int LsaNtStatusToWinError(uint status);
+    static IntPtr Open(uint access) {
+        ObjectAttributes a = new ObjectAttributes(); a.Length = Marshal.SizeOf(typeof(ObjectAttributes));
+        IntPtr policy; uint r = LsaOpenPolicy(IntPtr.Zero, ref a, access, out policy);
+        if (r != 0) throw new System.ComponentModel.Win32Exception(LsaNtStatusToWinError(r));
+        return policy;
+    }
+    static byte[] Bytes(string sid) { SecurityIdentifier s = new SecurityIdentifier(sid); byte[] b = new byte[s.BinaryLength]; s.GetBinaryForm(b, 0); return b; }
+    public static string[] Get(string sid) {
+        IntPtr policy = Open(0x800);
+        try {
+            IntPtr rights; uint count;
+            uint r = LsaEnumerateAccountRights(policy, Bytes(sid), out rights, out count);
+            if (r == 0xC0000034) return new string[0];   // account has no rights at all
+            if (r != 0) throw new System.ComponentModel.Win32Exception(LsaNtStatusToWinError(r));
+            List<string> list = new List<string>();
+            for (uint i = 0; i < count; i++) {
+                UnicodeString u = (UnicodeString)Marshal.PtrToStructure(new IntPtr(rights.ToInt64() + i * Marshal.SizeOf(typeof(UnicodeString))), typeof(UnicodeString));
+                list.Add(Marshal.PtrToStringUni(u.Buffer, u.Length / 2));
+            }
+            LsaFreeMemory(rights);
+            return list.ToArray();
+        }
+        finally { LsaClose(policy); }
+    }
+    public static void Add(string sid, string right) {
+        IntPtr policy = Open(0x811);
+        try {
+            UnicodeString u = new UnicodeString(); u.Length = (ushort)(right.Length * 2); u.MaximumLength = (ushort)(u.Length + 2);
+            u.Buffer = Marshal.StringToHGlobalUni(right);
+            try {
+                uint r = LsaAddAccountRights(policy, Bytes(sid), new UnicodeString[] { u }, 1);
+                if (r != 0) throw new System.ComponentModel.Win32Exception(LsaNtStatusToWinError(r));
+            }
+            finally { Marshal.FreeHGlobal(u.Buffer); }
+        }
+        finally { LsaClose(policy); }
+    }
+}
+"@
+}
+function Test-LogonRight {
+    param([string]$Sid, [string]$Right = 'SeServiceLogonRight')
+    return ([LsaRights]::Get($Sid) -contains $Right)
+}
+function Grant-LogonRight {
+    param([string]$Sid, [string]$Right = 'SeServiceLogonRight')
+    [LsaRights]::Add($Sid, $Right)
+}
+'@
+
 # Puts the password into every item of one user and restarts what was running
 $UpdateScript = {
-    param([object[]]$Item, [string]$UserName, [Security.SecureString]$Password, [bool]$Restart)
+    param([object[]]$Item, [string]$UserName, [Security.SecureString]$Password, [bool]$Restart, [bool]$Grant, [string]$RightCode)
     $ErrorActionPreference = 'Stop'
+    . ([scriptblock]::Create($RightCode))
     $Plain = (New-Object Net.NetworkCredential('', $Password)).Password
     function New-Result($I, $Ok, $Message) {
         [pscustomobject]@{ Kind = $I.Kind; Name = $I.Name; Path = $I.Path; Ok = [bool]$Ok; Message = "$Message".Replace($Plain, '***') }
@@ -591,8 +670,15 @@ $UpdateScript = {
     # Restart only after everything has the new password
     foreach ($I in $Updated) {
         $Done = 'password set'
+        $Missing = $false
         try {
             if ($Restart -and $I.Kind -eq 'Service') {
+                try { $Missing = -not (Test-LogonRight -Sid $I.Sid) } catch { }
+                if ($Missing -and $Grant) {
+                    Grant-LogonRight -Sid $I.Sid
+                    $Missing = $false
+                    $Done = 'password set, "Log on as a service" right granted'
+                }
                 $Svc = Get-Service -Name $I.Name
                 if ($Svc.Status -eq 'Running') {
                     # Stopping also stops the services that depend on it
@@ -600,7 +686,7 @@ $UpdateScript = {
                     Stop-Service -InputObject $Svc -Force
                     Start-Service -Name $I.Name
                     foreach ($D in $Dependents) { Start-Service -Name $D.Name }
-                    $Done = 'password set, restarted'
+                    $Done = $Done + ', restarted'
                 }
             }
             elseif ($Restart -and $I.Kind -eq 'AppPool') {
@@ -611,7 +697,10 @@ $UpdateScript = {
             }
             New-Result $I $true $Done
         }
-        catch { New-Result $I $false "password set, but restart failed: $($_.Exception.Message)" }
+        catch {
+            $Hint = if ($Missing) { ' - the account has no "Log on as a service" right here (add it in Group Policy, or use -GrantLogonAsService)' } else { '' }
+            New-Result $I $false "password set, but restart failed: $($_.Exception.Message)$Hint"
+        }
     }
 }
 
@@ -658,13 +747,13 @@ function Find-AccountUsage {
 # farm do not restart at the same time. Returns one result per item, including
 # the items of servers that did not answer.
 function Update-AccountUsage {
-    param([object[]]$Usage, [string]$UserName, [Security.SecureString]$Password, [bool]$Restart, [pscredential]$Credential)
+    param([object[]]$Usage, [string]$UserName, [Security.SecureString]$Password, [bool]$Restart, [bool]$Grant, [pscredential]$Credential)
     foreach ($Group in ($Usage | Group-Object Server)) {
         $Server = $Group.Name
         $Invoke = @{
             ComputerName = $Server
             ScriptBlock  = $UpdateScript
-            ArgumentList = @($Group.Group), $UserName, $Password, $Restart
+            ArgumentList = @($Group.Group), $UserName, $Password, $Restart, $Grant, $LogonRightCode
         }
         if ($Credential) { $Invoke['Credential'] = $Credential }
         try {
@@ -1268,7 +1357,7 @@ foreach ($A in $Todo) {
         Write-Log 'Password saved and reset in AD.'
     }
 
-    foreach ($R in @(Update-AccountUsage -Usage $Mine -UserName $A.DomainUser -Password $Password -Restart (-not $NoRestart) -Credential $Credential)) {
+    foreach ($R in @(Update-AccountUsage -Usage $Mine -UserName $A.DomainUser -Password $Password -Restart (-not $NoRestart) -Grant ([bool]$GrantLogonAsService) -Credential $Credential)) {
         $Line = Format-UsageLine -Server $R.Server -Width $Width -Kind $R.Kind -Text "$($R.Name) - $($R.Message)"
         foreach ($I in ($Mine | Where-Object { $_.Server -eq $R.Server -and $_.Kind -eq $R.Kind -and $_.Name -eq $R.Name -and $_.Path -eq $R.Path })) {
             $I.Result = $R.Message

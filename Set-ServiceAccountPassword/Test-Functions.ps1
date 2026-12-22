@@ -41,6 +41,15 @@ if ($Domain -eq $env:COMPUTERNAME) {
 Assert 'LocalSystem matches nobody' ((Get-AccountSid 'LocalSystem') -ne $Me.User.Value)
 Assert 'unknown name gives nothing' ($null -eq (Get-AccountSid 'NOSUCHDOMAIN\nosuchuser'))
 
+# --- "Log on as a service" right (read only; nothing is granted here) ---
+. ([scriptblock]::Create($LogonRightCode))
+if (([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    Assert 'Administrators have the backup privilege' (Test-LogonRight -Sid 'S-1-5-32-544' -Right 'SeBackupPrivilege')
+    Assert 'Everyone has no service logon right' (-not (Test-LogonRight -Sid 'S-1-1-0' -Right 'SeServiceLogonRight'))
+    Assert 'an unknown SID has no right, no error' (-not (Test-LogonRight -Sid 'S-1-5-21-1-2-3-99999' -Right 'SeServiceLogonRight'))
+}
+else { Write-Host 'skip  logon right checks need an elevated PowerShell' }
+
 # --- CSV export ---
 $Csv = Join-Path $env:TEMP ('sap-test-{0}.csv' -f [guid]::NewGuid().ToString('N'))
 try {

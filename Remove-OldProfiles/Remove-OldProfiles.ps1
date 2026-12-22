@@ -155,8 +155,18 @@ param(
     [pscredential]$Credential
 )
 
+# Report this run to InfraPortal (Send-PortalReport.ps1; without it nothing changes)
+if (-not $env:PORTAL_REPORT_ACTIVE -and $PSScriptRoot -and $MyInvocation.InvocationName -ne '.') {
+    $PortalReport = @("$PSScriptRoot\..\Send-PortalReport.ps1", "$PSScriptRoot\Send-PortalReport.ps1") |
+        Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    if ($PortalReport) {
+        & $PortalReport -ScriptPath $PSCommandPath -Parameters $PSBoundParameters -Rest $args
+        exit $LASTEXITCODE
+    }
+}
+
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '1.3.0'
+$ScriptVersion = '1.4.0'
 # -Cleanup: files not created or changed for this many days are removed
 $CleanupDays = 7
 

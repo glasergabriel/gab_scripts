@@ -36,6 +36,16 @@ param(
     [string]$SubPath = 'malam_msitepilot\localstorage'
 )
 
+# Report this run to InfraPortal (Send-PortalReport.ps1; without it nothing changes)
+if (-not $env:PORTAL_REPORT_ACTIVE -and $PSScriptRoot -and $MyInvocation.InvocationName -ne '.') {
+    $PortalReport = @("$PSScriptRoot\..\Send-PortalReport.ps1", "$PSScriptRoot\Send-PortalReport.ps1") |
+        Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    if ($PortalReport) {
+        & $PortalReport -ScriptPath $PSCommandPath -Parameters $PSBoundParameters -Rest $args
+        exit $LASTEXITCODE
+    }
+}
+
 $ErrorActionPreference = 'Stop'
 
 # Guard: SubPath must be a relative path with at least 2 levels, no '..'

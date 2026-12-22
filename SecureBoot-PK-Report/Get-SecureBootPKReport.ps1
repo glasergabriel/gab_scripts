@@ -21,6 +21,16 @@ param(
     [string]$OutFile = (".\SecureBootPK_{0:yyyyMMdd_HHmm}.csv" -f (Get-Date))
 )
 
+# Report this run to InfraPortal (Send-PortalReport.ps1; without it nothing changes)
+if (-not $env:PORTAL_REPORT_ACTIVE -and $PSScriptRoot -and $MyInvocation.InvocationName -ne '.') {
+    $PortalReport = @("$PSScriptRoot\..\Send-PortalReport.ps1", "$PSScriptRoot\Send-PortalReport.ps1") |
+        Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    if ($PortalReport) {
+        & $PortalReport -ScriptPath $PSCommandPath -Parameters $PSBoundParameters -Rest $args
+        exit $LASTEXITCODE
+    }
+}
+
 Import-Module VMware.VimAutomation.Core -ErrorAction Stop
 $vc = Connect-VIServer -Server $VCenter -ErrorAction Stop
 if (-not $SkipGuest) { $cred = Get-Credential -Message 'Guest administrator account' }
@@ -338,6 +348,8 @@ foreach ($k in ($hostAlias.GetEnumerator() | Sort-Object Value)) {
 $keyOut | Export-Csv -Path $keyPath -NoTypeInformation -Encoding UTF8
 
 Write-Host "Report (safe to share): $OutFile"
+$global:PortalReportFiles += @($OutFile)   # aliased report, not the name key
 Write-Host "Timeline (safe to share): .\SecureBootPK_history.csv"
 Write-Host "Name key (keep internal): $keyPath"
 Disconnect-VIServer -Server $vc -Confirm:$false
+exit 0

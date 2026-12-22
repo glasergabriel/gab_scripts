@@ -117,6 +117,16 @@ param(
     [string]$OutputFolder = (Get-Location).Path
 )
 
+# Report this run to InfraPortal (Send-PortalReport.ps1; without it nothing changes)
+if (-not $env:PORTAL_REPORT_ACTIVE -and $PSScriptRoot -and $MyInvocation.InvocationName -ne '.') {
+    $PortalReport = @("$PSScriptRoot\..\Send-PortalReport.ps1", "$PSScriptRoot\Send-PortalReport.ps1") |
+        Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    if ($PortalReport) {
+        & $PortalReport -ScriptPath $PSCommandPath -Parameters $PSBoundParameters -Rest $args
+        exit $LASTEXITCODE
+    }
+}
+
 $ErrorActionPreference = 'Stop'
 $ScriptVersion = '1.10.0'
 $script:SqlDown = [bool]$SkipSql
@@ -1698,6 +1708,7 @@ if ($report.Kerberos -and $report.Kerberos.Checks.Count) {
 $text = $sb.ToString()
 if ($Anonymize) { $text = Protect-Text $text }
 $text | Set-Content -LiteralPath $txtPath -Encoding UTF8
+$global:PortalReportFiles += @($txtPath, $jsonPath)   # never the MAP-PRIVATE file
 
 Write-Host ''
 Write-Host "Report: $txtPath"
@@ -1732,3 +1743,4 @@ if ($MailTo) {
         Write-Warning "Mail via $SmtpServer failed: $($_.Exception.Message). The report is still in $txtPath"
     }
 }
+exit 0

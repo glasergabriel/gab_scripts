@@ -35,7 +35,17 @@ param(
     [string[]]$LogPath = @($env:TEMP, 'C:\Windows\Temp', 'C:\Users\*\AppData\Local\Temp')
 )
 
-$ScriptVersion = '1.0.0'
+# Report this run to InfraPortal (Send-PortalReport.ps1; without it nothing changes)
+if (-not $env:PORTAL_REPORT_ACTIVE -and $PSScriptRoot -and $MyInvocation.InvocationName -ne '.') {
+    $PortalReport = @("$PSScriptRoot\..\Send-PortalReport.ps1", "$PSScriptRoot\Send-PortalReport.ps1") |
+        Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    if ($PortalReport) {
+        & $PortalReport -ScriptPath $PSCommandPath -Parameters $PSBoundParameters -Rest $args
+        exit $LASTEXITCODE
+    }
+}
+
+$ScriptVersion = '1.1.0'
 
 function Get-OpenFileLength {
     param([string]$Path)
@@ -120,3 +130,4 @@ if ($last.Setup.Count -eq 0) {
         Write-Host 'VERDICT: NO ACTIVITY - check again with -Minutes 15. Still nothing: probably stuck, or finished and waiting for a leftover process.'
     }
 }
+exit 0

@@ -6,6 +6,7 @@ own README. Windows PowerShell 5.1 unless the script says otherwise.
 | Script | What it does |
 |--------|--------------|
 | [Remove-OldProfiles](Remove-OldProfiles/) | Deletes local user profiles not used for N days (default 90). Report only unless `-Delete`. Runs locally (PDQ Deploy) or on remote computers with `-ComputerName`. |
+| [Remove-OneDrive](Remove-OneDrive/) | Uninstalls OneDrive for all profiles and blocks it by policy (PDQ Deploy). Stops if files could be stranded. `-CheckOnly` changes nothing. |
 | [NFS-Delete-Audit](NFS-Delete-Audit/) | Linux / TrueNAS SCALE, Python. Logs who deletes or renames files over NFS (client IP, uid, directory, name), using kernel trace probes on nfsd. Includes a report. |
 | [SSRS-ScaleOut-F5](SSRS-ScaleOut-F5/) | Runbook plus two read-only collectors (`Get-SsrsNlbConfig.ps1` for the SSRS nodes and catalog, `Get-F5SsrsConfig.sh` for the BIG-IP). Fixes `rsExecutionNotFound` after idle time on an SSRS 2022 scale-out behind an F5 VIP: shared MachineKey, SessionTimeout, SPNs, F5 TCP idle timeout, persistence and NTLM profile, with tests and rollback. |
 | [Set-ServiceAccountPassword](Set-ServiceAccountPassword/) | Finds domain accounts used by services, IIS application pools and scheduled tasks on a list of servers, resets their passwords in AD, updates the servers and stores the passwords in KeePass 2.x. Report only unless `-Apply`. |

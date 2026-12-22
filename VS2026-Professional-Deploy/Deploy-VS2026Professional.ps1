@@ -1,168 +1,256 @@
 #Requires -Version 5.1
+#Requires -RunAsAdministrator
 # ====================================================================================
 # VISUAL STUDIO 2026 PROFESSIONAL DIRECT ENGINE PAYLOAD INJECTOR + DIAGNOSTICS
 # Logs saved to: C:\Windows\Temp\VS_PDQ_Direct_Install.log
 # Failure Bundle: C:\Windows\Temp\VS_Diag_<ComputerName>_<Timestamp>.zip
 # ====================================================================================
-$ScriptVersion = '1.0.0'
+<#
+.SYNOPSIS
+    Installs or updates Visual Studio 2026 Professional from a network layout.
 
-$scriptStart = Get-Date
-$localSetup = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\setup.exe"
-$vswherePath = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
-$targetPath = "C:\Program Files\Microsoft Visual Studio\18\Professional"
-$layoutPath = "\\vs\VS2026AIO"
-$customLog = "C:\Windows\Temp\VS_PDQ_Direct_Install.log"
+.DESCRIPTION
+    No instance at -InstallPath: copies the Visual Studio Installer from the
+    layout and runs setup.exe install.
+    Instance already there: runs "update" and then "modify" (workloads) with
+    the layout's vs_professional.exe.
+
+.PARAMETER LayoutPath
+    The network layout.
+
+.PARAMETER InstallPath
+    Where Visual Studio is (to be) installed.
+
+.PARAMETER MinFreeGB
+    Warn when C: has less free space than this.
+
+.PARAMETER CheckOnly
+    Pre-flight checks only: nothing is stopped, removed or installed.
+
+.EXAMPLE
+    .\Deploy-VS2026Professional.ps1 -CheckOnly
+    .\Deploy-VS2026Professional.ps1
+#>
+[CmdletBinding()]
+param(
+    [string]$LayoutPath = '\\vs\VS2026AIO',
+    [string]$InstallPath = 'C:\Program Files\Microsoft Visual Studio\18\Professional',
+    [int]$MinFreeGB = 15,
+    [switch]$CheckOnly
+)
+
+$ScriptVersion = '1.1.0'
+
+$scriptStart   = Get-Date
+$installerDir  = 'C:\Program Files (x86)\Microsoft Visual Studio\Installer'
+$localSetup    = Join-Path $installerDir 'setup.exe'
+$vswherePath   = Join-Path $installerDir 'vswhere.exe'
+$bootstrapper  = Join-Path $LayoutPath 'vs_professional.exe'
+$customLog     = 'C:\Windows\Temp\VS_PDQ_Direct_Install.log'
+$successCodes  = @(0, 3010, 1641)
+$instancesText = ''
+
+$workloads = @(
+    'Microsoft.VisualStudio.Workload.Azure',
+    'Microsoft.VisualStudio.Workload.NetWeb',
+    'Microsoft.VisualStudio.Workload.ManagedDesktop',
+    'Microsoft.VisualStudio.Workload.NativeDesktop',
+    'Microsoft.VisualStudio.Workload.VisualStudioExtension',
+    'Microsoft.VisualStudio.Workload.Office'
+)
 
 function Write-Log {
-    param ([string]$Message, [string]$Level = "INFO")
-    $timestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+    param ([string]$Message, [string]$Level = 'INFO')
+    $timestamp = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
     $logLine = "[$timestamp] [$Level] $Message"
     Write-Output $logLine
     $logLine | Out-File -FilePath $customLog -Append -Force
 }
 
+function Get-ExitText {
+    param([int]$Code)
+    switch ($Code) {
+        0       { 'success' }
+        1001    { 'the Visual Studio Installer is already running' }
+        1003    { 'Visual Studio is in use' }
+        1618    { 'another installation is running' }
+        1641    { 'success, a restart was started' }
+        3010    { 'success, restart needed' }
+        5003    { 'the bootstrapper could not download the installer' }
+        5007    { 'the computer does not meet the requirements' }
+        8006    { 'Visual Studio processes are running' }
+        default { 'failed, see the dd_*.log files' }
+    }
+}
+
+# Runs one installer command and sets $script:exitCode
+function Invoke-Installer {
+    param([string]$FilePath, [string[]]$Arguments)
+    Write-Log "Running: $FilePath $($Arguments -join ' ')"
+    $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+    $process = Start-Process -FilePath $FilePath -ArgumentList $Arguments -Wait -PassThru
+    $stopwatch.Stop()
+    $script:exitCode = $process.ExitCode
+    $minutes = [Math]::Round($stopwatch.Elapsed.TotalMinutes, 2)
+    Write-Log "Exit code $($script:exitCode) ($(Get-ExitText $script:exitCode)) after $minutes minutes."
+}
+
+# Zips the script log, the vswhere output and the dd_*.log files of this run
+function Save-DiagnosticBundle {
+    $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
+    $stage = "C:\Windows\Temp\VS_Diag_$($env:COMPUTERNAME)_$stamp"
+    try {
+        New-Item -ItemType Directory -Path $stage -Force | Out-Null
+        $logPaths = @($env:TEMP, 'C:\Windows\Temp') | Select-Object -Unique
+        $ddLogs = @(Get-ChildItem -Path $logPaths -Filter 'dd_*.log' -File -ErrorAction SilentlyContinue |
+                    Where-Object { $_.LastWriteTime -ge $scriptStart })
+        Write-Log "Found $($ddLogs.Count) Visual Studio log(s) from this run."
+        foreach ($log in $ddLogs) {
+            $found = Select-String -Path $log.FullName -Pattern 'Error|Exception|ReturnCode|Failed' | Select-Object -Last 10
+            if ($found) {
+                Write-Log "--- Last error lines in $($log.Name) ---" 'ERROR'
+                $found | ForEach-Object { Write-Log $_.Line 'ERROR' }
+            }
+        }
+        # Copies, so a log that is still open cannot break the zip
+        $ddLogs | Copy-Item -Destination $stage -Force -ErrorAction SilentlyContinue
+        $instancesText | Out-File -FilePath (Join-Path $stage 'vswhere.json')
+        Copy-Item -Path $customLog -Destination $stage -Force
+        Compress-Archive -Path "$stage\*" -DestinationPath "$stage.zip" -Force -ErrorAction Stop
+        Remove-Item -Path $stage -Recurse -Force -ErrorAction SilentlyContinue
+        Write-Log "Diagnostic bundle: $stage.zip"
+    } catch {
+        Write-Log "Could not create the diagnostic bundle: $($_.Exception.Message)" 'WARN'
+    }
+}
+
+# Any unexpected error: log it, bundle the logs, fail the PDQ step
+trap {
+    Write-Log "Unexpected error at line $($_.InvocationInfo.ScriptLineNumber): $($_.Exception.Message)" 'ERROR'
+    Save-DiagnosticBundle
+    exit 1
+}
+
 # --- 1. ENVIRONMENT & SYSTEM DIAGNOSTICS ---
-Write-Log "=== STARTING DIAGNOSTIC PRE-FLIGHT ==="
+Write-Log "=== Deploy-VS2026Professional $ScriptVersion ==="
 Write-Log "Computer: $env:COMPUTERNAME | User: $(whoami) | PSVersion: $($PSVersionTable.PSVersion)"
-Write-Log "TEMP: $env:TEMP | LOCALAPPDATA: $env:LOCALAPPDATA"
 
 $os = Get-CimInstance Win32_OperatingSystem
 Write-Log "OS: $($os.Caption) ($($os.Version)) | Last Boot: $($os.LastBootUpTime)"
 
-# Check Free Disk Space on C:
-$driveC = Get-PSDrive C
-$freeGB = [Math]::Round($driveC.Free / 1GB, 2)
-Write-Log "Free Disk Space on C:\ : $freeGB GB"
-if ($freeGB -lt 15) {
-    Write-Log "WARNING: Less than 15 GB free on C:\. Upgrade may fail due to insufficient space." "WARN"
+$freeGB = [Math]::Round((Get-PSDrive C).Free / 1GB, 2)
+Write-Log "Free disk space on C: $freeGB GB"
+if ($freeGB -lt $MinFreeGB) {
+    Write-Log "Less than $MinFreeGB GB free on C:. The installation may fail." 'WARN'
 }
 
-# Check Pending Reboot
-$pendingReboot = $false
-if (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending") { $pendingReboot = $true }
-if (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired") { $pendingReboot = $true }
-$renameOps = (Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager" -Name PendingFileRenameOperations -ErrorAction SilentlyContinue).PendingFileRenameOperations
-if ($renameOps) { $pendingReboot = $true }
-Write-Log "Pending Reboot Detected: $pendingReboot"
+$pendingReboot = (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') -or
+                 (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired') -or
+                 [bool](Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -Name PendingFileRenameOperations -ErrorAction SilentlyContinue).PendingFileRenameOperations
+Write-Log "Pending reboot: $pendingReboot"
 
-# --- 2. PRE-UPGRADE VS INSTANCE & PROCESS CHECK ---
+# --- 2. EXISTING INSTANCE ---
+$installed = Test-Path (Join-Path $InstallPath 'Common7\IDE\devenv.exe')
 if (Test-Path $vswherePath) {
-    Write-Log "Capturing existing Visual Studio instances via vswhere..."
-    $existingVS = & $vswherePath -all -prerelease -format json | Out-String
-    Write-Log "Existing VS Instances:`n$existingVS"
+    $instancesText = & $vswherePath -all -prerelease -format json | Out-String
+    Write-Log "Existing Visual Studio instances:`n$instancesText"
+    $parsed = $instancesText | ConvertFrom-Json
+    foreach ($instance in $parsed) {
+        if ($instance.installationPath -eq $InstallPath) { $installed = $true }
+    }
 } else {
-    Write-Log "vswhere.exe not found (clean install or installer already removed)."
+    Write-Log 'vswhere.exe not found (clean computer, or the installer was removed).'
 }
+if ($installed) { $action = 'update' } else { $action = 'install' }
+Write-Log "Planned action: $action ($InstallPath)"
 
-# Check for locking processes
-$lockProcs = @("setup", "vs_professional", "devenv", "MSBuild", "VBCSCompiler", "ServiceHub.Host.CLR.x64")
-$runningLocks = Get-Process -Name $lockProcs -ErrorAction SilentlyContinue
-if ($runningLocks) {
-    Write-Log "Found running VS/build processes: $($runningLocks.Name -join ', '). Terminating..." "WARN"
-    $runningLocks | Stop-Process -Force -ErrorAction SilentlyContinue
+# --- 3. NETWORK LAYOUT VALIDATION (before anything is changed) ---
+if ($installed) {
+    $requiredFiles = @($bootstrapper)
+} else {
+    $requiredFiles = @(
+        (Join-Path $LayoutPath 'Installer\setup.exe'),
+        (Join-Path $LayoutPath 'Response.json'),
+        (Join-Path $LayoutPath 'ChannelManifest.json')
+    )
 }
-
-# --- 3. NETWORK LAYOUT VALIDATION ---
-Write-Log "Validating network layout share: $layoutPath"
-$requiredFiles = @(
-    "$layoutPath\Installer\setup.exe",
-    "$layoutPath\Response.json",
-    "$layoutPath\ChannelManifest.json"
-)
 $missing = 0
 foreach ($file in $requiredFiles) {
     if (Test-Path $file) {
         $item = Get-Item $file
         Write-Log "OK: $file (Size: $($item.Length) bytes, Modified: $($item.LastWriteTime))"
     } else {
-        Write-Log "MISSING: $file" "ERROR"
+        Write-Log "MISSING: $file" 'ERROR'
         $missing++
     }
 }
-# Stop here: the cleanup below removes the local Visual Studio Installer
 if ($missing -gt 0) {
-    Write-Log "FATAL ERROR: network layout is incomplete or not reachable. Nothing was removed." "ERROR"
-    Exit 1
+    Write-Log 'The network layout is incomplete or not reachable. Nothing was changed.' 'ERROR'
+    exit 1
+}
+if ($CheckOnly) {
+    Write-Log 'CheckOnly: nothing was changed.'
+    exit 0
 }
 
-# --- 4. CLEANUP & SEEDING ---
-Write-Log "Cleaning up previous installer cache and _Channels..."
-Remove-Item -Path (Split-Path $localSetup) -Recurse -Force -ErrorAction SilentlyContinue
-Remove-Item -Path "$env:LOCALAPPDATA\Microsoft\VisualStudio\Packages\_Channels" -Recurse -Force -ErrorAction SilentlyContinue
-
-New-Item -Path (Split-Path $localSetup) -ItemType Directory -Force | Out-Null
-if (Test-Path "$layoutPath\Installer") {
-    Write-Log "Seeding local installer staging cache from network layout share..."
-    Copy-Item -Path "$layoutPath\Installer\*" -Destination (Split-Path $localSetup) -Recurse -Force -ErrorAction SilentlyContinue
+# --- 4. STOP RUNNING VS PROCESSES ---
+# Only processes that run from a Visual Studio folder, so another product's
+# setup.exe is left alone
+$names = @('setup', 'vs_professional', 'devenv', 'MSBuild', 'VBCSCompiler', 'ServiceHub.Host.CLR.x64')
+$running = Get-Process -Name $names -ErrorAction SilentlyContinue |
+           Where-Object { $_.Name -eq 'vs_professional' -or $_.Path -like '*\Microsoft Visual Studio\*' }
+if ($running) {
+    Write-Log "Stopping: $($running.Name -join ', ')" 'WARN'
+    $running | Stop-Process -Force -ErrorAction SilentlyContinue
 }
 
-if (-not (Test-Path $localSetup)) {
-    Write-Log "FATAL ERROR: Direct engine setup.exe missing at $localSetup." "ERROR"
-    Exit 1
-}
+# --- 5. INSTALL OR UPDATE ---
+$quiet = @('--quiet', '--norestart', '--noWeb')
 
-# --- 5. EXECUTE UPGRADE ---
-$arguments = @(
-    "install",
-    "--in", "`"$layoutPath\Response.json`"",
-    "--channelUri", "`"$layoutPath\ChannelManifest.json`"",
-    "--installPath", "`"$targetPath`"",
-    "--add", "Microsoft.VisualStudio.Workload.Azure",
-    "--add", "Microsoft.VisualStudio.Workload.NetWeb",
-    "--add", "Microsoft.VisualStudio.Workload.ManagedDesktop",
-    "--add", "Microsoft.VisualStudio.Workload.NativeDesktop",
-    "--add", "Microsoft.VisualStudio.Workload.VisualStudioExtension",
-    "--add", "Microsoft.VisualStudio.Workload.Office",
-    "--includeRecommended",
-    "--includeOptional",
-    "--addProductLang", "en-US",
-    "--quiet",
-    "--norestart",
-    "--noUpdateInstaller",
-    "--noWeb"
-)
-
-Write-Log "Arguments: $($arguments -join ' ')"
-$stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
-$process = Start-Process -FilePath $localSetup -ArgumentList $arguments -Wait -PassThru
-$stopwatch.Stop()
-
-$duration = [Math]::Round($stopwatch.Elapsed.TotalMinutes, 2)
-$exitCode = $process.ExitCode
-Write-Log "Execution exited with Code: $exitCode in $duration minutes."
-
-# --- 6. POST-RUN DIAGNOSTICS & LOG BUNDLING ---
-if ($exitCode -eq 0 -or $exitCode -eq 3010) {
-    Write-Log "SUCCESS: Headless installation/upgrade completed cleanly (Exit Code: $exitCode)."
-    Exit $exitCode
+if ($installed) {
+    $path = "`"$InstallPath`""
+    Invoke-Installer $bootstrapper (@('update', '--installPath', $path, '--wait') + $quiet)
+    if ($successCodes -contains $exitCode) {
+        $updateCode = $exitCode
+        $arguments = @('modify', '--installPath', $path, '--wait')
+        foreach ($w in $workloads) { $arguments += @('--add', $w) }
+        $arguments += @('--includeRecommended', '--includeOptional', '--addProductLang', 'en-US') + $quiet
+        Invoke-Installer $bootstrapper $arguments
+        # Keep "restart needed" from the update step
+        if ($exitCode -eq 0) { $exitCode = $updateCode }
+    }
 } else {
-    Write-Log "ERROR: Deployment failed with Exit Code: $exitCode." "ERROR"
-
-    # Gather native dd_*.log files created during this run
-    $logSearchPaths = @($env:TEMP, "C:\Windows\Temp") | Select-Object -Unique
-    $ddLogs = Get-ChildItem -Path $logSearchPaths -Filter "dd_*.log" -ErrorAction SilentlyContinue |
-              Where-Object { $_.LastWriteTime -ge $scriptStart }
-
-    Write-Log "Found $($ddLogs.Count) native Visual Studio log(s) generated during this run."
-
-    # Extract error lines from dd_setup / dd_installer logs into the main log
-    foreach ($log in $ddLogs) {
-        $errors = Select-String -Path $log.FullName -Pattern "Error|Exception|ReturnCode|Failed" -SimpleMatch:$false | Select-Object -Last 10
-        if ($errors) {
-            Write-Log "--- Tail of errors in $($log.Name) ---" "ERROR"
-            $errors | ForEach-Object { Write-Log $_.Line "ERROR" }
-        }
-    }
-
-    # Bundle all logs into a single ZIP for easy collection
-    $zipPath = "C:\Windows\Temp\VS_Diag_$($env:COMPUTERNAME)_$(Get-Date -Format 'yyyyMMdd_HHmmss').zip"
-    $filesToZip = @($customLog) + ($ddLogs | Select-Object -ExpandProperty FullName)
+    # Replace the local installer with the layout's; the old one is put back if the copy fails
+    $backupDir = "$installerDir.bak"
+    Remove-Item -Path $backupDir -Recurse -Force -ErrorAction SilentlyContinue
+    if (Test-Path $installerDir) { Move-Item -Path $installerDir -Destination $backupDir -ErrorAction Stop }
     try {
-        Compress-Archive -Path $filesToZip -DestinationPath $zipPath -Force
-        Write-Log "Diagnostic bundle created: $zipPath"
+        New-Item -Path $installerDir -ItemType Directory -Force | Out-Null
+        Copy-Item -Path (Join-Path $LayoutPath 'Installer\*') -Destination $installerDir -Recurse -Force -ErrorAction Stop
     } catch {
-        Write-Log "Failed to create diagnostic zip: $($_.Exception.Message)" "WARN"
+        Remove-Item -Path $installerDir -Recurse -Force -ErrorAction SilentlyContinue
+        if (Test-Path $backupDir) { Move-Item -Path $backupDir -Destination $installerDir }
+        throw
     }
+    Remove-Item -Path $backupDir -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -Path "$env:LOCALAPPDATA\Microsoft\VisualStudio\Packages\_Channels" -Recurse -Force -ErrorAction SilentlyContinue
 
-    Exit $exitCode
+    $arguments = @(
+        'install',
+        '--in', "`"$LayoutPath\Response.json`"",
+        '--channelUri', "`"$LayoutPath\ChannelManifest.json`"",
+        '--installPath', "`"$InstallPath`""
+    )
+    foreach ($w in $workloads) { $arguments += @('--add', $w) }
+    $arguments += @('--includeRecommended', '--includeOptional', '--addProductLang', 'en-US', '--noUpdateInstaller') + $quiet
+    Invoke-Installer $localSetup $arguments
 }
+
+# --- 6. RESULT ---
+if ($successCodes -contains $exitCode) {
+    Write-Log "SUCCESS: $action finished (exit code $exitCode)."
+} else {
+    Write-Log "FAILED: $action ended with exit code $exitCode ($(Get-ExitText $exitCode))." 'ERROR'
+    Save-DiagnosticBundle
+}
+exit $exitCode

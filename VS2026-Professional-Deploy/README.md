@@ -47,3 +47,30 @@ window (PowerShell 5.1 as administrator):
 
 Read-only. It compares CPU time, log size and free space, and ends with a
 verdict: `WORKING`, `PROBABLY WORKING`, `NO ACTIVITY` or `NOT RUNNING`.
+
+### The script window still waits, but the status says NOT RUNNING
+
+Known problem in 1.3.0 and older: the script also waits for background
+processes that the installer leaves behind, so it can wait long after the
+install ended (in PDQ: until the step times out).
+
+1. Check the result:
+
+   ```powershell
+   & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -all -products * -format json | ConvertFrom-Json | ForEach-Object { $_ } | Format-List displayName, installationVersion, isComplete, isLaunchable, isRebootRequired
+   ```
+
+2. `isComplete` and `isLaunchable` are `True` for Visual Studio Professional
+   2026: the install is done. Press Ctrl+C in the script window and restart the
+   computer. The script log then has no `SUCCESS` line.
+3. Otherwise keep the `dd_*.log` files from TEMP before trying again.
+
+## Good to know
+
+- All six workloads with the optional components used about 49 GB on C: in the
+  first test. The script only warns below 15 GB, so check the space before
+  (or use `-MinFreeGB 60`).
+- `Package ... is not applicable` in the logs is normal: the package is for
+  another Windows version, or needs a Windows feature (IIS) that is not there.
+- `Please update Visual Studio Installer before proceeding` came from version
+  1.2.0 and older. Use the current version.

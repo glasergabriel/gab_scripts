@@ -19,7 +19,7 @@ param([switch]$CheckOnly, [switch]$Force)
 $ErrorActionPreference = 'SilentlyContinue'
 $script:failed = @()
 $script:hiveLog = ''
-$version = '1.1.0'
+$version = '1.1.1'
 
 Write-Output "Remove-OneDrive $version | PowerShell $($PSVersionTable.PSVersion) | 64-bit process: $([Environment]::Is64BitProcess)"
 Write-Output "Computer: $env:COMPUTERNAME | Run as: $([Security.Principal.WindowsIdentity]::GetCurrent().Name) | CheckOnly: $CheckOnly | Force: $Force"
@@ -97,10 +97,14 @@ foreach ($u in $profiles) {
         $found.Roots = @(Get-ItemProperty "$base\OneDrive\Accounts\*" | ForEach-Object { $_.UserFolder })
         $keyPath = "$base\Windows\CurrentVersion\Explorer\User Shell Folders"
         try { $key = Get-Item $keyPath -ErrorAction Stop }
+        catch [System.Management.Automation.ItemNotFoundException] {
+            # Profile that never set up Explorer: without the key nothing can be redirected
+            $found.Read = $true
+            $found.Log += 'no User Shell Folders key, nothing redirected'
+            return
+        }
         catch {
             $found.Log += "cannot open $keyPath : $($_.Exception.GetType().Name): $($_.Exception.Message)"
-            $query = reg.exe query "$hive\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders" 2>&1
-            $found.Log += "reg.exe query exit code $LASTEXITCODE : $($query | Select-Object -First 4)"
             return
         }
         if (-not $key) { $found.Log += "no key returned for $keyPath"; return }

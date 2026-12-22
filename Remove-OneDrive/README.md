@@ -8,8 +8,8 @@ Before changing anything it checks all profiles, and stops if one has folders
 redirected into OneDrive, online-only files, or settings it cannot read.
 Users' OneDrive folders are never deleted.
 
-**Status:** the safety check has been tested only against a simulated registry
-and profiles. The script has not been run on Windows yet; try one test PC first.
+**Status:** `-CheckOnly` has been run on one Windows 11 PC. The removal steps have
+not been run on Windows yet; try one test PC first.
 
 ## Usage
 

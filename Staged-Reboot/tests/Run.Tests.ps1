@@ -464,6 +464,14 @@ Assert-That ($R.Rows['web-01'].Action -eq 'Skipped (power cycle: physical server
 $R = Invoke-TestRun 'pc-basic'
 Assert-That (@($R.Rows.Values | Where-Object { $_.RebootMethod -eq 'Reboot' }).Count -eq 4) 'no power cycle asked: RebootMethod Reboot for all' (($R.Rows.Values | ForEach-Object { $_.RebootMethod }) -join ',')
 
+Write-Host '=== SQL account is masked from the first log line (2.31.1)'
+$CredFile = Join-Path $Work 'svc-patch.cred'   # the file name holds the account name, and it is on the command line
+(New-Object System.Management.Automation.PSCredential('CORP\svc-patch', (ConvertTo-SecureString 'x' -AsPlainText -Force))) | Export-Clixml -LiteralPath $CredFile
+$R = Invoke-TestRun 'sqlcred-name' -Extra "-Live -Force -SqlCredentialFile '$CredFile'"
+$Hit = ($R.Log -split "`n" | Where-Object { $_ -match 'svc-patch' } | Select-Object -First 1)
+Assert-That ($R.Log -match 'SQLACCOUNT\.cred' -and -not $Hit) 'no SQL account name in the debug log, also not in the command line' "$Hit"
+Assert-That ($R.Console -notmatch 'SANITIZER FOUND') 'leak check clean: the bundle is zipped and mailed'
+
 # ---- SECTIONS END ----
 if ($global:TestResults.Failed -eq 0) { Remove-Item -LiteralPath $Work -Recurse -Force -ErrorAction SilentlyContinue }
 else { Write-Host "  Test files kept for review: $Work" -ForegroundColor Yellow }

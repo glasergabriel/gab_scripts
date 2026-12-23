@@ -1,4 +1,4 @@
-# Staged-Reboot.ps1 - version 2.31.0   (keep in sync with $ScriptVersion below)
+# Staged-Reboot.ps1 - version 2.31.1   (keep in sync with $ScriptVersion below)
 
 <#
 .SYNOPSIS
@@ -411,7 +411,7 @@ $ConfirmPreference     = "None"
 # stops at this record, so only this run's errors reach the debug log.
 $ErrorMarker = if ($Error.Count -gt 0) { $Error[0] } else { $null }
 
-$ScriptVersion = '2.31.0'
+$ScriptVersion = '2.31.1'
 
 # >>> EXECUTION SETTINGS (from parameters - see Get-Help .\Staged-Reboot.ps1 -Full) <<<
 $DryRun         = -not $Live           # no -Live = simulate only, NOTHING is changed on servers
@@ -715,6 +715,22 @@ $null = Register-HostAlias -Name $env:COMPUTERNAME -Alias 'ADMINHOST'
 if ($env:USERDOMAIN -and $env:USERNAME) { $null = Register-Alias -Name "$env:USERDOMAIN\$env:USERNAME" -Kind 'ACCOUNT' -Alias 'ACCOUNT' }
 if ($env:USERNAME) { $null = Register-Alias -Name "Users\$env:USERNAME" -Kind 'ACCOUNT' -Alias 'Users\ACCOUNT' }
 if ($env:USERPROFILE) { $null = Register-Alias -Name "Users\$(Split-Path -Path $env:USERPROFILE -Leaf)" -Kind 'ACCOUNT' -Alias 'Users\ACCOUNT' }
+
+# The SQL account too, before the first log line: the command line can hold its
+# name (a credential file named after the account).
+function Register-SqlAccountName {
+    param([string]$User)
+    if (-not $User) { return }
+    $null = Register-Alias -Name $User -Kind 'ACCOUNT' -Alias 'SQLACCOUNT'
+    $Bare = ($User -replace '^[^\\]+\\', '') -replace '@.*$', ''
+    if ($Bare.Length -ge 3) { $null = Register-Alias -Name $Bare -Kind 'ACCOUNT' -Alias 'SQLACCOUNT' }
+}
+if ($SqlCredentialFile) {
+    # A file that cannot be read is reported by Initialize-SqlCredential
+    try { Register-SqlAccountName (Import-Clixml -LiteralPath $SqlCredentialFile -ErrorAction Stop).UserName } catch {}
+} elseif ($SqlCredential) {
+    Register-SqlAccountName $SqlCredential.UserName
+}
 
 # ==============================================================================
 # LOGGING
@@ -2421,9 +2437,7 @@ function Initialize-SqlCredential {
 
     $User = $Cred.UserName
     # The account is never written to the debug bundle in clear text
-    $null = Register-Alias -Name $User -Kind 'ACCOUNT' -Alias 'SQLACCOUNT'
-    $Bare = ($User -replace '^[^\\]+\\', '') -replace '@.*$', ''
-    if ($Bare.Length -ge 3) { $null = Register-Alias -Name $Bare -Kind 'ACCOUNT' -Alias 'SQLACCOUNT' }
+    Register-SqlAccountName $User
 
     # The shape of the name (never the name itself), so a missing or wrong
     # domain part can be seen in the debug bundle

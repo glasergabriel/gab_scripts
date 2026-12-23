@@ -1,5 +1,5 @@
 ==============================================================================
- Staged-Reboot.ps1  -  version 2.30.0
+ Staged-Reboot.ps1  -  version 2.31.1
  Monthly Windows Update automation: staged, verified reboot of servers in
  waves, with F5 drain, SQL Server Always On maintenance, a check that the
  latest build is installed, and sanitized debug logging.
@@ -1589,6 +1589,10 @@ Server "Skipped (SCCM busy)" or "Deferred (SCCM busy)"
          and Hotpatch skipped). Updates are matched to a Windows version by
          title, not by build: Server 2025 and Windows 11 24H2 share 26100.
          A hand-written client line for the same build is replaced.
+  2.31.1 The SQL account is masked in the debug bundle from the first log
+         line. A -SqlCredentialFile named after the account was logged with
+         the command line before masking: the leak check then held back the
+         zip and the -Debug mail.
   2.30.0 Windows 10/11 workstations (section 6h): a workstation (OS name
          without "Server") is never rebooted while a user is logged on
          (owners of explorer.exe over WinRM, else WMI over DCOM), checked

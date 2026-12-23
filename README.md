@@ -9,6 +9,11 @@ own README.
 2. **`-Debug` mails me.** Run with `-Debug`, a script mails me its debug output
    when it ends. The mail address and SMTP relay come from a parameter or a
    local settings file, never from this public repository.
+3. **Updated with `Update-FromGitHub.ps1`.** Every script reaches a computer and
+   is updated by [Update-FromGitHub.ps1](Update-FromGitHub.ps1), not by copying
+   single files. So a script lives in its own folder here, and keeps local
+   settings in files the update does not replace (`*.settings.psd1`). See
+   [Get or update the scripts](#get-or-update-the-scripts-on-a-computer).
 
 In 5.1, `-Debug` also makes `Write-Debug` stop and ask for confirmation, so read
 the switch and then reset the preference, as `Set-ServiceAccountPassword` does:
@@ -20,6 +25,8 @@ $DebugPreference = 'SilentlyContinue'
 
 The scripts for Linux (Python and shell) are not PowerShell, so rule 1 does not
 apply to them. Not every older script follows rule 2 yet.
+
+## Scripts
 
 | Script | What it does |
 |--------|--------------|

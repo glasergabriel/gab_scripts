@@ -4,6 +4,11 @@ Newest first. The version is the date and time of the InfraPortal commit it
 was built from. Each version has a tag (infraportal-v<version>) and a
 release with the script attached.
 
+## 2026.12.23.2247 (commit 7e37ff1)
+
+- Deploy: keep the server's alerts.json and mailalerts-rules.json
+- Add Script Reports: collect what gab_scripts scripts report
+
 ## 2026.12.22.1654 (commit e81065b)
 
 - Windows Update: setup guide for the worker, the gMSA and the script server

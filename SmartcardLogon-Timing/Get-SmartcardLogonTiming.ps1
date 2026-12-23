@@ -60,7 +60,7 @@ param(
     [switch]$FunctionsOnly
 )
 
-$ScriptVersion = '1.2.0'
+$ScriptVersion = '1.2.1'
 $mailDebug = [bool]$PSBoundParameters['Debug']
 $DebugPreference = 'SilentlyContinue'
 $report = New-Object System.Collections.Generic.List[string]
@@ -134,9 +134,12 @@ function Get-SlowStep {
     param($Lines, [double]$MinSeconds = 2)
     $before = [pscustomobject]@{ Seconds = 0; Text = '(start)' }
     foreach ($line in $Lines) {
+        # A blank line says nothing about where it waited
+        if (-not $line.Text.Trim()) { continue }
         $gap = $line.Seconds - $before.Seconds
         if ($gap -ge $MinSeconds) {
-            "waited $([math]::Round($gap, 1))s after '$($before.Text.Trim())', before '$($line.Text.Trim())'"
+            # No quotes around the lines: the mail masks quoted text
+            "waited $([math]::Round($gap, 1))s`n      after : $($before.Text.Trim())`n      before: $($line.Text.Trim())"
         }
         $before = $line
     }

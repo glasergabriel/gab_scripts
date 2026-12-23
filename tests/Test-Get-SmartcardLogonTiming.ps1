@@ -82,6 +82,11 @@ $steps = @(Get-SlowStep -Lines @((Line 0.5 'Reader: A'), (Line 0.6 'Card: B'), (
 Assert 'each jump is listed with the lines around it' ($steps.Count -eq 2 -and $steps[0] -like '*90*Card: B*Verifying certificate*' -and $steps[1] -like '*67*done*')
 Assert 'a wait before the first line is a jump' (@(Get-SlowStep -Lines @(Line 30 'x') -MinSeconds 2)[0] -like '*30*start*x*')
 Assert 'no jumps, nothing listed' (@(Get-SlowStep -Lines @((Line 0.1 'a'), (Line 0.2 'b')) -MinSeconds 2).Count -eq 0)
+. (Join-Path $PSScriptRoot '..\Common\Protect-DebugText.ps1')
+$steps = @(Get-SlowStep -Lines @((Line 1 'Reader: Acme USB Reader'), (Line 1.1 ''), (Line 40 ''), (Line 40.1 'Performing AT_KEYEXCHANGE public key matching test...')) -MinSeconds 2)
+Assert 'blank lines are not used as the lines around a jump' ($steps.Count -eq 1 -and $steps[0] -like '*Acme USB Reader*public key matching*')
+$mailed = Protect-DebugText -Text ($steps -join "`n")
+Assert 'the lines around a jump are readable in the mail' ($mailed -like '*Acme USB Reader*public key matching test*')
 
 if ($script:Failed) { Write-Host "$script:Failed check(s) failed"; exit 1 }
 Write-Host 'All checks passed'

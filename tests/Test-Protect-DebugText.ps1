@@ -36,6 +36,7 @@ Clean 'computer name in a file name' 'Cannot process MIF QWE123ABC.MIF, moving i
 $codes = 'KB5034441 SHA256 error 80070005 (0x80070002) W3SVC TLS 1.2 UTF8 on this machine is off'
 Assert 'update numbers, error codes and algorithm names stay' ((Mask $codes) -eq $codes)
 Clean 'certificate serial number' 'Serial Number: 1a00000f3c9d2b7e4a11000000000f3c' '1a00000f3c9d'
+Clean 'card and key container names' "Card: Fabrikam Staff Card`r`n  Key Container = te-fabrikamuser-12`r`n  Simple container name: dcohen-key" 'Fabrikam', 'dcohen'
 Assert 'same value, same placeholder' ((Mask 'SRVSCCM01 then SRVSCCM01') -eq '<computer-1> then <computer-1>')
 Assert 'log file name stays readable' ((Mask 'D:\Fabrikam\Logs\smsexec.log') -like '*smsexec.log')
 $plain = '  12.0s  Group Policy | smsexec.log: 4 errors at 14:40:05 | System.Data.SqlClient | Microsoft ODBC Driver 18 for SQL Server | 18.3.2.1 | installed 20260105 | NT AUTHORITY\SYSTEM | HKLM:\SOFTWARE\Microsoft\SMS'

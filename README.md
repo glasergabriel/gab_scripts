@@ -1,7 +1,25 @@
 # gab_scripts
 
 My own admin scripts, mostly for Windows. One folder per script, each with its
-own README. Windows PowerShell 5.1 unless the script says otherwise.
+own README.
+
+## Rules for every script
+
+1. **Windows PowerShell 5.1.** Every PowerShell script must run on it.
+2. **`-Debug` mails me.** Run with `-Debug`, a script mails me its debug output
+   when it ends. The mail address and SMTP relay come from a parameter or a
+   local settings file, never from this public repository.
+
+In 5.1, `-Debug` also makes `Write-Debug` stop and ask for confirmation, so read
+the switch and then reset the preference, as `Set-ServiceAccountPassword` does:
+
+```powershell
+$MailDebug = [bool]$PSBoundParameters['Debug']
+$DebugPreference = 'SilentlyContinue'
+```
+
+The scripts for Linux (Python and shell) are not PowerShell, so rule 1 does not
+apply to them. Not every older script follows rule 2 yet.
 
 | Script | What it does |
 |--------|--------------|

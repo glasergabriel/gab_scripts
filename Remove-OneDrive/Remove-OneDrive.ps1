@@ -14,16 +14,20 @@
     Exit codes: 0 = success, 1 = removal incomplete, 2 = blocked by safety check.
 #>
 [CmdletBinding()]
-param([switch]$CheckOnly, [switch]$Force)
+param([switch]$CheckOnly, [switch]$Force,
+    [Alias('Report')]
+    [switch]$SendReport
+)
 
-# Report this run to InfraPortal (Send-PortalReport.ps1; without it nothing changes)
-if (-not $env:PORTAL_REPORT_ACTIVE -and $PSScriptRoot -and $MyInvocation.InvocationName -ne '.') {
+# -Report: send this run to InfraPortal (through Send-PortalReport.ps1)
+if ($SendReport -and -not $env:PORTAL_REPORT_ACTIVE -and $MyInvocation.InvocationName -ne '.') {
     $PortalReport = @("$PSScriptRoot\..\Send-PortalReport.ps1", "$PSScriptRoot\Send-PortalReport.ps1") |
-        Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+        Where-Object { $PSScriptRoot -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
     if ($PortalReport) {
         & $PortalReport -ScriptPath $PSCommandPath -Parameters $PSBoundParameters -Rest $args
         exit $LASTEXITCODE
     }
+    Write-Warning '-Report: Send-PortalReport.ps1 is not next to this script or one folder up. Nothing is sent.'
 }
 
 $ErrorActionPreference = 'SilentlyContinue'

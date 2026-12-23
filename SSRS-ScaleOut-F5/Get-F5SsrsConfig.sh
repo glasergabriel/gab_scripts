@@ -3,6 +3,7 @@
 #
 # Run in the BIG-IP bash shell (advanced shell), as a user with at least Auditor rights:
 #   bash Get-F5SsrsConfig.sh <virtual-server-name> [--show-names]
+# Add --report to send the output to InfraPortal (needs send_portal_report.py).
 #
 # Uses only tmsh "list" and "show" commands: it changes nothing on the BIG-IP.
 #
@@ -18,7 +19,23 @@
 #
 # --show-names skips anonymization (passwords are still redacted). Internal use only.
 #
-# Version 2.1.2
+# Version 2.2.0
+
+# --report: run again through send_portal_report.py, which sends the output to InfraPortal
+report=
+for a do
+    shift
+    if [ "$a" = --report ]; then report=1; else set -- "$@" "$a"; fi
+done
+if [ -n "$report" ] && [ -z "${PORTAL_REPORT_ACTIVE:-}" ]; then
+    helper="$(dirname "$0")/../send_portal_report.py"
+    [ -f "$helper" ] || helper="$(dirname "$0")/send_portal_report.py"
+    python=$(command -v python3 || command -v python)
+    if [ -f "$helper" ] && [ -n "$python" ]; then
+        exec "$python" "$helper" "$(basename "$0")" bash "$0" "$@"
+    fi
+    echo "--report: send_portal_report.py or python not found. Nothing is sent." >&2
+fi
 
 set -u
 umask 077
@@ -378,3 +395,6 @@ chmod 600 "$OUT" "$MAPOUT"
 echo "Report (share this): $OUT"
 echo "Map (keep private):  $MAPOUT"
 echo "Copy the report off the box, for example: scp <admin>@<bigip>:$OUT ."
+
+# The anonymized report only - never the MAP-PRIVATE file
+[ -z "${PORTAL_REPORT_LIST:-}" ] || echo "$OUT" >> "$PORTAL_REPORT_LIST"

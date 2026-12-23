@@ -152,17 +152,20 @@ param(
     [string[]]$ExcludeUser = @(),
     [string]$LogPath = (Join-Path $env:ProgramData 'ProfileCleanup\ProfileCleanup.log'),
     [string[]]$ComputerName = @(),
-    [pscredential]$Credential
+    [pscredential]$Credential,
+    [Alias('Report')]
+    [switch]$SendReport
 )
 
-# Report this run to InfraPortal (Send-PortalReport.ps1; without it nothing changes)
-if (-not $env:PORTAL_REPORT_ACTIVE -and $PSScriptRoot -and $MyInvocation.InvocationName -ne '.') {
+# -Report: send this run to InfraPortal (through Send-PortalReport.ps1)
+if ($SendReport -and -not $env:PORTAL_REPORT_ACTIVE -and $MyInvocation.InvocationName -ne '.') {
     $PortalReport = @("$PSScriptRoot\..\Send-PortalReport.ps1", "$PSScriptRoot\Send-PortalReport.ps1") |
-        Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+        Where-Object { $PSScriptRoot -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
     if ($PortalReport) {
         & $PortalReport -ScriptPath $PSCommandPath -Parameters $PSBoundParameters -Rest $args
         exit $LASTEXITCODE
     }
+    Write-Warning '-Report: Send-PortalReport.ps1 is not next to this script or one folder up. Nothing is sent.'
 }
 
 $ErrorActionPreference = 'Stop'
@@ -402,7 +405,7 @@ if ($Computers.Count) {
     # only when given, so the default is resolved on the remote computer.
     $Params = @{}
     foreach ($Key in $PSBoundParameters.Keys) {
-        if ($Key -notin 'ComputerName', 'Credential') { $Params[$Key] = $PSBoundParameters[$Key] }
+        if ($Key -notin 'ComputerName', 'Credential', 'SendReport') { $Params[$Key] = $PSBoundParameters[$Key] }
     }
     if ($Params.ContainsKey('Delete')) { $Params['Delete'] = [bool]$Delete }
     if ($Params.ContainsKey('Cleanup')) { $Params['Cleanup'] = [bool]$Cleanup }

@@ -18,17 +18,20 @@ param(
     [switch]$Detailed,
     [switch]$SkipGuest,
     [int]$EventDays = 30,
-    [string]$OutFile = (".\SecureBootPK_{0:yyyyMMdd_HHmm}.csv" -f (Get-Date))
+    [string]$OutFile = (".\SecureBootPK_{0:yyyyMMdd_HHmm}.csv" -f (Get-Date)),
+    [Alias('Report')]
+    [switch]$SendReport
 )
 
-# Report this run to InfraPortal (Send-PortalReport.ps1; without it nothing changes)
-if (-not $env:PORTAL_REPORT_ACTIVE -and $PSScriptRoot -and $MyInvocation.InvocationName -ne '.') {
+# -Report: send this run to InfraPortal (through Send-PortalReport.ps1)
+if ($SendReport -and -not $env:PORTAL_REPORT_ACTIVE -and $MyInvocation.InvocationName -ne '.') {
     $PortalReport = @("$PSScriptRoot\..\Send-PortalReport.ps1", "$PSScriptRoot\Send-PortalReport.ps1") |
-        Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+        Where-Object { $PSScriptRoot -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
     if ($PortalReport) {
         & $PortalReport -ScriptPath $PSCommandPath -Parameters $PSBoundParameters -Rest $args
         exit $LASTEXITCODE
     }
+    Write-Warning '-Report: Send-PortalReport.ps1 is not next to this script or one folder up. Nothing is sent.'
 }
 
 Import-Module VMware.VimAutomation.Core -ErrorAction Stop

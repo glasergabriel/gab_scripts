@@ -32,17 +32,20 @@ param(
     [ValidateRange(0, 120)]
     [int]$Minutes = 5,
     [int]$Tail = 15,
-    [string[]]$LogPath = @($env:TEMP, 'C:\Windows\Temp', 'C:\Users\*\AppData\Local\Temp')
+    [string[]]$LogPath = @($env:TEMP, 'C:\Windows\Temp', 'C:\Users\*\AppData\Local\Temp'),
+    [Alias('Report')]
+    [switch]$SendReport
 )
 
-# Report this run to InfraPortal (Send-PortalReport.ps1; without it nothing changes)
-if (-not $env:PORTAL_REPORT_ACTIVE -and $PSScriptRoot -and $MyInvocation.InvocationName -ne '.') {
+# -Report: send this run to InfraPortal (through Send-PortalReport.ps1)
+if ($SendReport -and -not $env:PORTAL_REPORT_ACTIVE -and $MyInvocation.InvocationName -ne '.') {
     $PortalReport = @("$PSScriptRoot\..\Send-PortalReport.ps1", "$PSScriptRoot\Send-PortalReport.ps1") |
-        Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+        Where-Object { $PSScriptRoot -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
     if ($PortalReport) {
         & $PortalReport -ScriptPath $PSCommandPath -Parameters $PSBoundParameters -Rest $args
         exit $LASTEXITCODE
     }
+    Write-Warning '-Report: Send-PortalReport.ps1 is not next to this script or one folder up. Nothing is sent.'
 }
 
 $ScriptVersion = '1.1.0'

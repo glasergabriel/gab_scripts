@@ -88,6 +88,32 @@ Assert 'blank lines are not used as the lines around a jump' ($steps.Count -eq 1
 $mailed = Protect-DebugText -Text ($steps -join "`n")
 Assert 'the lines around a jump are readable in the mail' ($mailed -like '*Acme USB Reader*public key matching test*')
 
+# Farm server: many users log on at once, only one user's events may count
+$mine = 'S-1-5-21-1'; $other = 'S-1-5-21-2'
+$shared = @(
+    Ev 0 Profile 1 @{ Session = '3' } '' $mine
+    Ev 1 Profile 1 @{ Session = '4' } '' $other
+    Ev 2 Winlogon 811 @{ Event = '2'; SubscriberName = 'GPClient' } '' $other
+    Ev 2 GroupPolicy 4001 @{ PrincipalSamName = 'CORP\robin' } 'gpX' 'S-1-5-18'
+    Ev 3 GroupPolicy 4001 @{ PrincipalSamName = 'CORP\dana' } 'gpY' 'S-1-5-18'
+    Ev 4 Profile 2 @{ Session = '3' } '' $mine
+    Ev 9 GroupPolicy 8001 @{} 'gpY' 'S-1-5-18'
+)
+$picked = @(Select-UserEvents -Events $shared -Sid $mine -Name 'CORP\dana')
+Assert "another user's logon and subscribers are dropped" (-not ($picked | Where-Object { $_.UserSid -eq $other }))
+Assert "another user's Group Policy is dropped" (-not ($picked | Where-Object { $_.Data.PrincipalSamName -eq 'CORP\robin' }))
+$l = @(Get-LogonTiming -Events $picked -SlowSeconds 30)
+Assert 'the own logon is timed' ($l.Count -eq 1 -and (Stage $l[0] 'Group Policy').Seconds -eq 6)
+
+$xml = @'
+<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><System><EventID>25</EventID></System>
+<UserData><EventXML xmlns="Event_NS"><User>CORP\dana</User><SessionID>3</SessionID><Address>10.9.8.7</Address></EventXML></UserData></Event>
+'@
+Assert 'client address of the own session' ((Get-ClientAddress -Xml $xml -Name 'CORP\dana') -eq '10.9.8.7')
+Assert 'no client address for another user' (-not (Get-ClientAddress -Xml $xml -Name 'CORP\robin'))
+Assert 'a console session has no address' (-not (Get-ClientAddress -Xml ($xml -replace '10.9.8.7', 'LOCAL') -Name 'CORP\dana'))
+Assert 'a closed port gives no time' ($null -eq (Get-TcpTime -Computer '127.0.0.1' -Port 1))
+
 if ($script:Failed) { Write-Host "$script:Failed check(s) failed"; exit 1 }
 Write-Host 'All checks passed'
 exit 0

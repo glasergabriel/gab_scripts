@@ -29,6 +29,23 @@ with certificate checks from the CAPI2 log if that is on.
 Exit code 1 means at least one slow logon, so a deploy tool can flag the PC.
 2 means no logons were found.
 
+## For the RDS farm admin
+
+Laptop -> farm -> PC: this collects what the farm server can tell. Copy the
+`SmartcardLogon-Timing` and `Common` folders to the farm server, then in an
+elevated Windows PowerShell:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\Get-SmartcardLogonTiming.ps1 -Farm -User DOMAIN\name -PC pcname
+```
+
+It shows only that user's logons, plus the server's smart card services,
+drivers, redirection policy and the network delay to the PC and to the client.
+Send back `Get-SmartcardLogonTiming.farm.txt` (names are masked).
+
+An admin who has a smartcard can also time the first leg: connect to the farm
+server from a laptop with the card redirected and add `-CardTest`.
+
 ## Turn on the certificate log
 
 Smartcard logons often wait on certificate revocation checks. Windows records

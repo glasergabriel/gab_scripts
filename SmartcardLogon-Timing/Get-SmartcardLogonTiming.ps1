@@ -30,6 +30,15 @@
 .PARAMETER CardTest
     Also read the smartcard with certutil -scinfo -silent, time it and show
     where it waited. Can take some minutes. Run with the card inserted.
+.PARAMETER User
+    Show only this account's logons (DOMAIN\name). For a shared server.
+.PARAMETER Farm
+    For the admin of a server in the middle (RDS farm). Needs -User. Adds the
+    server's smart card services, drivers, redirection policy and network delay,
+    and saves a masked copy of the report next to the script.
+.PARAMETER PC
+    With -Farm: the computer the user connects to from this server, to time the
+    network to it.
 .PARAMETER MailTo
     Who gets the -Debug mail. Default: MailTo from the settings file.
 .PARAMETER MailFrom
@@ -54,13 +63,16 @@ param(
     [int]$SlowSeconds = 30,
     [switch]$SkipNetworkTests,
     [switch]$CardTest,
+    [string]$User,
+    [switch]$Farm,
+    [string]$PC,
     [string[]]$MailTo,
     [string]$MailFrom,
     [string]$SmtpServer,
     [switch]$FunctionsOnly
 )
 
-$ScriptVersion = '1.2.1'
+$ScriptVersion = '1.3.0'
 $mailDebug = [bool]$PSBoundParameters['Debug']
 $DebugPreference = 'SilentlyContinue'
 $report = New-Object System.Collections.Generic.List[string]
@@ -231,6 +243,38 @@ function Get-LogonTiming {
     $logons
 }
 
+# On a shared server other people log on in between: keeps one user's events
+function Select-UserEvents {
+    param($Events, [string]$Sid, [string]$Name)
+    foreach ($e in $Events) {
+        if ($e.Source -eq 'Profile' -and $e.UserSid -ne $Sid) { continue }
+        if ($e.Source -eq 'Winlogon' -and $e.Id -in 811, 812 -and $e.UserSid -ne $Sid) { continue }
+        if ($e.Source -eq 'GroupPolicy' -and $e.Id -eq 4001 -and $e.Data.PrincipalSamName -ne $Name) { continue }
+        $e
+    }
+}
+
+# The address a user's RDP session came from (Terminal Services session event)
+function Get-ClientAddress {
+    param([string]$Xml, [string]$Name)
+    $body = ([xml]$Xml).Event.UserData.EventXML
+    if ($body.User -eq $Name -and $body.Address -and $body.Address -ne 'LOCAL') { [string]$body.Address }
+}
+
+# Milliseconds to open a TCP connection, or nothing when it does not open
+function Get-TcpTime {
+    param([string]$Computer, [int]$Port)
+    $client = New-Object System.Net.Sockets.TcpClient
+    try {
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        $pending = $client.BeginConnect($Computer, $Port, $null, $null)
+        if (-not $pending.AsyncWaitHandle.WaitOne(3000)) { return }
+        $client.EndConnect($pending)
+        [math]::Round($timer.Elapsed.TotalMilliseconds, 1)
+    } catch { return }
+    finally { $client.Close() }
+}
+
 function Get-UrlFromText {
     param([string]$Text)
     [regex]::Matches($Text, 'https?://[^\s\)\(,]+') | ForEach-Object { $_.Value } | Select-Object -Unique
@@ -325,6 +369,67 @@ function Test-SmartcardCard {
     foreach ($note in Get-SlowCertificateCheck -Events $checks) { Out-Report "  ! $note" }
 }
 
+# What a smartcard over RDP depends on, on a server in the middle
+function Out-FarmInfo {
+    param([string]$Name)
+    Out-Report ''
+    Out-Report '===== Server in the middle (-Farm) ====='
+    $windows = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction SilentlyContinue
+    Out-Report "  $($windows.ProductName), build $($windows.CurrentBuild).$($windows.UBR)"
+    $fixes = Get-HotFix -ErrorAction SilentlyContinue | Sort-Object InstalledOn -Descending | Select-Object -First 3
+    Out-Report "  Latest updates: $(($fixes | ForEach-Object { "$($_.HotFixID) $(if ($_.InstalledOn) { $_.InstalledOn.ToString('yyyy-MM-dd') })" }) -join ', ')"
+    foreach ($service in Get-Service SCardSvr, ScDeviceEnum, CertPropSvc -ErrorAction SilentlyContinue) {
+        Out-Report "  Service $($service.Name): $($service.Status)"
+    }
+    $policy = Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services' -ErrorAction SilentlyContinue
+    $value = if ($null -ne $policy.fEnableSmartCard) { $policy.fEnableSmartCard } else { 'not set' }
+    Out-Report "  Policy fEnableSmartCard (0 = redirection blocked): $value"
+    Out-Report '  Installed smart card drivers:'
+    foreach ($card in Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\Cryptography\Calais\SmartCards' -ErrorAction SilentlyContinue) {
+        $driver = $card.GetValue('80000001')
+        $file = if ($driver) { Get-Item (Join-Path $env:SystemRoot "System32\$(Split-Path -Leaf $driver)") -ErrorAction SilentlyContinue }
+        Out-Report "    $($card.PSChildName): $(if ($driver) { "$(Split-Path -Leaf $driver) $($file.VersionInfo.FileVersion)" } else { $card.GetValue('Crypto Provider') })"
+    }
+
+    # Network delay of each leg, as far as this server can see it
+    if ($PC) {
+        $times = @(1..5 | ForEach-Object { Get-TcpTime -Computer $PC -Port 3389 } | Where-Object { $null -ne $_ })
+        if ($times) {
+            $m = $times | Measure-Object -Minimum -Average -Maximum
+            Out-Report ('  Network to the PC (TCP 3389): min {0:n1} / avg {1:n1} / max {2:n1} ms' -f $m.Minimum, $m.Average, $m.Maximum)
+        } else { Out-Report '  Network to the PC: port 3389 did not open (name or firewall)' }
+    }
+    try {
+        $sessions = Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-TerminalServices-LocalSessionManager/Operational'; Id = 21, 25 } -MaxEvents 2000 -ErrorAction Stop
+        $address = $sessions | ForEach-Object { Get-ClientAddress -Xml $_.ToXml() -Name $Name } | Select-Object -First 1
+        if (-not $address) { Out-Report '  Network to the client: no RDP session of this user found' }
+        else {
+            $replies = @(Test-Connection -ComputerName $address -Count 5 -ErrorAction SilentlyContinue)
+            if ($replies) {
+                $m = $replies | Measure-Object ResponseTime -Minimum -Average -Maximum
+                Out-Report ('  Network to the client {0} (ping): min {1} / avg {2:n0} / max {3} ms' -f $address, $m.Minimum, $m.Average, $m.Maximum)
+            } else { Out-Report "  Network to the client $address : no ping reply (often blocked)" }
+        }
+    } catch { Out-Report "  Network to the client: $($_.Exception.Message)" }
+}
+
+# The masked report as a file that can be sent on
+function Save-MaskedReport {
+    $file = Join-Path $PSScriptRoot 'Get-SmartcardLogonTiming.farm.txt'
+    try {
+        $ErrorActionPreference = 'Stop'
+        . (Join-Path $PSScriptRoot '..\Common\Protect-DebugText.ps1')
+        $known = @{}
+        if ($User) { $known[($User -split '\\')[-1]] = 'user' }
+        if ($PC) { $known[$PC] = 'computer' }
+        Protect-DebugText -Text ($report -join "`r`n") -Known (Get-DebugKnownNames $known) |
+            Set-Content -LiteralPath $file -Encoding UTF8
+        "Send this file (names masked, please read it first): $file"
+    } catch {
+        "No file written: cannot mask the report: $($_.Exception.Message)"
+    }
+}
+
 # Mails the report. Says what happened; never throws.
 function Send-DebugMail {
     $settings = @{}
@@ -373,8 +478,26 @@ if ($FunctionsOnly) { return }
 $script:unread = @()
 Out-Report "Get-SmartcardLogonTiming $ScriptVersion on $env:COMPUTERNAME, $(Get-Date -Format 'yyyy-MM-dd HH:mm')"
 
+if ($Farm -and -not $User) {
+    Out-Report 'ERROR: -Farm needs -User DOMAIN\name, so that other users'' logons stay out of the report.'
+    exit 2
+}
+$userSid = $null
+if ($User) {
+    try {
+        $userSid = (New-Object Security.Principal.NTAccount $User).Translate([Security.Principal.SecurityIdentifier])
+        $userName = $userSid.Translate([Security.Principal.NTAccount]).Value
+        $userSid = $userSid.Value
+    } catch {
+        Out-Report "ERROR: account '$User' not found: $($_.Exception.Message)"
+        exit 2
+    }
+}
+
 $events = @()
-$events += Read-LogEvents Profile @{ LogName = 'Microsoft-Windows-User Profile Service/Operational'; Id = 1, 2 } ($Last * 4)
+$profileMax = if ($userSid) { 20000 } else { $Last * 4 }
+$events += Read-LogEvents Profile @{ LogName = 'Microsoft-Windows-User Profile Service/Operational'; Id = 1, 2 } $profileMax
+if ($userSid) { $events = @(Select-UserEvents -Events $events -Sid $userSid -Name $userName) }
 $oldest = $events | Where-Object { $_.Id -eq 1 } | Sort-Object Time -Descending | Select-Object -First $Last | Select-Object -Last 1
 if ($oldest) {
     $since = $oldest.Time.AddMinutes(-3)
@@ -384,6 +507,7 @@ if ($oldest) {
     $events += Read-LogEvents Application @{ LogName = 'Application'; Id = 6005, 6006; StartTime = $since } 1000
     $events += Read-LogEvents CAPI2 @{ LogName = $Capi2Log; StartTime = $since } 20000
 }
+if ($userSid) { $events = @(Select-UserEvents -Events $events -Sid $userSid -Name $userName) }
 
 $logons = @(Get-LogonTiming -Events $events -SlowSeconds $SlowSeconds)
 foreach ($logon in $logons) {
@@ -416,6 +540,12 @@ if ($CardTest) {
     try { Test-SmartcardCard }
     catch { Out-Report "  Card test failed: $($_.Exception.Message)" }
     foreach ($line in $script:unread) { Out-Report "  could not read $line" }
+}
+
+if ($Farm) {
+    try { Out-FarmInfo -Name $userName }
+    catch { Out-Report "  Farm checks failed: $($_.Exception.Message)" }
+    Write-Output (Save-MaskedReport)
 }
 
 if ($mailDebug) { Write-Output (Send-DebugMail) }

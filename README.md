@@ -9,6 +9,10 @@ own README.
 2. **`-Debug` mails me.** Run with `-Debug`, a script mails me its debug output
    when it ends. The mail address and SMTP relay come from a parameter or a
    local settings file, never from this public repository.
+   **The debug output shows no company data:** no computer, server or domain
+   names, no IP addresses, no user names, no paths or URLs with those in them,
+   and nothing else that identifies the company. This covers the mail subject and
+   text; each one is replaced by a placeholder such as `<server-1>`.
 3. **Updated with `Update-FromGitHub.ps1`.** Every script reaches a computer and
    is updated by [Update-FromGitHub.ps1](Update-FromGitHub.ps1), not by copying
    single files. So a script lives in its own folder here, and keeps local
@@ -26,6 +30,13 @@ $DebugPreference = 'SilentlyContinue'
 The scripts for Linux (Python and shell) are not PowerShell, so rule 1 does not
 apply to them. Not every older script follows rule 2 yet.
 
+For the company data part, a script passes its mail text through
+[Common/Protect-DebugText.ps1](Common/Protect-DebugText.ps1) and sends nothing
+if that fails. It masks the names the computer and the script know, and what
+looks like a name, address or path. A company word written plainly in a log
+message (a package or collection name without quotes, say) can get through, so
+read a mail before forwarding it outside the company.
+
 ## Scripts
 
 | Script | What it does |
@@ -40,6 +51,7 @@ apply to them. Not every older script follows rule 2 yet.
 | [SCCM-SqlCheck](SCCM-SqlCheck/) | Read-only check of a Configuration Manager site server's SQL connection: registry settings, SQL and SMS services, one connection attempt. |
 | [SCCM-LogAudit](SCCM-LogAudit/) | Read-only health check of a Configuration Manager site server from its logs: services, errors per log with the most frequent messages, inbox backlog. |
 | [Staged-Reboot](Staged-Reboot/) | Monthly Windows Update automation: staged, verified reboot of servers in waves, with F5 drain, SQL Server Always On maintenance and a check that the latest build is installed. Dry run unless `-Live`. |
+| [SmartcardLogon-Timing](SmartcardLogon-Timing/) | Read-only timing of recent logons on a PC with a slow smartcard logon: authentication, profile, Group Policy, scripts, Winlogon subscribers, certificate checks, and the certificate's revocation URLs. |
 
 ## Get or update the scripts on a computer
 

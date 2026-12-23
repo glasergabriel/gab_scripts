@@ -26,4 +26,5 @@ is a line with a word such as `error` or `failed`: read the message before actin
 
 Copy `Get-SccmLogAudit.settings.example.psd1` to
 `Get-SccmLogAudit.settings.psd1` and edit it, or pass `-MailTo` (and
-`-SmtpServer`, default `email`). Names are not masked.
+`-SmtpServer`, default `email`). The mail has names, addresses, paths and URLs replaced by placeholders such as
+`<computer-1>`; the console shows the real ones.

@@ -70,17 +70,20 @@ param(
     [System.Management.Automation.Credential()]
     $ProxyCredential = [System.Management.Automation.PSCredential]::Empty,
     # For tests\Test-Update-FromGitHub.ps1: only load the functions
-    [switch]$FunctionsOnly
+    [switch]$FunctionsOnly,
+    [Alias('Report')]
+    [switch]$SendReport
 )
 
-# Report this run to InfraPortal (Send-PortalReport.ps1; without it nothing changes)
-if (-not $env:PORTAL_REPORT_ACTIVE -and $PSScriptRoot -and $MyInvocation.InvocationName -ne '.') {
+# -Report: send this run to InfraPortal (through Send-PortalReport.ps1)
+if ($SendReport -and -not $env:PORTAL_REPORT_ACTIVE -and $MyInvocation.InvocationName -ne '.') {
     $PortalReport = @("$PSScriptRoot\..\Send-PortalReport.ps1", "$PSScriptRoot\Send-PortalReport.ps1") |
-        Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+        Where-Object { $PSScriptRoot -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
     if ($PortalReport) {
         & $PortalReport -ScriptPath $PSCommandPath -Parameters $PSBoundParameters -Rest $args
         exit $LASTEXITCODE
     }
+    Write-Warning '-Report: Send-PortalReport.ps1 is not next to this script or one folder up. Nothing is sent.'
 }
 
 $ErrorActionPreference = 'Stop'

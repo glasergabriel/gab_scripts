@@ -41,17 +41,20 @@ param(
     [string]$LayoutPath = '\\vs\VS2026AIO',
     [string]$InstallPath = 'C:\Program Files\Microsoft Visual Studio\18\Professional',
     [int]$MinFreeGB = 15,
-    [switch]$CheckOnly
+    [switch]$CheckOnly,
+    [Alias('Report')]
+    [switch]$SendReport
 )
 
-# Report this run to InfraPortal (Send-PortalReport.ps1; without it nothing changes)
-if (-not $env:PORTAL_REPORT_ACTIVE -and $PSScriptRoot -and $MyInvocation.InvocationName -ne '.') {
+# -Report: send this run to InfraPortal (through Send-PortalReport.ps1)
+if ($SendReport -and -not $env:PORTAL_REPORT_ACTIVE -and $MyInvocation.InvocationName -ne '.') {
     $PortalReport = @("$PSScriptRoot\..\Send-PortalReport.ps1", "$PSScriptRoot\Send-PortalReport.ps1") |
-        Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+        Where-Object { $PSScriptRoot -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
     if ($PortalReport) {
         & $PortalReport -ScriptPath $PSCommandPath -Parameters $PSBoundParameters -Rest $args
         exit $LASTEXITCODE
     }
+    Write-Warning '-Report: Send-PortalReport.ps1 is not next to this script or one folder up. Nothing is sent.'
 }
 
 $ScriptVersion = '1.5.0'

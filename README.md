@@ -18,6 +18,11 @@ own README.
    single files. So a script lives in its own folder here, and keeps local
    settings in files the update does not replace (`*.settings.psd1`). See
    [Get or update the scripts](#get-or-update-the-scripts-on-a-computer).
+4. **`-Report` updates InfraPortal.** Run with `-Report` (Linux: `--report`), a
+   script sends its console output, exit code and report files to InfraPortal.
+   Without it nothing is sent. See
+   [Script reports in InfraPortal](#script-reports-in-infraportal) for what a
+   new script has to contain.
 
 In 5.1, `-Debug` also makes `Write-Debug` stop and ask for confirmation, so read
 the switch and then reset the preference, as `Set-ServiceAccountPassword` does:
@@ -74,24 +79,64 @@ Use at your own risk: run a script in its report or dry run mode first.
 
 ## Script reports in InfraPortal
 
-Every script here sends what it reported (console output, exit code and its
-report files) to the **Script Reports** page of InfraPortal. Run the script as
-usual; `Send-PortalReport.ps1` does the rest. Set the portal address once per
-computer (it is not in this public repository):
+```powershell
+.\Remove-OldProfiles.ps1 -Report
+```
+
+```sh
+bash Get-F5SsrsConfig.sh <virtual-server-name> --report
+```
+
+The run then shows up on the **Script Reports** page of InfraPortal. Set the
+portal address once per computer (it is not in this public repository):
 
 ```powershell
 [Environment]::SetEnvironmentVariable('INFRAPORTAL_URL', 'http://portal.corp.example', 'Machine')
 ```
 
-- Without the address, a script runs as before and nothing is sent.
+On Linux set `INFRAPORTAL_URL`, or put the address in `~/.infraportal-url`
+(needed with `sudo`). Sign-in is explained in
+[send_portal_report.py](send_portal_report.py).
+
 - The account that runs the script must be in `InfraPortal-Users`,
   `InfraPortal-Admins` or `InfraPortal-Reporters` on the portal server. For PDQ
   Deploy as Local System that is the computer account.
-- A package that copies one script (PDQ Deploy) must copy
-  `Send-PortalReport.ps1` into the same folder or the one above.
-- Portal down: the report is kept in `%ProgramData%\PortalReports` and sent with
-  the next run.
-- Not covered: the Linux scripts (upload their output on the page) and
-  `InfraPortal\Deploy-InfraPortal.ps1`.
-- A new script gets the same block after its `param()` as the others have.
+- A package that copies one script must also copy `Send-PortalReport.ps1`
+  (Linux: `send_portal_report.py`) into the same folder or the one above.
+- Portal down (Windows): the report is kept in `%ProgramData%\PortalReports` and
+  sent with the next `-Report` run. Linux does not keep it.
 
+### In a new PowerShell script
+
+Make this the last parameter. The variable is not called `$Report` on purpose:
+PowerShell ignores case, so it would clash with a `$report` variable.
+
+```powershell
+    [Alias('Report')]
+    [switch]$SendReport
+)
+
+# -Report: send this run to InfraPortal (through Send-PortalReport.ps1)
+if ($SendReport -and -not $env:PORTAL_REPORT_ACTIVE -and $MyInvocation.InvocationName -ne '.') {
+    $PortalReport = @("$PSScriptRoot\..\Send-PortalReport.ps1", "$PSScriptRoot\Send-PortalReport.ps1") |
+        Where-Object { $PSScriptRoot -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+    if ($PortalReport) {
+        & $PortalReport -ScriptPath $PSCommandPath -Parameters $PSBoundParameters -Rest $args
+        exit $LASTEXITCODE
+    }
+    Write-Warning '-Report: Send-PortalReport.ps1 is not next to this script or one folder up. Nothing is sent.'
+}
+```
+
+- A report file is added with `$global:PortalReportFiles += @($Path)`. Never add
+  files with passwords, keys or name maps.
+- End the script with an explicit `exit 0`, so a native command does not leave
+  its own exit code behind.
+
+### In a new Linux script
+
+Take the `--report` block from
+[Get-F5SsrsConfig.sh](SSRS-ScaleOut-F5/Get-F5SsrsConfig.sh) (shell) or
+`report_to_portal` from
+[nfs_delete_audit.py](NFS-Delete-Audit/nfs_delete_audit.py) (Python). A report
+file is added by appending its path to the file named in `PORTAL_REPORT_LIST`.

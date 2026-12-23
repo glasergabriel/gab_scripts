@@ -21,6 +21,9 @@ Commands:
   cleanup               remove probes and the trace instance left by a crash
   report FILE...        summarize log files (no root needed, runs anywhere)
 
+--report (with any command) also sends the output to InfraPortal; needs
+send_portal_report.py next to this file or one folder up.
+
 Log: one JSON object per line, one file per UTC day:
   DIR/nfs-delete-audit-YYYY-MM-DD.jsonl
 """
@@ -37,7 +40,7 @@ import subprocess
 import sys
 import time
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 GROUP = "nfsaudit"          # trace event group and trace instance name
 LOG_PREFIX = "nfs-delete-audit-"
 PID_NAME = "nfs-delete-audit.pid"
@@ -945,5 +948,20 @@ def main(argv=None):
     return args.func(args)
 
 
+def report_to_portal(argv):
+    """--report: run again through send_portal_report.py, which sends the output."""
+    args = [a for a in argv if a != "--report"]
+    if len(args) == len(argv) or os.environ.get("PORTAL_REPORT_ACTIVE"):
+        return main(args)
+    here = os.path.dirname(os.path.abspath(__file__))
+    for folder in (os.path.dirname(here), here):
+        helper = os.path.join(folder, "send_portal_report.py")
+        if os.path.isfile(helper):
+            return subprocess.call([sys.executable, helper, os.path.basename(__file__),
+                                    sys.executable, os.path.abspath(__file__)] + args)
+    print("--report: send_portal_report.py not found. Nothing is sent.", file=sys.stderr)
+    return main(args)
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(report_to_portal(sys.argv[1:]))

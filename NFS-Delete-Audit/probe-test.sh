@@ -4,6 +4,22 @@
 # test probe (group "t1"), prints OK or FAIL with the kernel's error_log, and removes
 # the probe again at once. No other probe is touched.
 
+# --report: run again through send_portal_report.py, which sends the output to InfraPortal
+report=
+for a do
+    shift
+    if [ "$a" = --report ]; then report=1; else set -- "$@" "$a"; fi
+done
+if [ -n "$report" ] && [ -z "${PORTAL_REPORT_ACTIVE:-}" ]; then
+    helper="$(dirname "$0")/../send_portal_report.py"
+    [ -f "$helper" ] || helper="$(dirname "$0")/send_portal_report.py"
+    python=$(command -v python3 || command -v python)
+    if [ -f "$helper" ] && [ -n "$python" ]; then
+        exec "$python" "$helper" "$(basename "$0")" sh "$0" "$@"
+    fi
+    echo "--report: send_portal_report.py or python not found. Nothing is sent." >&2
+fi
+
 if [ "$(id -u)" != 0 ]; then echo "run as root"; exit 1; fi
 cd /sys/kernel/tracing 2>/dev/null || cd /sys/kernel/debug/tracing || { echo "tracefs not found"; exit 1; }
 

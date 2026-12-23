@@ -4,14 +4,14 @@
     Runs a script of this repository and sends what it reported to InfraPortal.
 
 .DESCRIPTION
-    Every script here calls this helper by itself: just run the script as usual
-    (F5 in PowerShell ISE, or from PDQ Deploy). The helper
+    Every script here calls this helper when it is run with -Report (in PowerShell
+    ISE or from PDQ Deploy). Without -Report nothing is sent. The helper
     1. records the console output (transcript),
     2. runs the script with the same parameters,
     3. posts the output, the exit code and the report files the script named
        to the Script Reports page of InfraPortal, with your Windows logon.
 
-    Without a portal address it only runs the script. A failed upload never
+    Without a portal address it warns and only runs the script. A failed upload never
     fails the script: the report is kept in the pending folder and sent with
     the next run.
 
@@ -72,6 +72,7 @@ function Format-ReportParameters {
     param([System.Collections.IDictionary]$Table)
     if (-not $Table) { return '' }
     $Out = foreach ($K in $Table.Keys) {
+        if ($K -eq 'SendReport') { continue }
         $V = $Table[$K]
         if ($V -is [System.Management.Automation.PSCredential] -or $V -is [Security.SecureString] -or
             $K -match 'pass|secret|token|credential|apikey') { "-$K ***" }
@@ -162,6 +163,7 @@ $PrParameters = @{}
 if ($Parameters) { foreach ($K in $Parameters.Keys) { $PrParameters[$K] = $Parameters[$K] } }
 $PrRest = @($Rest | Where-Object { $null -ne $_ })
 $PrUrl = Get-PortalReportUrl -Folder $PSScriptRoot
+if (-not $PrUrl) { Write-Warning 'No portal address (INFRAPORTAL_URL or portal-report.settings.psd1): the script runs, nothing is sent.' }
 $PrWasActive = $env:PORTAL_REPORT_ACTIVE
 $env:PORTAL_REPORT_ACTIVE = '1'
 $global:PortalReportFiles = @()

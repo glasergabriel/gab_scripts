@@ -6,7 +6,9 @@
     from the registry, lists local SQL and SMS services, and opens one
     connection to the database. Then shows the latest SQL lines of the site's
     smsexec.log and, when SQL Server is on this computer, the latest login,
-    SSPI, certificate, encryption and error lines of its ERRORLOG.
+    SSPI, certificate, encryption and error lines of its ERRORLOG. Last, it
+    connects with the drivers the site uses (ODBC 18, MSOLEDBSQL 19), with and
+    without certificate validation, and shows the certificate SQL Server loaded.
     Changes nothing.
     The connection uses your account and the .NET SqlClient, while the site
     connects with its own account and driver: "Connected OK" does not rule out
@@ -39,7 +41,7 @@ param(
     [string]$SmtpServer
 )
 
-$ScriptVersion = '1.2.1'
+$ScriptVersion = '1.3.0'
 $mailDebug = [bool]$PSBoundParameters['Debug']
 $DebugPreference = 'SilentlyContinue'
 $report = New-Object System.Collections.Generic.List[string]
@@ -97,6 +99,19 @@ function Out-LogLines {
         foreach ($match in $found) { Out-Report "  $($match.Line)" }
     } catch {
         Out-Report "  cannot read: $($_.Exception.Message)"
+    }
+}
+
+# One connection attempt with a site driver; never throws.
+function Test-SiteDriver {
+    param([string]$Title, $Connection)
+    try {
+        $Connection.Open()
+        Out-Report "  $Title : connected"
+    } catch {
+        Out-Report "  $Title : $($_.Exception.GetBaseException().Message)"
+    } finally {
+        $Connection.Close()
     }
 }
 
@@ -176,5 +191,35 @@ if ($sqlHost -eq $env:COMPUTERNAME) {
     }
 } else {
     Out-Report "SQL ERRORLOG: not read, SQL Server is on $sqlHost. Check it there."
+}
+
+# The site's drivers check the SQL certificate; SqlClient above did not
+Out-Report ''
+Out-Report 'Site drivers, encrypted, with your account:'
+foreach ($trust in 'No', 'Yes') {
+    $odbc = "Driver={ODBC Driver 18 for SQL Server};Server=$server;Database=$database;Trusted_Connection=Yes;Encrypt=Yes;TrustServerCertificate=$trust"
+    Test-SiteDriver -Title "ODBC 18, trust any certificate = $trust" -Connection (New-Object System.Data.Odbc.OdbcConnection $odbc)
+    $oledb = "Provider=MSOLEDBSQL19;Data Source=$server;Initial Catalog=$database;Integrated Security=SSPI;Use Encryption for Data=Mandatory;Trust Server Certificate=$(if ($trust -eq 'Yes') { 'True' } else { 'False' })"
+    Test-SiteDriver -Title "MSOLEDBSQL 19, trust any certificate = $trust" -Connection (New-Object System.Data.OleDb.OleDbConnection $oledb)
+}
+
+# The certificate named in the ERRORLOG lines above
+$thumbprint = $report | Select-String -Pattern 'Cert Hash\(sha1\) "([0-9A-F]{40})"' |
+    ForEach-Object { $_.Matches[0].Groups[1].Value } | Select-Object -Last 1
+if ($thumbprint) {
+    Out-Report ''
+    Out-Report "SQL certificate $thumbprint :"
+    $cert = Get-Item -LiteralPath "Cert:\LocalMachine\My\$thumbprint" -ErrorAction SilentlyContinue
+    if ($cert) {
+        $chain = New-Object System.Security.Cryptography.X509Certificates.X509Chain
+        $trusted = $chain.Build($cert)
+        Out-Report "  Subject: $($cert.Subject)"
+        Out-Report "  Issuer: $($cert.Issuer)"
+        Out-Report "  DNS names: $(($cert.DnsNameList | ForEach-Object { $_.Unicode }) -join ', ')"
+        Out-Report "  Valid: $($cert.NotBefore.ToString('MM-dd-yyyy')) to $($cert.NotAfter.ToString('MM-dd-yyyy'))"
+        Out-Report "  Chain trusted here: $trusted $(($chain.ChainStatus | ForEach-Object { $_.Status }) -join ', ')"
+    } else {
+        Out-Report '  not found in the Local Computer Personal store'
+    }
 }
 Complete-Run $code

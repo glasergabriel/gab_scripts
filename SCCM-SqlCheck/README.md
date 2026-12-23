@@ -19,6 +19,11 @@ In the `ERRORLOG`, `Login failed` or `SSPI` points to the site server's computer
 account, its SQL permissions or Kerberos (SPNs); `certificate` or `encrypt`
 points to the SQL certificate and the newer drivers the site uses.
 
+Last come connections with the site's drivers (ODBC 18, MSOLEDBSQL 19) and the
+certificate named in the `ERRORLOG`. If a driver fails with
+`trust any certificate = No` and connects with `Yes`, the certificate is the
+problem: it is not trusted here, expired, or does not carry the server's name.
+
 ## Mail the result (`-Debug`)
 
 ```powershell

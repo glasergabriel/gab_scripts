@@ -47,7 +47,7 @@ param(
     [string]$SmtpServer
 )
 
-$ScriptVersion = '1.1.0'
+$ScriptVersion = '1.1.1'
 $mailDebug = [bool]$PSBoundParameters['Debug']
 $DebugPreference = 'SilentlyContinue'
 if (-not $PSBoundParameters.ContainsKey('Since')) { $Since = (Get-Date).AddHours(-$Hours) }
@@ -100,7 +100,7 @@ function Read-LogProblems {
     $siteEnd = [regex]'\$\$<[^>]*><(\d\d-\d\d-\d{4} \d\d:\d\d:\d\d)'
     $cmEnd   = [regex]'\]LOG\]!><time="(\d\d:\d\d:\d\d)[^"]*" date="(\d{1,2}-\d{1,2}-\d{4})"[^>]*? type="(\d)"'
     $words   = [regex]'(?i)\b(error|errors|failed|fails|failure|cannot|can''t|unable|exception|fatal)\b'
-    $fine    = [regex]'(?i)\b0 (errors?|failed|failures?)\b|\b(error|errorcode|failures?) ?[=:] ?0\b'
+    $fine    = [regex]'(?i)\b0 (errors?|failed|failures?)\b|\b(error|errorcode|failures?) ?[=:] ?0\b|\bsuccess or failure\b'
     $culture = [Globalization.CultureInfo]::InvariantCulture
     $found = New-Object System.Collections.Generic.List[object]
     $buffer = New-Object System.Text.StringBuilder

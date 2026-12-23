@@ -39,6 +39,7 @@ apply to them. Not every older script follows rule 2 yet.
 | [VS2026-Professional-Deploy](VS2026-Professional-Deploy/) | Installs or updates Visual Studio 2026 Professional quietly from a network layout (PDQ Deploy), with pre-flight checks and a log bundle on failure. `-CheckOnly` changes nothing. |
 | [SCCM-SqlCheck](SCCM-SqlCheck/) | Read-only check of a Configuration Manager site server's SQL connection: registry settings, SQL and SMS services, one connection attempt. |
 | [SCCM-LogAudit](SCCM-LogAudit/) | Read-only health check of a Configuration Manager site server from its logs: services, errors per log with the most frequent messages, inbox backlog. |
+| [Staged-Reboot](Staged-Reboot/) | Monthly Windows Update automation: staged, verified reboot of servers in waves, with F5 drain, SQL Server Always On maintenance and a check that the latest build is installed. Dry run unless `-Live`. |
 
 ## Get or update the scripts on a computer
 
@@ -56,9 +57,5 @@ C:\Scripts\gab_scripts\Update-FromGitHub.ps1
 
 Later just run it again (`-WhatIf` shows what would change). Behind a proxy:
 `-Proxy http://proxy:8080`; see the script's help.
-
-Related repository:
-[windows-update-reboot](https://github.com/glasergabriel/windows-update-reboot) -
-staged Windows Update reboots in waves, with F5 drain and SQL AG failover.
 
 Use at your own risk: run a script in its report or dry run mode first.

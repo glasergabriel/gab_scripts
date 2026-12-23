@@ -1,5 +1,5 @@
 #Requires -Version 5.1
-# Invoke-TestPlan.ps1 - version 1.1.5
+# Invoke-TestPlan.ps1 - version 1.1.6
 <#
 .SYNOPSIS
     Runs every test of test-plan.txt that changes NOTHING on a server, in
@@ -92,7 +92,7 @@ param(
 )
 
 $ErrorActionPreference = 'Continue'
-$PlanVersion  = '1.1.5'
+$PlanVersion  = '1.1.6'
 $Here         = $PSScriptRoot
 if (-not $OutputDir) { $OutputDir = Join-Path $Here 'logs' }
 $MainScript   = Join-Path $Here 'Staged-Reboot.ps1'
@@ -210,7 +210,7 @@ Write-Part 'A. ADMIN HOST'
 # Needed to run (FAIL when missing) and only for docs / later steps (WARN)
 $Missing = @('Staged-Reboot.ps1', 'Update-ExpectedBuilds.ps1', 'tests\Invoke-Tests.ps1', 'tests\Run.Tests.ps1', 'tests\Unit.Tests.ps1', 'tests\Stubs.ps1', 'tests\TestKit.ps1' |
              Where-Object { -not (Test-Path -LiteralPath (Join-Path $Here $_)) })
-$MissingDocs = @('Install-StagedRebootTask.ps1', 'Update-FromGitHub.ps1', 'Invoke-LocalUpdate.ps1', 'readme.txt', 'todo.txt', 'test-plan.txt', 'Staged-Reboot.settings.example.psd1' |
+$MissingDocs = @('Install-StagedRebootTask.ps1', '..\Update-FromGitHub.ps1', 'Invoke-LocalUpdate.ps1', 'readme.txt', 'todo.txt', 'test-plan.txt', 'Staged-Reboot.settings.example.psd1' |
              Where-Object { -not (Test-Path -LiteralPath (Join-Path $Here $_)) })
 $Src  = if (Test-Path -LiteralPath $MainScript) { [System.IO.File]::ReadAllText($MainScript) } else { '' }
 $VHead = [regex]::Match($Src, '^# Staged-Reboot\.ps1 - version (\S+)').Groups[1].Value

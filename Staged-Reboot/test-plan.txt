@@ -17,8 +17,8 @@ How to use it
   * ALL AT ONCE: Invoke-TestPlan.ps1 runs every test here that changes
     nothing (A1-A4 - after A0 -, B1, B2 with -SqlCredential, B3, B4 with -RelayTest, C1-C3 per CSV, D1 with
     -SiteServer, D3, G1, G3) and writes ONE sanitized file to send back:
-      C:\Scripts\stage-reboot\Invoke-TestPlan.ps1
-      C:\Scripts\stage-reboot\Invoke-TestPlan.ps1 -CsvPath C:\Scripts\stage-reboot\msite_waves.csv, C:\Scripts\stage-reboot\mdev_waves.csv -SiteServer <sccm server> -RelayTest
+      C:\Scripts\gab_scripts\Staged-Reboot\Invoke-TestPlan.ps1
+      C:\Scripts\gab_scripts\Staged-Reboot\Invoke-TestPlan.ps1 -CsvPath C:\Scripts\gab_scripts\Staged-Reboot\msite_waves.csv, C:\Scripts\gab_scripts\Staged-Reboot\mdev_waves.csv -SiteServer <sccm server> -RelayTest
     Default CSVs: msite_waves.csv and mdev_waves.csv next to it. Options:
     -SqlCredential DOMAIN\sqluser or -SqlCredentialFile (B2 + dry runs with
     that SQL account), -SkipUnitTests, -NoMail (no -Debug mail),
@@ -35,14 +35,20 @@ How to use it
 A. ADMIN HOST SETUP (once per admin host, about 15 min)
 ------------------------------------------------------------------------------
 A0. Get all files from GitHub (every time before testing)
-  DO      C:\Scripts\stage-reboot\Update-FromGitHub.ps1 -WhatIf     (shows what would change)
-          C:\Scripts\stage-reboot\Update-FromGitHub.ps1
+  DO      C:\Scripts\gab_scripts\Update-FromGitHub.ps1 -WhatIf     (shows what would change)
+          C:\Scripts\gab_scripts\Update-FromGitHub.ps1
+          It updates every folder of gab_scripts; this one is
+          C:\Scripts\gab_scripts\Staged-Reboot.
           First time on a host (the script is not there yet):
             [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-            New-Item -ItemType Directory C:\Scripts\stage-reboot -Force | Out-Null
-            Invoke-WebRequest https://raw.githubusercontent.com/glasergabriel/windows-update-reboot/main/Update-FromGitHub.ps1 -OutFile C:\Scripts\stage-reboot\Update-FromGitHub.ps1 -UseBasicParsing
-            Unblock-File C:\Scripts\stage-reboot\Update-FromGitHub.ps1
-            C:\Scripts\stage-reboot\Update-FromGitHub.ps1
+            New-Item -ItemType Directory C:\Scripts\gab_scripts -Force | Out-Null
+            Invoke-WebRequest https://raw.githubusercontent.com/glasergabriel/gab_scripts/main/Update-FromGitHub.ps1 -OutFile C:\Scripts\gab_scripts\Update-FromGitHub.ps1 -UseBasicParsing
+            Unblock-File C:\Scripts\gab_scripts\Update-FromGitHub.ps1
+            C:\Scripts\gab_scripts\Update-FromGitHub.ps1
+          A host that used C:\Scripts\stage-reboot: copy your waves CSVs,
+          expected_builds.csv, Staged-Reboot.settings.psd1 and *.cred to the
+          new folder, and register the scheduled tasks again (section 6a of
+          readme.txt).
           Behind a proxy (address: Internet Options > Connections > LAN
           settings on a PC that can browse, or ask the network team):
             add  -Proxy http://proxy.corp.example:8080 -ProxyUseDefaultCredentials
@@ -63,14 +69,14 @@ A0. Get all files from GitHub (every time before testing)
           Else: open https://github.com in a browser on this host.
 
 A1. The right versions are in place
-  DO      Select-String -Path C:\Scripts\stage-reboot\Staged-Reboot.ps1 -Pattern '^\$ScriptVersion'
-          Select-String -Path C:\Scripts\stage-reboot\Update-ExpectedBuilds.ps1 -Pattern '- version'
+  DO      Select-String -Path C:\Scripts\gab_scripts\Staged-Reboot\Staged-Reboot.ps1 -Pattern '^\$ScriptVersion'
+          Select-String -Path C:\Scripts\gab_scripts\Staged-Reboot\Update-ExpectedBuilds.ps1 -Pattern '- version'
   EXPECT  $ScriptVersion = '2.21.0'  and  version 1.10.0
   IF NOT  Run A0 again.
 
 A2. The local settings file
-  DO      Copy-Item C:\Scripts\stage-reboot\Staged-Reboot.settings.example.psd1 C:\Scripts\stage-reboot\Staged-Reboot.settings.psd1
-          notepad C:\Scripts\stage-reboot\Staged-Reboot.settings.psd1
+  DO      Copy-Item C:\Scripts\gab_scripts\Staged-Reboot\Staged-Reboot.settings.example.psd1 C:\Scripts\gab_scripts\Staged-Reboot\Staged-Reboot.settings.psd1
+          notepad C:\Scripts\gab_scripts\Staged-Reboot\Staged-Reboot.settings.psd1
           Fill in, for example:
             DomainSuffix   = '.corp.example'
             SiteServer     = 'sccm01'
@@ -78,12 +84,12 @@ A2. The local settings file
             MailFrom       = 'staged-reboot@corp.example'
             MailTo         = 'you@example.com'
           Then check that it loads:
-            Import-PowerShellDataFile C:\Scripts\stage-reboot\Staged-Reboot.settings.psd1
+            Import-PowerShellDataFile C:\Scripts\gab_scripts\Staged-Reboot\Staged-Reboot.settings.psd1
   EXPECT  The five keys with your values, no error.
   IF NOT  A syntax error names the line: every value needs quotes.
 
 A3. The tests pass on this host (no server is touched)
-  DO      powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\Scripts\stage-reboot\tests\Invoke-Tests.ps1
+  DO      powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\Scripts\gab_scripts\Staged-Reboot\tests\Invoke-Tests.ps1
           $LASTEXITCODE
   EXPECT  "194 passed, 0 failed" and exit code 0 (takes 3-4 min).
   IF NOT  Send me the FAIL lines.
@@ -101,7 +107,7 @@ B. BY-HAND CHECKS FOR THE KNOWN PROBLEMS (before the dry run)
 B1. SQL port from the admin host (open problem in todo.txt section 3)
   DO      Test-NetConnection sql-01.corp.example -Port 1433
           Or all SQL_AG nodes of a CSV at once:
-            Import-Csv C:\Scripts\stage-reboot\msite_waves.csv | Where-Object { $_.wave -like '*SQL_AG*' } |
+            Import-Csv C:\Scripts\gab_scripts\Staged-Reboot\msite_waves.csv | Where-Object { $_.wave -like '*SQL_AG*' } |
               ForEach-Object { Test-NetConnection "$($_.servername).corp.example" -Port 1433 -WarningAction SilentlyContinue } |
               Format-Table ComputerName, TcpTestSucceeded
   EXPECT  TcpTestSucceeded True for every node.
@@ -116,7 +122,7 @@ B2. The SQL account ON SQL (only if you use -SqlCredential / -SqlCredentialFile)
   SQL connections only; cluster, checks and reboots use the logged-on admin.
   So do NOT test it with "net use" or any Windows logon: that can fail
   although SQL works.
-  DO      C:\Scripts\stage-reboot\Invoke-TestPlan.ps1 -CsvPath C:\Scripts\stage-reboot\mdev_waves.csv -SqlCredential DOMAIN\sqluser
+  DO      C:\Scripts\gab_scripts\Staged-Reboot\Invoke-TestPlan.ps1 -CsvPath C:\Scripts\gab_scripts\Staged-Reboot\mdev_waves.csv -SqlCredential DOMAIN\sqluser
           (asks for the password; logs on to SQL once per SQL_AG node and
           reads the account's permissions; the dry run then uses it too)
           Or by hand, for one node:
@@ -146,7 +152,7 @@ B3. The Windows 11 client is out of mdev_waves.csv (todo.txt section 2)
   EXPECT  "Removed <name>".
 
 B4. The mail relay, by hand (when the -Debug mail does not arrive)
-  DO      $S = Import-PowerShellDataFile C:\Scripts\stage-reboot\Staged-Reboot.settings.psd1
+  DO      $S = Import-PowerShellDataFile C:\Scripts\gab_scripts\Staged-Reboot\Staged-Reboot.settings.psd1
           Send-MailMessage -SmtpServer $S.MailSmtpServer -From $S.MailFrom -To $S.MailTo -Subject 'relay test 1' -Body 'no attachment'
           'test' | Set-Content $env:TEMP\relaytest.log
           Send-MailMessage -SmtpServer $S.MailSmtpServer -From $S.MailFrom -To $S.MailTo -Subject 'relay test 2' -Body 'one .log file' -Attachments $env:TEMP\relaytest.log
@@ -167,7 +173,7 @@ B4. The mail relay, by hand (when the -Debug mail does not arrive)
 C. DRY RUNS = PRE-FLIGHT (the day before each live run, changes nothing)
 ------------------------------------------------------------------------------
 C1. msite dry run, with the debug mail
-  DO      C:\Scripts\stage-reboot\Staged-Reboot.ps1 -CsvPath C:\Scripts\stage-reboot\msite_waves.csv -Debug
+  DO      C:\Scripts\gab_scripts\Staged-Reboot\Staged-Reboot.ps1 -CsvPath C:\Scripts\gab_scripts\Staged-Reboot\msite_waves.csv -Debug
           $LASTEXITCODE
   EXPECT  * The PLAN shows every wave in the right order with its servers.
           * "Access from this host: N of N server(s) without a blocker".
@@ -207,7 +213,7 @@ C2. mdev dry run - the same as C1 with mdev_waves.csv
           / NO BASELINE line (B3).
 
 C3. Look at the new report columns
-  DO      $Run = Get-ChildItem C:\Scripts\stage-reboot\logs -Directory -Filter 'StagedReboot_*' | Sort-Object LastWriteTime | Select-Object -Last 1
+  DO      $Run = Get-ChildItem C:\Scripts\gab_scripts\Staged-Reboot\logs -Directory -Filter 'StagedReboot_*' | Sort-Object LastWriteTime | Select-Object -Last 1
           Import-Csv "$($Run.FullName)\LOCAL_ONLY_real_names\Reboot_Summary_Report.csv" |
             Format-Table Server, Wave, Access, SccmBefore, AppBefore -AutoSize -Wrap
   EXPECT  Access like "SMB ok, RPC ok, WinRM ok, build via Registry".
@@ -227,7 +233,7 @@ C4. The run lock (harmless, during any LIVE run later)
 D. UPDATE FILES FROM SCCM + -InstallOnly (servers SCCM does not patch)
 ------------------------------------------------------------------------------
 D1. Update-ExpectedBuilds finds the update files (writes nothing)
-  DO      C:\Scripts\stage-reboot\Update-ExpectedBuilds.ps1 -NoWrite -Verbose
+  DO      C:\Scripts\gab_scripts\Staged-Reboot\Update-ExpectedBuilds.ps1 -NoWrite -Verbose
           (SiteServer from the settings file, A2; or add -SiteServer <sccm server>)
   EXPECT  Per Windows version a line like
             Windows Server 2022: KB5099999 - 1 file(s) for -InstallOnly: windows10.0-kb5099999-x64.msu
@@ -238,8 +244,8 @@ D1. Update-ExpectedBuilds finds the update files (writes nothing)
           <package source>\<ContentUniqueID>\<file> is not verified yet.
 
 D2. Write the file and look at it
-  DO      C:\Scripts\stage-reboot\Update-ExpectedBuilds.ps1 -SiteServer <sccm server>
-          Import-Csv C:\Scripts\stage-reboot\expected_builds.csv | Format-Table os, build, kb, @{ n = 'files'; e = { @($_.files -split '\|' | Where-Object { $_ }).Count } }
+  DO      C:\Scripts\gab_scripts\Staged-Reboot\Update-ExpectedBuilds.ps1 -SiteServer <sccm server>
+          Import-Csv C:\Scripts\gab_scripts\Staged-Reboot\expected_builds.csv | Format-Table os, build, kb, @{ n = 'files'; e = { @($_.files -split '\|' | Where-Object { $_ }).Count } }
   EXPECT  Every server version with a build, a KB and 1 or more files.
           2016/2019/2022: green "(build from the update file:
           Package_for_RollupFix ...)" - also on Patch Tuesday, before any
@@ -249,7 +255,7 @@ D2. Write the file and look at it
           "NOT CONFIRMED YET", exit 3) - send me that output.
 
 D3. -InstallOnly dry run
-  DO      C:\Scripts\stage-reboot\Staged-Reboot.ps1 -CsvPath C:\Scripts\stage-reboot\msite_waves.csv -InstallOnly
+  DO      C:\Scripts\gab_scripts\Staged-Reboot\Staged-Reboot.ps1 -CsvPath C:\Scripts\gab_scripts\Staged-Reboot\msite_waves.csv -InstallOnly
   EXPECT  "DryRun (would install)" ONLY on servers that are behind AND have
           no SCCM client, SCCM state Error, or SCCM "no missing updates"
           (2.16.0: the update is not deployed to them - PRE SRV-08 and
@@ -260,8 +266,8 @@ D3. -InstallOnly dry run
 
 D4. First live install on ONE non-critical server
   DO      Make a CSV with only that server:
-            Set-Content C:\Scripts\stage-reboot\install_test.csv -Value 'servername,wave','web-09,Wave1_Test' -Encoding Ascii
-          C:\Scripts\stage-reboot\Staged-Reboot.ps1 -CsvPath C:\Scripts\stage-reboot\install_test.csv -InstallOnly -Live
+            Set-Content C:\Scripts\gab_scripts\Staged-Reboot\install_test.csv -Value 'servername,wave','web-09,Wave1_Test' -Encoding Ascii
+          C:\Scripts\gab_scripts\Staged-Reboot\Staged-Reboot.ps1 -CsvPath C:\Scripts\gab_scripts\Staged-Reboot\install_test.csv -InstallOnly -Live
           Type INSTALL. It waits up to 90 min (usually 10-40).
           Then read DISM's output on the server:
             Get-ChildItem \\web-09.corp.example\C$\Windows\StagedReboot-Install
@@ -278,7 +284,7 @@ D4. First live install on ONE non-critical server
             Windows version, or already newer.
 
 D5. Reboot it with the normal run
-  DO      C:\Scripts\stage-reboot\Staged-Reboot.ps1 -CsvPath C:\Scripts\stage-reboot\install_test.csv -Live
+  DO      C:\Scripts\gab_scripts\Staged-Reboot\Staged-Reboot.ps1 -CsvPath C:\Scripts\gab_scripts\Staged-Reboot\install_test.csv -Live
   EXPECT  Status Rebooted, BuildCheck OK, exit code 0.
 
 
@@ -324,8 +330,8 @@ E4. First live F5 wave (non-critical pool, someone watching the F5)
 F. FIRST LIVE REBOOTS (small first, someone watching)
 ------------------------------------------------------------------------------
 F1. Two non-critical servers in one normal wave
-  DO      Set-Content C:\Scripts\stage-reboot\live_test.csv -Value 'servername,wave','app-08,Wave1_Test','app-09,Wave1_Test' -Encoding Ascii
-          C:\Scripts\stage-reboot\Staged-Reboot.ps1 -CsvPath C:\Scripts\stage-reboot\live_test.csv -Live -RebootAll -Debug
+  DO      Set-Content C:\Scripts\gab_scripts\Staged-Reboot\live_test.csv -Value 'servername,wave','app-08,Wave1_Test','app-09,Wave1_Test' -Encoding Ascii
+          C:\Scripts\gab_scripts\Staged-Reboot\Staged-Reboot.ps1 -CsvPath C:\Scripts\gab_scripts\Staged-Reboot\live_test.csv -Live -RebootAll -Debug
           Type REBOOT.
   EXPECT  Both "Reboot confirmed", Status Rebooted, exit code 0, the mail,
           no run.lock left on them (C4).
@@ -346,8 +352,8 @@ F3. SQL_AG wave live (only after B1 is fixed, in a maintenance window)
           readme section 12 has the recovery steps.
 
 F4. The full monthly run
-  DO      C:\Scripts\stage-reboot\Update-ExpectedBuilds.ps1 -SiteServer <sccm server>
-          C:\Scripts\stage-reboot\Staged-Reboot.ps1 -CsvPath C:\Scripts\stage-reboot\msite_waves.csv -Live -Debug
+  DO      C:\Scripts\gab_scripts\Staged-Reboot\Update-ExpectedBuilds.ps1 -SiteServer <sccm server>
+          C:\Scripts\gab_scripts\Staged-Reboot\Staged-Reboot.ps1 -CsvPath C:\Scripts\gab_scripts\Staged-Reboot\msite_waves.csv -Live -Debug
   EXPECT  Exit code 0, every server "Latest build installed (OK)".
           SCCM busy on a server: "Deferred (SCCM busy)", rebooted after the
           last wave (or skipped after 30 min).
@@ -403,14 +409,14 @@ G1. KDS root key
           (then wait about 10 h).
 
 G2. Create the gMSA and a DRY-RUN task (see what it would do first)
-  DO      C:\Scripts\stage-reboot\Install-StagedRebootTask.ps1 -GmsaName gmsa-reboot -CreateGmsa -TaskName 'Staged-Reboot msite DRY' -CsvPath C:\Scripts\stage-reboot\msite_waves.csv -ScriptArguments '-Force -Debug' -WhatIf
+  DO      C:\Scripts\gab_scripts\Staged-Reboot\Install-StagedRebootTask.ps1 -GmsaName gmsa-reboot -CreateGmsa -TaskName 'Staged-Reboot msite DRY' -CsvPath C:\Scripts\gab_scripts\Staged-Reboot\msite_waves.csv -ScriptArguments '-Force -Debug' -WhatIf
           Then the same without -WhatIf.
   EXPECT  No error, the task registered, and the list of rights still
           needed (admin group on the servers, SQL logins).
 
 G3. Run the task (dry run)
   DO      Start-ScheduledTask -TaskName 'Staged-Reboot msite DRY'
-          Get-ChildItem C:\Scripts\stage-reboot\logs\task_*.log | Sort-Object LastWriteTime | Select-Object -Last 1 | Get-Content -Wait
+          Get-ChildItem C:\Scripts\gab_scripts\Staged-Reboot\logs\task_*.log | Sort-Object LastWriteTime | Select-Object -Last 1 | Get-Content -Wait
           (Get-ScheduledTaskInfo -TaskName 'Staged-Reboot msite DRY').LastTaskResult
   EXPECT  The same result as C1, now as the gMSA; LastTaskResult 0.
   IF NOT  Access denied on the servers -> the gMSA is not in the admin
@@ -418,7 +424,7 @@ G3. Run the task (dry run)
           DOMAIN\gmsa-reboot$ are missing.
 
 G4. Only after G3 is clean: a LIVE task
-  DO      Install-StagedRebootTask.ps1 -GmsaName gmsa-reboot -TaskName 'Staged-Reboot msite LIVE' -CsvPath C:\Scripts\stage-reboot\msite_waves.csv -ScriptArguments '-Live -Force -Debug'
+  DO      Install-StagedRebootTask.ps1 -GmsaName gmsa-reboot -TaskName 'Staged-Reboot msite LIVE' -CsvPath C:\Scripts\gab_scripts\Staged-Reboot\msite_waves.csv -ScriptArguments '-Live -Force -Debug'
           (no -CreateGmsa: the account exists now)
 
 
@@ -428,7 +434,7 @@ H. SERVERS NOT IN THE DOMAIN (Invoke-LocalUpdate.ps1, readme section 6c)
 H1. The expected builds file where the servers can read it
   DO      (admin host, after Update-ExpectedBuilds.ps1; ask the SCCM owner)
           New-Item -ItemType Directory \\<sccm server>\C$\inetpub\wwwroot\staged-reboot -Force
-          Copy-Item C:\Scripts\stage-reboot\expected_builds.csv \\<sccm server>\C$\inetpub\wwwroot\staged-reboot\
+          Copy-Item C:\Scripts\gab_scripts\Staged-Reboot\expected_builds.csv \\<sccm server>\C$\inetpub\wwwroot\staged-reboot\
           On ONE workgroup server:
           Invoke-WebRequest http://<sccm server>/staged-reboot/expected_builds.csv -UseBasicParsing | Select-Object StatusCode
   EXPECT  StatusCode 200.
@@ -588,7 +594,7 @@ J8. vCenter credential file (2.27.0)
   DO      Save the file for the account that runs the script
           (New-CredentialFile.ps1; -RunAs <gMSA> for the task or the
           portal worker), then a dry run with one VM:
-            .\Staged-Reboot.ps1 -CsvPath <csv> -PowerCycle <vm> -VCenter <vc> -VCenterCredentialFile C:\Scripts\stage-reboot\vcenter.cred
+            .\Staged-Reboot.ps1 -CsvPath <csv> -PowerCycle <vm> -VCenter <vc> -VCenterCredentialFile C:\Scripts\gab_scripts\Staged-Reboot\vcenter.cred
   EXPECT  "Power cycle: connected to vCenter ... (sign-in: vCenter
           credential file)" and the VM line "PoweredOn, VMware Tools
           running"; VCACCOUNT, not the account, in the debug bundle.

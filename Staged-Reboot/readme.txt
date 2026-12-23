@@ -77,7 +77,7 @@ required)" with the log line "no Windows Update reboot pending
   Staged-Reboot.ps1          The script. Keep it pure ASCII when editing
                              (Windows PowerShell 5.1 reads files without a
                              BOM as ANSI).
-  msite_waves.example.csv    Example CSV. Copy to C:\Scripts\stage-reboot\msite_waves.csv
+  msite_waves.example.csv    Example CSV. Copy to C:\Scripts\gab_scripts\Staged-Reboot\msite_waves.csv
                              and replace the names.
   expected_builds.example.csv
                              Example expected-builds file (section 7a).
@@ -117,16 +117,17 @@ required)" with the log line "no Windows Update reboot pending
                              server itself (scheduled task), installs the
                              update from the SCCM distribution point over
                              HTTP and reboots. Section 6c.
-  Update-FromGitHub.ps1      Downloads all files from GitHub into this
-                             folder; keeps your CSVs, settings and *.cred,
-                             old copies to _backup\<time>\ (-WhatIf first).
-                             Behind a proxy: -Proxy http://<proxy>:<port>
+  ..\Update-FromGitHub.ps1   In the folder above: downloads all of
+                             gab_scripts from GitHub; keeps your CSVs,
+                             settings and *.cred, old copies to
+                             _backup\<time>\ (-WhatIf first). Behind a
+                             proxy: -Proxy http://<proxy>:<port>
                              (-ProxyCredential DOMAIN\user if it wants
                              another account than yours).
   readme.txt                 This file.
 
 Full built-in help:
-  Get-Help C:\Scripts\stage-reboot\Staged-Reboot.ps1 -Full
+  Get-Help C:\Scripts\gab_scripts\Staged-Reboot\Staged-Reboot.ps1 -Full
 
 
 ------------------------------------------------------------------------------
@@ -202,8 +203,8 @@ SQL with another domain account (-SqlCredential / -SqlCredentialFile)
     .\Invoke-TestPlan.ps1 -CsvPath .\mdev_waves.csv -SqlCredential DOMAIN\sqluser
   Scheduled runs (-Force): save the credential once, logged on as the
   account that runs the task, on the same host:
-    Get-Credential DOMAIN\sqluser | Export-Clixml C:\Scripts\stage-reboot\sql.cred
-  then run with -SqlCredentialFile C:\Scripts\stage-reboot\sql.cred
+    Get-Credential DOMAIN\sqluser | Export-Clixml C:\Scripts\gab_scripts\Staged-Reboot\sql.cred
+  then run with -SqlCredentialFile C:\Scripts\gab_scripts\Staged-Reboot\sql.cred
   Password security:
   * The file is encrypted with Windows DPAPI: only that Windows user on
     that computer can decrypt it. A copy on another PC is useless.
@@ -342,7 +343,7 @@ the top shows every wave in run order with its servers.
                                  and the domain is not masked (WARN).
   -OutputDir <folder>            Where run folders and zips go. Default:
                                  the logs folder next to the script
-                                 (C:\Scripts\stage-reboot\logs)
+                                 (C:\Scripts\gab_scripts\Staged-Reboot\logs)
   -F5FoldersFile <file>          The IsAlive folders (section 6f), one per
                                  line, e.g. CRM\CRM. Required when the CSV
                                  has an F5_Drain wave.
@@ -426,27 +427,27 @@ Open PowerShell as administrator on the admin host.
 1) Dry run - ALWAYS FIRST. Changes nothing. Shows the plan, checks every
    server, reads SQL/cluster state and logs which AG would fail over where.
 
-     C:\Scripts\stage-reboot\Staged-Reboot.ps1 -CsvPath C:\Scripts\stage-reboot\msite_waves.csv
+     C:\Scripts\gab_scripts\Staged-Reboot\Staged-Reboot.ps1 -CsvPath C:\Scripts\gab_scripts\Staged-Reboot\msite_waves.csv
 
    To see the plan as if every server needed a reboot, add -RebootAll.
 
 2) Live run, only servers with a pending reboot. Asks you to type REBOOT:
 
-     C:\Scripts\stage-reboot\Staged-Reboot.ps1 -CsvPath C:\Scripts\stage-reboot\msite_waves.csv -Live
+     C:\Scripts\gab_scripts\Staged-Reboot\Staged-Reboot.ps1 -CsvPath C:\Scripts\gab_scripts\Staged-Reboot\msite_waves.csv -Live
 
 3) Live run, every server in the CSV:
 
-     C:\Scripts\stage-reboot\Staged-Reboot.ps1 -CsvPath C:\Scripts\stage-reboot\msite_waves.csv -Live -RebootAll
+     C:\Scripts\gab_scripts\Staged-Reboot\Staged-Reboot.ps1 -CsvPath C:\Scripts\gab_scripts\Staged-Reboot\msite_waves.csv -Live -RebootAll
 
 4) Live run with this month's expected builds (recommended every month).
    The -ExpectedBuildsPath below is optional when the file is
-   C:\Scripts\stage-reboot\expected_builds.csv - it is picked up by itself:
+   C:\Scripts\gab_scripts\Staged-Reboot\expected_builds.csv - it is picked up by itself:
 
-     C:\Scripts\stage-reboot\Staged-Reboot.ps1 -CsvPath C:\Scripts\stage-reboot\msite_waves.csv -Live -ExpectedBuildsPath C:\Scripts\stage-reboot\expected_builds.csv
+     C:\Scripts\gab_scripts\Staged-Reboot\Staged-Reboot.ps1 -CsvPath C:\Scripts\gab_scripts\Staged-Reboot\msite_waves.csv -Live -ExpectedBuildsPath C:\Scripts\gab_scripts\Staged-Reboot\expected_builds.csv
 
 5) Unattended (scheduled task). No prompt:
 
-     powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\Scripts\stage-reboot\Staged-Reboot.ps1 -CsvPath C:\Scripts\stage-reboot\msite_waves.csv -Live -Force -ExpectedBuildsPath C:\Scripts\stage-reboot\expected_builds.csv
+     powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\Scripts\gab_scripts\Staged-Reboot\Staged-Reboot.ps1 -CsvPath C:\Scripts\gab_scripts\Staged-Reboot\msite_waves.csv -Live -Force -ExpectedBuildsPath C:\Scripts\gab_scripts\Staged-Reboot\expected_builds.csv
 
    Run the task as the admin account, "Run whether user is logged on or
    not", "Run with highest privileges". Without -Force an unattended live
@@ -475,10 +476,10 @@ Once per domain (a domain admin), if the domain has no KDS root key yet:
   then wait about 10 hours (replication) before creating the gMSA.
 
 On the admin host (elevated PowerShell, RSAT-AD-PowerShell installed):
-     C:\Scripts\stage-reboot\Install-StagedRebootTask.ps1 -GmsaName gmsa-reboot -CreateGmsa -TaskName 'Staged-Reboot mdev LIVE' -CsvPath C:\Scripts\stage-reboot\mdev_waves.csv -ScriptArguments '-Live -Force -Debug' -WhatIf
+     C:\Scripts\gab_scripts\Staged-Reboot\Install-StagedRebootTask.ps1 -GmsaName gmsa-reboot -CreateGmsa -TaskName 'Staged-Reboot mdev LIVE' -CsvPath C:\Scripts\gab_scripts\Staged-Reboot\mdev_waves.csv -ScriptArguments '-Live -Force -Debug' -WhatIf
   Remove -WhatIf to do it. It creates the gMSA (allowed on this host
   only), installs it, gives it "Log on as a batch job" here, folder rights
-  (Modify on C:\Scripts\stage-reboot\logs) and registers the task (no
+  (Modify on C:\Scripts\gab_scripts\Staged-Reboot\logs) and registers the task (no
   trigger).
   One task per CSV/mode; for more tasks leave out -CreateGmsa.
 
@@ -496,7 +497,7 @@ Rights the gMSA needs on the SERVERS (set by you or the AD/SQL teams):
 
 Start and follow a run:
      Start-ScheduledTask -TaskName 'Staged-Reboot mdev LIVE'
-     Get-ChildItem C:\Scripts\stage-reboot\logs\task_*.log | Sort-Object LastWriteTime | Select-Object -Last 1 | Get-Content -Wait
+     Get-ChildItem C:\Scripts\gab_scripts\Staged-Reboot\logs\task_*.log | Sort-Object LastWriteTime | Select-Object -Last 1 | Get-Content -Wait
      (Get-ScheduledTaskInfo -TaskName 'Staged-Reboot mdev LIVE').LastTaskResult
   The task_*.log transcript has the console output (real names, stays on
   the admin host). LastTaskResult is the exit code (section 10). The task
@@ -519,7 +520,7 @@ How it works
      source folder of the SCCM deployment package that holds the update
      (column "files" in expected_builds.csv). Check them first:
 
-       C:\Scripts\stage-reboot\Update-ExpectedBuilds.ps1 -SiteServer <sccm server> -NoWrite
+       C:\Scripts\gab_scripts\Staged-Reboot\Update-ExpectedBuilds.ps1 -SiteServer <sccm server> -NoWrite
 
      Each version shows "N file(s) for -InstallOnly", or in yellow why
      no files were found (update in no deployment package, no access to
@@ -551,11 +552,11 @@ Run it
   Dry run first (shows which servers would get the install and why the
   others would not):
 
-     C:\Scripts\stage-reboot\Staged-Reboot.ps1 -CsvPath C:\Scripts\stage-reboot\msite_waves.csv -InstallOnly
+     C:\Scripts\gab_scripts\Staged-Reboot\Staged-Reboot.ps1 -CsvPath C:\Scripts\gab_scripts\Staged-Reboot\msite_waves.csv -InstallOnly
 
   Live (asks you to type INSTALL; -Force for a scheduled task):
 
-     C:\Scripts\stage-reboot\Staged-Reboot.ps1 -CsvPath C:\Scripts\stage-reboot\msite_waves.csv -InstallOnly -Live
+     C:\Scripts\gab_scripts\Staged-Reboot\Staged-Reboot.ps1 -CsvPath C:\Scripts\gab_scripts\Staged-Reboot\msite_waves.csv -InstallOnly -Live
 
   SQL_AG and F5 waves are not special here: installing does not touch
   SQL, the cluster or the F5 (only the reboot does). The run lock is
@@ -622,7 +623,7 @@ Needs on each server
     HTTP server, so the simplest place is a folder on that server's web
     site, e.g. (ask the SCCM owner first - it adds a file there):
       New-Item -ItemType Directory \\<sccm server>\C$\inetpub\wwwroot\staged-reboot -Force
-      Copy-Item C:\Scripts\stage-reboot\expected_builds.csv \\<sccm server>\C$\inetpub\wwwroot\staged-reboot\
+      Copy-Item C:\Scripts\gab_scripts\Staged-Reboot\expected_builds.csv \\<sccm server>\C$\inetpub\wwwroot\staged-reboot\
     URL: http://<sccm server>/staged-reboot/expected_builds.csv. Copy it
     again after each Update-ExpectedBuilds.ps1 run (monthly).
 
@@ -802,11 +803,11 @@ Needs
       svc-reboot@vsphere.local, or an AD account) saved once, on the host
       that runs the script, FOR the account that runs it:
         # by hand, as yourself:
-        .\New-CredentialFile.ps1 -Path C:\Scripts\stage-reboot\vcenter.cred -UserName svc-reboot@vsphere.local
+        .\New-CredentialFile.ps1 -Path C:\Scripts\gab_scripts\Staged-Reboot\vcenter.cred -UserName svc-reboot@vsphere.local
         # for a gMSA (scheduled task, or the InfraPortal worker - run it on
         # the portal server, elevated):
-        .\New-CredentialFile.ps1 -Path C:\Scripts\stage-reboot\vcenter.cred -RunAs CORP\gmsa-reboot$
-      then run with -VCenterCredentialFile C:\Scripts\stage-reboot\vcenter.cred
+        .\New-CredentialFile.ps1 -Path C:\Scripts\gab_scripts\Staged-Reboot\vcenter.cred -RunAs CORP\gmsa-reboot$
+      then run with -VCenterCredentialFile C:\Scripts\gab_scripts\Staged-Reboot\vcenter.cred
       (InfraPortal: "vCenter credential file" in the Settings tab, per
       environment or as the default). A gMSA cannot log on to save the
       file itself, so -RunAs hands it to a one-time scheduled task as the
@@ -1084,7 +1085,7 @@ The build is compared with a baseline for that Windows version:
 
   With an expected builds file (recommended)
     The script uses -ExpectedBuildsPath, or else expected_builds.csv in its
-    own folder (C:\Scripts\stage-reboot) when that file exists. The log
+    own folder (C:\Scripts\gab_scripts\Staged-Reboot) when that file exists. The log
     says which file was used. A file older than 35 days gets a WARN line
     (probably last month's - run Update-ExpectedBuilds.ps1).
     You write down, once a month, the build each Windows version must have
@@ -1116,15 +1117,15 @@ The build is compared with a baseline for that Windows version:
     Run it after the month's cumulative updates are deployed in SCCM and
     installed on at least a few servers of each Windows version:
 
-      C:\Scripts\stage-reboot\Update-ExpectedBuilds.ps1 -SiteServer <sccm server> -NoWrite
-      C:\Scripts\stage-reboot\Update-ExpectedBuilds.ps1 -SiteServer <sccm server>
+      C:\Scripts\gab_scripts\Staged-Reboot\Update-ExpectedBuilds.ps1 -SiteServer <sccm server> -NoWrite
+      C:\Scripts\gab_scripts\Staged-Reboot\Update-ExpectedBuilds.ps1 -SiteServer <sccm server>
 
     With SiteServer = '<sccm server>' in Staged-Reboot.settings.psd1,
     -SiteServer can be left out (-SiteServer still wins when given).
     Invoke-TestPlan.ps1 uses it too for test D1.
     Without -OutputPath it writes expected_builds.csv next to itself, the
     file Staged-Reboot.ps1 in the same folder reads (1.11.1; before, it
-    wrote a fixed C:\Scripts\stage-reboot\expected_builds.csv, so with the
+    wrote a fixed C:\Scripts\gab_scripts\Staged-Reboot\expected_builds.csv, so with the
     scripts in another folder the run never saw the new lines).
     ExpectedBuildsPath = '<file>' in the same settings file moves the file:
     Update-ExpectedBuilds.ps1 writes it there (when -OutputPath is left
@@ -1307,7 +1308,7 @@ StagedReboot_2026-12-03_171149_DRYRUN_mdev_waves:
  HTML report shows the result, the counters, what needs attention, one table per wave in run order (build before/after, build check, boot, pending reboot after, F5/SQL notes). Rows that need attention red, verified reboots green. It needs no internet and no scripts.
  console shows INFO/WARN/ERROR only, with the time (no date) and long broken up: the first part of a message on the main line, the fields on indented lines that fit the window. run.log keeps one per event with date and milliseconds.
 
-  C:\Scripts\stage-reboot\logs\StagedReboot_<RunId>_<Mode>_<Csv>\
+  C:\Scripts\gab_scripts\Staged-Reboot\logs\StagedReboot_<RunId>_<Mode>_<Csv>\
     LOCAL_ONLY_real_names\          REAL NAMES - keep it on this host
       Reboot_Summary_Report.html    READABLE REPORT - opened in the default
                                     browser at the end of an interactive run
@@ -1320,7 +1321,7 @@ StagedReboot_2026-12-03_171149_DRYRUN_mdev_waves:
       summary_report.csv            the report, sanitized
       summary_report.html           the readable report, sanitized (aliases)
       sanitizer_check.txt           result of the leak check
-  C:\Scripts\stage-reboot\logs\StagedReboot_<RunId>_<Mode>_<Csv>_debug_bundle.zip
+  C:\Scripts\gab_scripts\Staged-Reboot\logs\StagedReboot_<RunId>_<Mode>_<Csv>_debug_bundle.zip
                                     debug_bundle zipped (only if clean)
 
 What to bring back for analysis: the _debug_bundle.zip. Nothing else.
@@ -1573,7 +1574,7 @@ Server "Skipped (SCCM busy)" or "Deferred (SCCM busy)"
   Update-ExpectedBuilds.ps1 1.11.1: without -OutputPath (and no
          ExpectedBuildsPath in the settings file) it writes
          expected_builds.csv next to the script - where Staged-Reboot.ps1
-         reads it - instead of a fixed C:\Scripts\stage-reboot\ path.
+         reads it - instead of a fixed C:\Scripts\gab_scripts\Staged-Reboot\ path.
   Get-SccmClientStatus.ps1 1.2.0: with -Kb, the update's content: its
          deployment package, its folder in the package source and its
          state on each distribution point (sccm_content_check.csv).
@@ -1627,7 +1628,7 @@ Server "Skipped (SCCM busy)" or "Deferred (SCCM busy)"
          tests\Invoke-Tests.ps1 -Only Short: unit tests plus a few full-run
          sections, about a minute (All takes about 6).
   2.26.1 Run folders, zips and task transcripts go to the logs folder next
-         to the script (C:\Scripts\stage-reboot\logs) instead of the
+         to the script (C:\Scripts\gab_scripts\Staged-Reboot\logs) instead of the
          script folder itself; -OutputDir still overrides it. Also the
          default of Install-StagedRebootTask.ps1 (the gMSA gets Modify on
          that logs folder) and Invoke-TestPlan.ps1 1.1.4 (TestPlan_*).

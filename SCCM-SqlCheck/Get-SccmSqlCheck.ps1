@@ -9,6 +9,7 @@
     SSPI, certificate, encryption and error lines of its ERRORLOG. Last, it
     connects with the drivers the site uses (ODBC 18, MSOLEDBSQL 19), with and
     without certificate validation, and shows the certificate SQL Server loaded.
+    It also lists the installed SQL Server drivers with their install dates.
     Changes nothing, except with -AsSystem (see that parameter).
     The connection uses your account and the .NET SqlClient, while the site
     connects with its own account and driver: "Connected OK" does not rule out
@@ -45,7 +46,7 @@ param(
     [string]$SmtpServer
 )
 
-$ScriptVersion = '1.4.0'
+$ScriptVersion = '1.5.0'
 $mailDebug = [bool]$PSBoundParameters['Debug']
 $DebugPreference = 'SilentlyContinue'
 $report = New-Object System.Collections.Generic.List[string]
@@ -225,6 +226,17 @@ if ($sqlHost -eq $env:COMPUTERNAME) {
     }
 } else {
     Out-Report "SQL ERRORLOG: not read, SQL Server is on $sqlHost. Check it there."
+}
+
+# A driver installed or updated just before the failures started is a suspect
+Out-Report ''
+Out-Report 'Installed SQL Server drivers (install date yyyyMMdd):'
+$drivers = Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
+    Where-Object { $_.DisplayName -match 'ODBC Driver.*SQL Server|OLE DB Driver.*SQL Server|SQL Server.*Native Client' } |
+    Sort-Object -Property DisplayName
+if (-not $drivers) { Out-Report '  none found' }
+foreach ($driver in $drivers) {
+    Out-Report "  $($driver.DisplayName) | $($driver.DisplayVersion) | installed $($driver.InstallDate)"
 }
 
 # The site's drivers check the SQL certificate; SqlClient above did not

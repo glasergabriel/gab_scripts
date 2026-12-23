@@ -39,6 +39,7 @@ apply to them. Not every older script follows rule 2 yet.
 | [VS2026-Professional-Deploy](VS2026-Professional-Deploy/) | Installs or updates Visual Studio 2026 Professional quietly from a network layout (PDQ Deploy), with pre-flight checks and a log bundle on failure. `-CheckOnly` changes nothing. |
 | [SCCM-SqlCheck](SCCM-SqlCheck/) | Read-only check of a Configuration Manager site server's SQL connection: registry settings, SQL and SMS services, one connection attempt. |
 | [SCCM-LogAudit](SCCM-LogAudit/) | Read-only health check of a Configuration Manager site server from its logs: services, errors per log with the most frequent messages, inbox backlog. |
+| [SmartcardLogon-Timing](SmartcardLogon-Timing/) | Read-only timing of recent logons on a PC with a slow smartcard logon: authentication, profile, Group Policy, scripts, Winlogon subscribers, certificate checks, and the certificate's revocation URLs. |
 
 ## Get or update the scripts on a computer
 

@@ -1,0 +1,10 @@
+servername,wave,sqlinstance
+app-01,Wave1_App,
+app-02,Wave1_App,
+app-03,Wave1_App,
+web-01,Wave2_F5_Drain,
+web-02,Wave2_F5_Drain,
+sql-01,Wave3_SQL_AG,
+sql-02,Wave3_SQL_AG,sql-02\PROD
+file-01,Wave4_Infra,
+10.20.30.40,Wave4_Infra,

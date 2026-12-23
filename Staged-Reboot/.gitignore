@@ -1,0 +1,13 @@
+# Plain-text copies made for emailing - same content as the real files
+email_txt/
+
+# Real wave lists and run output - keep server names out of the repo
+msite_waves.csv
+expected_builds.csv
+Logs/
+*.zip
+
+# Saved SQL credentials (DPAPI encrypted, but never commit them)
+*.cred
+# Local settings (real AD domain) - never commit
+Staged-Reboot.settings.psd1

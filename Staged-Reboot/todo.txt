@@ -1,0 +1,436 @@
+==============================================================================
+ TODO - open tasks, started after the dry runs of 2026-12-03
+ (Staged-Reboot 2.13.0, Update-ExpectedBuilds 1.6.0)
+ Last updated 2026-12-16 (Staged-Reboot 2.23.0, Update-ExpectedBuilds
+ 1.10.0): InfraPortal UI (tasks 12, 13), first live SQL_AG run (14),
+ power cycle for VMware changes (15), reboot wait (16).
+==============================================================================
+Server names below are the aliases from the debug log (SRV-xx). The real
+names are in the local report of that run:
+  <run folder>\LOCAL_ONLY_real_names\Reboot_Summary_Report.csv  (column Alias)
+Replace SERVER / SERVER.FQDN in the commands with the real name.
+
+
+------------------------------------------------------------------------------
+1. mdev: PowerShell remoting (WinRM) fails with Kerberos       [DONE 2.6.1]
+------------------------------------------------------------------------------
+The 13 mdev servers that have Remote Registry disabled all fail WinRM with
+"Kerberos authentication: Cannot find the computer SRV-xx" (about 15 ms).
+SMB still works because it falls back to NTLM; WinRM does not.
+Affected (mdev run): SRV-01, 07, 12, 14, 15, 16, 18, 21, 24, 25, 26, 34, 37.
+mdev IS trusted by the admin host's domain. A trust that works for SMB
+but not for Kerberos is typically an EXTERNAL trust (or a forest trust
+without name suffix routing for the mdev suffix): the admin host's KDC
+cannot find the mdev computer's SPN, so Kerberos fails. SMB and the event
+log still work because they fall back to NTLM over the trust. WinRM does
+not fall back to NTLM unless the target is in the client's TrustedHosts.
+
+  [ ] Trust type (on the admin host). "FOREST_TRANSITIVE" = forest trust;
+      without it = external trust:
+        nltest /domain_trusts /v
+  [ ] Confirm Kerberos is the problem (error 0x7 = principal unknown):
+        klist get WSMAN/SERVER.FQDN
+  [ ] Check -DomainSuffix is the servers' real AD DNS domain (not an alias)
+  TRIED (2.5.0): the script tried to add "*<DomainSuffix>" to the admin
+  host's WinRM TrustedHosts, but the 2.5.0 dry run showed Group Policy
+  controls that list ("controlled by policies"), so it cannot be changed.
+  7 of the 13 were still handled through the WinSxS marker files; 6 stay
+  "reboot state unknown": SRV-12, 16, 21, 24, 34, 37.
+  NEW (2.6.0): third fallback, WMI over DCOM (no TrustedHosts needed,
+  NTLM fallback like SMB). The event log over RPC already works on these
+  servers, so RPC is open at least for that.
+  [x] 2.6.1 dry run (36 servers): all 12 servers without Remote Registry
+      read through WMI, 0 "reboot state unknown". Kept below for reference.
+  [ ] If WMI fails too: send the debug log (wmi_error field). Test by hand:
+        Get-CimInstance Win32_OperatingSystem -CimSession (New-CimSession SERVER.FQDN -SessionOption (New-CimSessionOption -Protocol Dcom))
+      If the target firewall blocks it: enable the rule group
+      "Windows Management Instrumentation (WMI)" for the admin host, OR
+      ask the GPO owner to add *.MDEV.SUFFIX to the policy
+      Computer Configuration > Administrative Templates > Windows
+      Components > Windows Remote Management > WinRM Client > Trusted Hosts
+      (for the admin host only)
+
+  Options that were considered:
+      a) Admin host only: allow NTLM for mdev in WinRM TrustedHosts
+         (trade-off: the server is not mutually authenticated):
+           Get-Item WSMan:\localhost\Client\TrustedHosts
+           Set-Item WSMan:\localhost\Client\TrustedHosts -Value '*.MDEV.SUFFIX' -Concatenate -Force
+         then test:
+           Invoke-Command -ComputerName SERVER.FQDN -ScriptBlock { hostname }
+      b) Run the mdev waves from a machine that is a member of the mdev
+         domain (copy the scripts, mdev_waves.csv and expected_builds.csv
+         there; install RSAT-Clustering-PowerShell there for SQL_AG waves)
+      c) Neither: rely on the script's fallback. Build is then read
+         from ntoskrnl.exe, pending reboot only from the WinSxS marker
+         files - servers without a marker stay
+         "reboot state unknown" unless -RebootAll is used
+
+
+------------------------------------------------------------------------------
+2. Windows 11 client in the mdev waves                          [MEDIUM]
+------------------------------------------------------------------------------
+The 2.6.1 run read one target (SRV-15 in that run) through WMI as
+"Windows 10 Enterprise (24H2)", build 26100.9974 = a Windows 11 24H2
+CLIENT, not a server. 2.6.0 and older compared it with the Server 2025
+baseline (26100.33822) and called it BEHIND. 2.6.2 keeps client and
+server apart: now it shows "NO BASELINE (build 26100 client ...)".
+(The old servicing-package task is dropped: WMI reads the real build,
+and the ntoskrnl value 26100.9974 of this machine was right after all.)
+
+  DECIDED: it does not belong in the waves - remove it from mdev_waves.csv.
+  [ ] On the admin host (looks up the real name in that run's alias map,
+      keeps mdev_waves.csv.bak, removes exactly one line):
+        $Run  = 'C:\Scripts\stage-reboot\StagedReboot_2026-12-03_173841_DRYRUN_mdev_waves'
+        $Real = ((Import-Csv "$Run\LOCAL_ONLY_real_names\alias_map.csv" | Where-Object Alias -eq 'SRV-15').RealName -split '\.')[0]
+        $Csv  = 'C:\Scripts\stage-reboot\mdev_waves.csv'
+        $All  = Get-Content $Csv
+        $Keep = $All | Where-Object { $_ -notmatch "^\s*""?$([regex]::Escape($Real))(\.[^,]*)?""?\s*," }
+        if ($Real -and ($All.Count - $Keep.Count) -eq 1) { Copy-Item $Csv "$Csv.bak"; Set-Content $Csv $Keep -Encoding Ascii; "Removed $Real" } else { "Not changed: $($All.Count - $Keep.Count) matching lines for '$Real'" }
+  [ ] Next dry run: 35 servers, and no Windows 11 / NO BASELINE line
+
+------------------------------------------------------------------------------
+3. SQL AG nodes not reachable (mdev SRV-02, SRV-06)            [HIGH before LIVE]
+------------------------------------------------------------------------------
+The SQL connection over TCP timed out (11 s), then fell back to named
+pipes and got "Access is denied". Still the same in the 2.5.0 and 2.6.1 runs.
+SRV-06 also: cluster node "Unknown (There are no more endpoints available
+from the endpoint mapper)" - RPC to its cluster service is blocked.
+
+  [ ] Test-NetConnection SERVER -Port 1433
+  [ ] If SQL listens on another port: note it (the CSV sqlinstance column
+      may need it)
+  NEW (2.8.0): if the SQL rights are on another domain account, run with
+      -SqlCredential DOMAIN\sqluser (or -SqlCredentialFile, see readme).
+      This does not fix the 11 s TCP timeout - that is the network/port.
+  [ ] Grant the run account (or the -SqlCredential account) on EVERY replica (see readme, SQL permissions):
+        GRANT VIEW SERVER STATE   TO [DOMAIN\account];
+        GRANT VIEW ANY DEFINITION TO [DOMAIN\account];
+        GRANT ALTER ANY AVAILABILITY GROUP TO [DOMAIN\account];
+
+  LIVE run 2026-12-06_215204 (2.8.1, -SqlCredential). Aliases of THAT run:
+  SRV-03 = SQL_AG node, SRV-10 = the other node of the same cluster,
+  SRV-07 = SQL_AG node whose cluster RPC is blocked.
+    - TCP to SQL on SRV-03 again did not answer (10.5 s), then the
+      named-pipes fallback (SMB) rejected the -SqlCredential account with
+      "user name or password is incorrect" (Win32 1326). The admin host's
+      own check of the password gave the same 1326. So: either the
+      password/name is wrong, or the account's domain cannot be used from
+      here (trust direction). The run correctly stopped at SRV-03.
+  [ ] Test the account once, by hand (one try = one bad-password count):
+        net use \\SERVER.FQDN\IPC$ /user:DOMAIN\sqluser *
+        net use \\SERVER.FQDN\IPC$ /delete
+      "The command completed successfully" = name and password are right.
+      Error 1326 = wrong name/password, or the domain is not trusted here.
+  [ ] Test-NetConnection SERVER.FQDN -Port 1433   (still the main problem)
+  [ ] CSV: SRV-10 (that run) is in wave "Wave2B_SQL" but is a node of
+      SRV-03's cluster. The wave name must contain SQL_AG, otherwise it is
+      rebooted as a normal server (no AG failover, no pause). Move it to
+      Wave3A_SQL_AG (same wave as SRV-03). Since 2.11.0 it is skipped (not
+      rebooted) until then; 2.9.0-2.10.0 stopped the whole LIVE run.
+  [ ] SRV-10 was shut down remotely at 21:33 from the run account (before
+      this run, reason "Hot fix") and only went down at 21:54 - the cluster
+      drain held it 21 minutes. Check what sent it (an earlier run? by hand?)
+      and that its AG replicas are healthy now.
+  [ ] Wave2A_SQL (SRV-09): if that server is in a SQL cluster too, rename
+      its wave to contain SQL_AG.
+
+  PRE LIVE run 2026-12-06_222214 (2.9.0, no -SqlCredential). Aliases of
+  THAT run: SQL_AG nodes SRV-20, SRV-22, SRV-23.
+    - Same picture as mdev: TCP to SQL did not answer (10 s) on all three,
+      then the named-pipes fallback got "Access is denied". The run aborted
+      at SRV-22 (first SQL_AG wave); Wave2..4 were not reached, so 11
+      servers with a pending reboot were NOT rebooted. Since 2.10.0 the
+      SQL_AG nodes are skipped instead and the other waves run.
+    - TCP 1433 fails from the admin host in BOTH environments: most likely
+      a firewall between the admin host and the SQL servers, or SQL on
+      another port. Check from the admin host:
+        Test-NetConnection SERVER.FQDN -Port 1433
+      If SQL uses another port, put it in the CSV sqlinstance column as
+      SERVER.FQDN,PORT (or SERVER.FQDN\INSTANCE when the SQL Browser,
+      UDP 1434, is reachable).
+  [ ] SRV-08 and SRV-18 (PRE run) rebooted at about 21:45 but are still on
+      the old build with no update waiting: the November CU did not
+      install there - check SCCM (same as task 5).
+  [ ] Many servers in BOTH environments booted 21:43-21:48 on 2026-12-06,
+      before any script run: probably an SCCM maintenance window. Make
+      sure it does not overlap the staged reboot runs.
+
+  PRE LIVE run 2026-12-06_224833 (2.10.0, no -SqlCredential). Aliases of
+  THAT run: SQL_AG nodes SRV-20, SRV-22, SRV-23.
+    - The run completed: 9 servers rebooted and verified, 13 had no
+      pending reboot, the 3 SQL_AG nodes were skipped (not rebooted, still
+      need a reboot). Same SQL error on all three: TCP did not answer in
+      10 s, then the named-pipes fallback got "Access is denied".
+      Since 2.12.0 the port check fails in 3 s and there is no SMB
+      fallback any more.
+  [ ] The admin host ran 2.10.0: copy 2.12.0 there.
+  [ ] The admin host has no Staged-Reboot.settings.psd1 (WARN at start,
+      domain not masked in the debug bundle). The sanitizer check was
+      CLEAN this time, but create the file before the next run.
+  [ ] Open TCP 1433 from the admin host to SRV-20, SRV-22, SRV-23 (or give
+      the real port in the CSV), then reboot those three with a new run.
+  [ ] SRV-08 and SRV-18 still BEHIND (no update waiting) - see above.
+
+
+------------------------------------------------------------------------------
+4. Failover Clustering module on the admin host                [HIGH before LIVE]
+------------------------------------------------------------------------------
+DONE on the admin host of the mdev run (2.5.0 log: module loaded, v2.0).
+Needed on EVERY admin host that runs SQL_AG waves.
+
+  [x] Install-WindowsFeature RSAT-Clustering-PowerShell (mdev admin host)
+  [ ] Same on any other admin host that runs SQL_AG waves
+
+
+------------------------------------------------------------------------------
+5. November update not installed (msite run)                   [MEDIUM]
+------------------------------------------------------------------------------
+msite SRV-01..SRV-04 are behind the expected build and have no Windows
+Update reboot flag (only PendingFileRenameOperations). A reboot will not
+bring them up to date.
+
+  [ ] Check in SCCM why the November cumulative update is not installed on
+      them (deployment, collection, maintenance window, client errors)
+  Same on PRE (2026-12-08): SRV-08 and SRV-18 BEHIND with SCCM "no missing
+  updates" = the update is not deployed to them. Since 2.16.0 -InstallOnly
+  installs it on such servers (see 10). Adding them to the deployment's
+  collection is still the lasting fix.
+
+
+------------------------------------------------------------------------------
+6. Windows Server 2016 baseline                                [MEDIUM]
+------------------------------------------------------------------------------
+SCCM has 6 cumulative updates for Server 2016 but none is deployed, so
+expected_builds.csv has no 2016 line. 2016 servers in a wave get
+NO BASELINE (ATTENTION REQUIRED).
+
+  [ ] No 2016 servers in the waves: nothing to do
+  [ ] 2016 patched another way: run
+        .\Update-ExpectedBuilds.ps1 -SiteServer <sccm> -IncludeNotDeployed
+  [ ] 2016 not patched this month: leave it, NO BASELINE is the right flag
+
+
+------------------------------------------------------------------------------
+7. Before the first LIVE run                                   [BEFORE LIVE]
+------------------------------------------------------------------------------
+  [ ] Tasks 1, 3 and 4 done, dry run shows no "reboot state unknown"
+  [ ] Run Update-ExpectedBuilds.ps1 after Patch Tuesday deployments
+  [ ] First live run on a small, non-critical wave:
+        .\Staged-Reboot.ps1 -CsvPath <small test csv> -Live
+  [ ] Check the summary, the report CSV and the debug bundle
+
+
+------------------------------------------------------------------------------
+8. TrueNAS NFS delete auditing (separate project, paused)      [LATER]
+------------------------------------------------------------------------------
+Goal: find out WHO deletes files over NFS (client IP + uid, file, time).
+  [ ] Decide: A = kernel probe on the NFS delete function only, or
+              A + C = also compare ZFS snapshots as a backup check
+  [ ] On the NAS shell, check the kernel supports the probe:
+        ls /sys/kernel/tracing/kprobe_events
+        grep -w nfsd_unlink /proc/kallsyms
+        ls /sys/kernel/btf/nfsd
+
+
+------------------------------------------------------------------------------
+9. Set up the 2.13.0 features on each admin host                [BEFORE LIVE]
+------------------------------------------------------------------------------
+  [ ] -Debug mail: in Staged-Reboot.settings.psd1 on the admin host add
+        MailSmtpServer = '<internal relay>'
+        MailFrom       = 'staged-reboot@<your domain>'
+        MailTo         = '<your address>'
+      Test with a dry run: .\Staged-Reboot.ps1 -CsvPath <csv> -Debug
+  [ ] gMSA (readme 6a):
+      [ ] KDS root key in the domain (Get-KdsRootKey; if empty, a domain
+          admin runs Add-KdsRootKey -EffectiveImmediately, wait ~10 h)
+      [ ] Install-WindowsFeature RSAT-AD-PowerShell on the admin host
+      [ ] Install-StagedRebootTask.ps1 ... -WhatIf, then without -WhatIf
+          (on the InfraPortal host: Install-WinUpdateWorker.ps1 instead,
+          never both - see task 12)
+      [ ] gMSA in the AD group that is local admin on the servers
+      [ ] SQL logins + GRANTs for the gMSA on every replica
+      [ ] First run of the task as a DRY RUN (-ScriptArguments '-Debug')
+  [ ] Copy 2.13.0 to BOTH admin hosts (PRE still ran 2.10.0).
+
+
+------------------------------------------------------------------------------
+10. Servers without (working) SCCM: install the update  [BUILT 2.14.0 - TRY IT]
+------------------------------------------------------------------------------
+Decided 2026-12-07: files from SCCM (deployment package source), servers
+with no SCCM client or SCCM state Error, separate run (-InstallOnly, no
+reboots; the normal run reboots them later). See readme.txt section 6b.
+Decided 2026-12-08 (2.16.0): also servers that are behind while SCCM lists
+no missing update (not deployed to them).
+  [ ] Copy Update-ExpectedBuilds.ps1 1.7.0 to every admin host, then:
+        Update-ExpectedBuilds.ps1 -SiteServer <sccm server> -NoWrite -Verbose
+      Each version should show "N file(s) for -InstallOnly". If yellow:
+      the reason is printed (update not in a deployment package, no read
+      access to the package source share, ...). Send me the output if the
+      folder layout <package source>\<ContentUniqueID>\<file> is wrong.
+  [ ] Write the file (without -NoWrite) and do an -InstallOnly DRY RUN:
+        Staged-Reboot.ps1 -CsvPath ... -InstallOnly
+      Check that only the expected servers show "DryRun (would install)".
+  [ ] First live -InstallOnly on ONE non-critical server (a CSV with only
+      that server), then check C:\Windows\Temp\StagedReboot-Install\<KB>\
+      dism.txt on it and the Action in the report.
+  [ ] Then the normal reboot run for that server; the build check should
+      show OK.
+
+
+------------------------------------------------------------------------------
+11. App check + pre-flight (2.15.0)                              [BEFORE LIVE]
+------------------------------------------------------------------------------
+  [ ] Add the optional columns services / checkurl to the waves CSVs where
+      a server has its own app service or a health URL (readme section 4).
+      F5_Drain servers check W3SVC by default - nothing to add for that.
+  [ ] Day before each live run: dry run = pre-flight. Exit code 3 with
+      "!! Pre-flight ..." lines = something to fix first (firewall, health
+      file, app). Check the AppBefore column: every checked server "OK".
+  [ ] First live run with F5 waves: watch the [App] lines after each node.
+
+
+------------------------------------------------------------------------------
+12. First test of the InfraPortal UI (2026-12-14)               [NEXT]
+------------------------------------------------------------------------------
+The portal's Windows Update app runs these scripts as a gMSA (readme 6d).
+Steps: test-plan.txt part I.
+  [ ] Deploy the portal from main; the sidebar shows the new version
+  [ ] Install-WinUpdateWorker.ps1 with the gMSA; page shows "Worker online"
+  [ ] gMSA rights: local admin on the test servers (AD group via GPO,
+      NOT Domain Admins), SQL logins + GRANTs, read-only in SCCM
+  [ ] Settings; SQL credential file empty when the gMSA has SQL logins
+  [ ] Small plan (1-2 non-critical servers): dry run, then LIVE
+  [ ] History tab + debug bundle (aliases only)
+  [ ] Note every step that failed because of a missing gMSA right:
+      that decides what task 13 checks
+
+
+------------------------------------------------------------------------------
+13. Pre-flight check in the portal                    [AFTER TASK 12]
+------------------------------------------------------------------------------
+Decided 2026-12-13: after task 12, plan a "Pre-flight check" run in the
+portal that runs Invoke-TestPlan.ps1 through the worker, so it runs as
+the gMSA (the only easy way to prove the gMSA's real rights).
+  [ ] Invoke-TestPlan reads Staged-Reboot.settings.psd1, the portal passes
+      settings as parameters: decide how it gets them (change it HERE
+      first, then copy to the portal)
+  [ ] tests\ is not deployed with the portal: run with -SkipUnitTests -NoMail
+  [ ] A1 warns about files the portal does not deploy (Install-
+      StagedRebootTask.ps1, Update-FromGitHub.ps1, todo.txt, the example
+      settings file): expected there - decide whether A1 skips them
+  Not planned (decided): SCCM tuning options in the UI (only if the
+  defaults fail), Invoke-LocalUpdate.ps1 in the UI, -LogLevel.
+
+
+------------------------------------------------------------------------------
+14. After the first live SQL_AG run (2026-12-13, mdev test cluster)  [OPEN]
+------------------------------------------------------------------------------
+Run 2026-12-13_162801 (2.18.2, by hand on the admin host): both nodes
+rebooted and verified, AG-01 failed over in 10 s and was HEALTHY after
+each node. Fixed in 2.19.0: the hang on the drain (offline quorum witness
+= Failed 'Cluster Group') and the console "Select" freeze.
+  [ ] Both nodes are still on 26100.33822 (BEHIND): the pending reboot was
+      not the December CU, and SCCM lists no missing update - the CU is
+      not deployed to their collection. Deploy it (or -InstallOnly), then
+      reboot again: the build check should show OK.
+  [ ] Expected 2025 build: 26100.34034 is right (Update-ExpectedBuilds on
+      the SCCM server, 2026-12-14, from the KB5143580 title); 34029 is only
+      the servicing stack file (SSU-26100.34029). Refresh the portal's
+      file with a Builds run.
+  [ ] 2016 / 2022: KB5143581 / KB5143584 (2026-12-10) are on no server yet,
+      so 1.8.1 dropped both lines (MISSING). Since 1.9.0 the old line is
+      kept; since 1.10.0 the build is read from the update file (DISM on
+      the 2016 file: Package_for_RollupFix 14393.9784.1.1; the 2022 file
+      is combined - KB .cab + SSU-20348.6004 inside). Run 1.10.0 on the
+      SCCM server: 2016 and 2022 should come out green, "build from the
+      update file", 2016 = 14393.9784.
+  [ ] AG-01 is primary on the former secondary now (2.18.2 had no fail
+      back). Since 2.20.0 the run fails every AG it moved back at the end;
+      this time fail it back by hand (ALTER AVAILABILITY GROUP ... FAILOVER
+      on the original node) if wanted.
+  [ ] Database names are not masked in the sanitized log (health gate
+      JSON). Decide whether the sanitizer should alias them.
+  [ ] Next live SQL_AG run on 2.20.0: check the new "Drain check" lines,
+      that the cluster gate line says "no role Failed", and that "=== SQL
+      fail back" at the end of Stage 2 puts every AG back on the node it
+      was primary on (FailBack column of that node).
+  [x] 2.20.0 checked live (PRE, 2026-12-14 16:47): AG failed over, node
+      rebooted to 34034, AG failed back in 7 s (HEALTHY after 84 s).
+  [ ] PRE cluster: after the first node's reboot 'Cluster Group' was
+      Failed on SRV-03 (quorum witness offline again), so SRV-03 and
+      SRV-01 were skipped. Check the witness share from SRV-03
+      (Get-ClusterQuorum; Get-ClusterResource; the share path) - it
+      may only fail when SRV-03 owns 'Cluster Group'.
+  [ ] SCCM: KB5143580 WaitInstall behind Edge 159 downloads that stay
+      "Downloading" (PRE SRV-03, mdev both nodes). Check the Edge
+      content (CAS.log, DataTransferService.log). Since 2.21.0 the run
+      says "KBx WaitInstall in SCCM (not installed yet)" + ATTENTION
+      instead of "reboot pending" / -InstallOnly SUCCESS.
+
+
+------------------------------------------------------------------------------
+15. Power cycle instead of reboot (VMware, 2.22.0)                  [NEW]
+------------------------------------------------------------------------------
+For VM hardware compatibility, Broadcom KB 423893 and EVC changes.
+  [ ] PowerCLI for Windows PowerShell 5.1 on the admin host (AllUsers)
+  [ ] vCenter: AD sign-in + power on/off role for the admins and the gMSA
+  [ ] test-plan J1-J4
+
+
+------------------------------------------------------------------------------
+16. Reboot wait: stalled checks, confirmed too early (2.23.0)       [NEW]
+------------------------------------------------------------------------------
+Live run 2026-12-16 (msite_waves.back, 20 servers, 1 h 36 min): every
+server restarted twice. SRV-07, 09, 10, 11 and 19 took ~14 min each (a
+check hung 11-12 min at the second restart); SRV-06, 08 and 14-18 and 20
+were confirmed on the first boot, seconds before the second restart.
+  [ ] next live run with 2.23.0 and -Debug: test-plan F5
+  [ ] from its poll.timeout lines: which step hung (net use or the event
+      log) - if always the same, look at a shorter limit for that call
+
+
+------------------------------------------------------------------------------
+17. F5 drain over IsAlive folders (2.24.0)                          [NEW]
+------------------------------------------------------------------------------
+The engine now drains like the team's Safe-INSTALLER script (readme 6f):
+IsAlive.aspx -> IsAliveFalse.aspx in every listed folder, warm-up over
+WinRM before the restore. health.txt mode removed.
+  [ ] test-plan F6 (dry run, one server, the real TargetFolders.txt)
+  [ ] test-plan F7 (dry run with Urls.txt, the ports and the WakeUp exe)
+  [ ] test-plan F8 (first live F5 wave, someone watching the F5)
+
+
+------------------------------------------------------------------------------
+18. Secure Boot Platform Key: power cycle + restart (2.25.0)        [NEW]
+------------------------------------------------------------------------------
+Broadcom KB 423893 alarm on the Windows VMs with Secure Boot + vTPM:
+-PowerCycleThenRestart does power cycle + one restart in one run; BitLocker
+status is read and reported (readme 6e).
+  [ ] test-plan J5 (dry run, one VM)
+  [ ] test-plan J6 (live on one VM, then SecureBoot-PK-Report)
+  [ ] then small batches of the remaining VMs
+
+
+------------------------------------------------------------------------------
+19. Physical servers: longer reboot wait (2.26.0)                   [NEW]
+------------------------------------------------------------------------------
+Physical servers boot in about 20 min; they now get
+-PhysicalRebootTimeoutMinutes (40) instead of 30 (readme 6g).
+  [ ] test-plan J7 (dry run with a physical server)
+  [ ] first live wave with a physical server: check the wait in the log
+
+
+------------------------------------------------------------------------------
+20. vCenter credential file (2.27.0)                                [NEW]
+------------------------------------------------------------------------------
+The 2026-12-17 dry run of mdev skipped every power cycle: vCenter does not
+take the Windows sign-in ("Could not determine user name and/or password").
+  [ ] vCenter account with power off/on rights (VI team)
+  [ ] New-CredentialFile.ps1 for the account that runs the script / the gMSA
+  [ ] test-plan J8 (dry run, one VM), then J5
+
+
+------------------------------------------------------------------------------
+Open on the script side (Claude, later)
+------------------------------------------------------------------------------
+  * Faster status checks: reuse one WinRM / event log connection per server

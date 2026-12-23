@@ -39,7 +39,7 @@ param(
     [string]$SmtpServer
 )
 
-$version = '1.2.0'
+$ScriptVersion = '1.2.1'
 $mailDebug = [bool]$PSBoundParameters['Debug']
 $DebugPreference = 'SilentlyContinue'
 $report = New-Object System.Collections.Generic.List[string]
@@ -69,7 +69,7 @@ function Send-DebugMail {
         Port          = if ($settings.MailPort) { [int]$settings.MailPort } else { 25 }
         From          = $from
         To            = $to
-        Subject       = "Get-SccmSqlCheck $version debug - $env:COMPUTERNAME"
+        Subject       = "Get-SccmSqlCheck $ScriptVersion debug - $env:COMPUTERNAME"
         Body          = $report -join "`r`n"
         Encoding      = [System.Text.Encoding]::UTF8
         ErrorAction   = 'Stop'
@@ -110,7 +110,7 @@ function Complete-Run {
     exit $Code
 }
 
-Out-Report "Get-SccmSqlCheck $version | Computer: $env:COMPUTERNAME | Run as: $([Security.Principal.WindowsIdentity]::GetCurrent().Name)"
+Out-Report "Get-SccmSqlCheck $ScriptVersion | Computer: $env:COMPUTERNAME | Run as: $([Security.Principal.WindowsIdentity]::GetCurrent().Name)"
 Out-Report "Run time: $(Get-Date -Format 'MM-dd-yyyy HH:mm:ss') (compare with the times in the logs)"
 if ($mailDebug) {
     Out-Report "PowerShell $($PSVersionTable.PSVersion) | 64-bit process: $([Environment]::Is64BitProcess)"

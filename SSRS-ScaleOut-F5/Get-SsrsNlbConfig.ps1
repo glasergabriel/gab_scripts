@@ -18,6 +18,8 @@
       - Executions per node and status counts for the last N days, long renders
       - Sessions that failed in the SSRS logs (rsExecutionNotFound), looked up in ExecutionLog3:
         how long each one was idle before the error (K15)
+      - Report-side problems (K16): failed runs per report, the dataset and SQL error behind them (from the
+        SSRS logs), broken data source references, failed subscriptions, recently changed reports, slow reports
       - ReportServerTempDB file sizes, growth settings and space per table
 
     Kerberos: SPNs registered for the VIP name and for the SSRS service account.
@@ -116,7 +118,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '1.9.0'
+$ScriptVersion = '1.10.0'
 $script:SqlDown = [bool]$SkipSql
 
 # ---------------------------------------------------------------------------
@@ -264,6 +266,16 @@ $collectNode = {
             # Session id in the three lines one failure writes (owner check, invalid/expired, ExecutionNotFound)
             $sidRx   = [regex]'(?i)(?:Invalid or Expired Session: |Session |report execution )([a-z0-9]{24})\b'
             $histRx  = [regex]'(?i)Session|Timeout|Cleanup'
+            # K16: report-side errors. Thread = appdomain!thread; the report a thread works on comes from an earlier
+            #      line of that thread (Call to X(/path), RenderForNewSession('/path'), Report='/path', ... to report /path).
+            $thrRx   = [regex]'^\w+!([^!]+![0-9a-fA-F]+)!'
+            $itemRx  = [regex]"(?i)\(\s*'?(?<p>/[^'()\r\n]+?)'?\s*\)|Report='(?<p>/[^']+)'|to report '?(?<p>/[^',\r\n]+)"
+            $repErrRx = [regex]'(?i)Query execution failed for dataset|Cannot read the next data row|exception has occurred in data set|Cannot create a connection to data source|error has occurred during report processing|Report processing has been aborted|rsErrorExecutingCommand|rsErrorOpeningConnection|rsInvalidDataSourceReference|rsDataSourceNotFound|rsInvalidDataSourceCredentialSetting|rsInvalidReportParameter|rsReportParameter\w*Error|rsRuntimeErrorInExpression|rsErrorReadingDataSource|rsDataSetExecutionError|severe error occurred|full-text search condition|Cannot open database|Invalid object name|Invalid column name|Could not find stored procedure|Failure sending mail|Error sending email|rsDeliveryError'
+            $exTypeRx = [regex]'(?:[A-Za-z_]+\.)+[A-Za-z_]*Exception:'
+            $dsetRx  = [regex]"(?i)data ?set '([^']+)'"
+            $dsrcRx  = [regex]"(?i)data source '([^']+)'"
+            $rsCodeRx = [regex]'\b(rs[A-Z][A-Za-z]+)\b'
+            $inv     = [Globalization.CultureInfo]::InvariantCulture
             $catRx   = [ordered]@{}; foreach ($k in $cats.Keys) { $catRx[$k] = [regex]$cats[$k] }
             $anyRx   = [regex]((@($cats.Values) + @($noiseRx.ToString(), 'Initializing \w+ to', 'Cleaned \d+ batch records')) -join '|')
             $mask    = { param($s) $s = $s -replace "'/[^']*'", "'<item>'" -replace '\(/[^)]*\)', '(<item>)' -replace '!(\d\d)/(\d\d)/(\d{4})-(\d\d:\d\d:\d\d)::', '!$3-$1-$2 $4 |';   # 13:38:21:: would read as an IPv6 address when anonymized
@@ -275,6 +287,17 @@ $collectNode = {
             $hours = @{}; $recent = New-Object System.Collections.Generic.List[object]; $settings = [ordered]@{}
             $settingsAt = [ordered]@{}; $setHist = New-Object System.Collections.Generic.List[object]
             $failed = @{}
+            $thrItem = @{}; $openInc = @{}; $repAgg = @{}; $repN = @{ N = 0 }
+            $whatRank = @{ 'Processing aborted' = 0; 'Expression' = 1; 'Parameter' = 1; 'Delivery' = 1; 'Data source' = 2; 'Connection failed' = 3; 'Reading rows failed' = 3; 'Query failed' = 3 }
+            # One failure writes several lines on one thread within a second or two: they are merged into one incident.
+            $flushInc = { param($inc)
+                $key = "$($inc.ItemPath)|$($inc.Source)|$($inc.What)|$($inc.Dataset)|$($inc.Error)"
+                if (-not $repAgg.ContainsKey($key)) { $repAgg[$key] = [ordered]@{ ItemPath = $inc.ItemPath; Source = $inc.Source; What = $inc.What; Dataset = $inc.Dataset; DataSource = $inc.DataSource; Codes = $inc.Codes; Error = $inc.Error; Hits = 0; First = $inc.Time; Last = $inc.Time } }
+                $a = $repAgg[$key]; $a.Hits++; $repN.N++
+                if ($inc.Time -lt $a.First) { $a.First = $inc.Time }
+                if ($inc.Time -gt $a.Last) { $a.Last = $inc.Time }
+                if (-not $a.DataSource -and $inc.DataSource) { $a.DataSource = $inc.DataSource }
+            }
             $bump = { param($h, $k, $v) if (-not $h) { return }; if (-not $hours.ContainsKey($h)) { $hours[$h] = @{} }; $hours[$h][$k] = [int]$hours[$h][$k] + $v }
             foreach ($f in $files) {
                 $fs = New-Object IO.FileStream($f.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
@@ -283,6 +306,64 @@ $collectNode = {
                 try {
                     while ($null -ne ($line = $rd.ReadLine())) {
                         if ($line.IndexOf('::') -gt 0) { $lastTs = $line }
+                        # K16: remember which report each thread is working on
+                        if ($line.IndexOf('(/') -gt 0 -or $line.IndexOf("('/") -gt 0 -or $line.IndexOf("( '/") -gt 0 -or $line.IndexOf("Report='/") -gt 0 -or $line.IndexOf('to report ') -gt 0) {
+                            $im = $itemRx.Match($line)
+                            if ($im.Success) { $tm = $thrRx.Match($line); if ($tm.Success) { $thrItem[$tm.Groups[1].Value] = @($im.Groups['p'].Value.Trim(), (& $timeOf $line)) } }
+                        }
+                        # K16: report-side errors (dataset, data source, parameter, expression, delivery)
+                        if (($line.IndexOf(':: e ERROR') -gt 0 -or $line.IndexOf(':: w WARN') -gt 0) -and $repErrRx.IsMatch($line)) {
+                            $tm = $thrRx.Match($line); $tk = if ($tm.Success) { $tm.Groups[1].Value } else { '?' }
+                            $et = & $timeOf $line
+                            if ($et) {
+                                $etD = [datetime]::ParseExact($et, 'yyyy-MM-dd HH:mm:ss', $inv)
+                                # innermost exception with a message: the type and the text up to the next exception or ';'
+                                $errT = $null; $errM = $null
+                                $xs = @($exTypeRx.Matches($line))
+                                for ($xi = 0; $xi -lt $xs.Count; $xi++) {
+                                    $st1 = $xs[$xi].Index + $xs[$xi].Length
+                                    $en1 = if ($xi + 1 -lt $xs.Count) { $xs[$xi + 1].Index } else { $line.Length }
+                                    $msg = $line.Substring($st1, $en1 - $st1)
+                                    $sc = $msg.IndexOf(';'); if ($sc -ge 0) { $msg = $msg.Substring(0, $sc) }
+                                    $msg = ($msg -replace '--->', '' -replace '\[AbnormalTermination:\w+\]', '').Trim(' ', ',', '.', "`t")
+                                    if ($msg) { $errT = ($xs[$xi].Value.TrimEnd(':') -split '\.')[-1]; $errM = $msg }
+                                }
+                                if (-not $errM) { $mm = [regex]::Match($line, '(?i)(?:ERROR|WARN):\s*(.+)$'); if ($mm.Success) { $errM = $mm.Groups[1].Value.Trim() } }
+                                $errM = (& $mask ([string]$errM)) -replace '\b[a-z0-9]{24}\b', '<session>'
+                                if ($errM.Length -gt 220) { $errM = $errM.Substring(0, 220) + '...' }
+                                $what = if ($line -match '(?i)Query execution failed') { 'Query failed' }
+                                        elseif ($line -match '(?i)Cannot read the next data row') { 'Reading rows failed' }
+                                        elseif ($line -match '(?i)Cannot create a connection|rsErrorOpeningConnection') { 'Connection failed' }
+                                        elseif ($line -match '(?i)rsDataSourceNotFound|rsInvalidDataSource|data source') { 'Data source' }
+                                        elseif ($line -match '(?i)parameter') { 'Parameter' }
+                                        elseif ($line -match '(?i)rsRuntimeErrorInExpression|expression') { 'Expression' }
+                                        elseif ($line -match '(?i)mail|deliver|file share') { 'Delivery' }
+                                        else { 'Processing aborted' }
+                                $dm = $dsetRx.Match($line); $sm2 = $dsrcRx.Match($line)
+                                $codes = @($rsCodeRx.Matches($line) | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
+                                $errText = if ($errT) { "$errT`: $errM" } else { $errM }
+                                $rank = if (-not $errT) { 0 } elseif ($errT -match '^(ProcessingAbortedException|ReportProcessingException)$') { 1 } else { 2 }
+                                $inc = $openInc[$tk]
+                                if ($inc -and [math]::Abs(($etD - $inc.TimeD).TotalSeconds) -le 5) {
+                                    if (-not $inc.Dataset -and $dm.Success) { $inc.Dataset = $dm.Groups[1].Value }
+                                    if (-not $inc.DataSource -and $sm2.Success) { $inc.DataSource = $sm2.Groups[1].Value }
+                                    if ($whatRank[$what] -gt $whatRank[$inc.What]) { $inc.What = $what }
+                                    if ($rank -gt $inc.Rank) { $inc.Error = $errText; $inc.Rank = $rank }
+                                    $inc.Codes = @(@([string]$inc.Codes -split ',') + $codes | Where-Object { $_ } | Select-Object -Unique) -join ','
+                                    $inc.TimeD = $etD
+                                } else {
+                                    if ($inc) { & $flushInc $inc }
+                                    $item = $null
+                                    if ($thrItem.ContainsKey($tk) -and $thrItem[$tk][1]) {
+                                        $itD = [datetime]::ParseExact($thrItem[$tk][1], 'yyyy-MM-dd HH:mm:ss', $inv)
+                                        if (($etD - $itD).TotalSeconds -le 1800) { $item = $thrItem[$tk][0] }
+                                    }
+                                    $openInc[$tk] = @{ Time = $et; TimeD = $etD; ItemPath = $item; Source = $(if ($tk -like 'WindowsService*') { 'Subscription' } else { 'Interactive' })
+                                                       What = $what; Dataset = $(if ($dm.Success) { $dm.Groups[1].Value } else { $null }); DataSource = $(if ($sm2.Success) { $sm2.Groups[1].Value } else { $null })
+                                                       Codes = ($codes -join ','); Error = $errText; Rank = $rank }
+                                }
+                            }
+                        }
                         if ($anyRx.IsMatch($line)) {
                             $hr = & $hourOf $lastTs
                             $m = $setRx.Match($line)
@@ -324,6 +405,7 @@ $collectNode = {
                     }
                 } finally { $rd.Dispose() }
             }
+            foreach ($inc in @($openInc.Values)) { & $flushInc $inc }
             # Built before the [ordered] literal: an [ordered] inside a pipeline inside one fails in 5.1 ("Argument types do not match")
             $hourRows = @(foreach ($h in @($hours.Keys | Sort-Object)) { $o = New-Object System.Collections.Specialized.OrderedDictionary; $o.Add('Hour', $h); foreach ($k in @($hours[$h].Keys)) { $o.Add([string]$k, $hours[$h][$k]) }; $o })
             $r.LogScan = [ordered]@{
@@ -341,6 +423,8 @@ $collectNode = {
                 SettingHistory               = $setHist.ToArray()
                 FailedSessionsTotal          = $failed.Count
                 FailedSessions               = @($failed.Values | Sort-Object { $_.LastError } -Descending | Select-Object -First 300)
+                ReportErrorsTotal            = $repN.N
+                ReportErrors                 = @($repAgg.Values | Sort-Object @{ Expression = { $_.Hits }; Descending = $true }, @{ Expression = { $_.Last }; Descending = $true } | Select-Object -First 100)
                 Hours                        = $hourRows
                 Recent                       = $recent.ToArray()   # not @($recent): 5.1 fails on a List of ordered dictionaries
             }
@@ -671,6 +755,94 @@ GROUP BY f.Node, f.Kind, f.SessionId, f.FirstError, f.Errors
 ORDER BY f.FirstError DESC;
 "@
     }
+    # K16: report-side problems. ExecutionLog3.ItemPath = Catalog.Path, so the REPORT tokens match the log section.
+    $q += Get-QueryResult "Failed runs per report, last $Days days (K16)" $SqlInstance $ReportServerDb @"
+WITH e AS (
+    SELECT ISNULL(ItemPath, '(none)') AS ItemPath, [Status], UserName, TimeStart, RequestType
+    FROM dbo.ExecutionLog3 WITH (NOLOCK)
+    WHERE TimeStart >= DATEADD(day, -$Days, GETDATE())),
+t AS (SELECT ItemPath, COUNT(*) AS Runs FROM e GROUP BY ItemPath)
+SELECT TOP 50 e.ItemPath, e.[Status], COUNT(*) AS Failed, MAX(t.Runs) AS Runs,
+       CAST(100.0 * COUNT(*) / MAX(t.Runs) AS decimal(5, 1)) AS FailPct,
+       COUNT(DISTINCT e.UserName) AS Users,
+       SUM(CASE WHEN e.RequestType = 'Subscription' THEN 1 ELSE 0 END) AS BySubscription,
+       CONVERT(char(19), MIN(e.TimeStart), 120) AS FirstFailed, CONVERT(char(19), MAX(e.TimeStart), 120) AS LastFailed
+FROM e JOIN t ON t.ItemPath = e.ItemPath
+WHERE e.[Status] <> 'rsSuccess'
+GROUP BY e.ItemPath, e.[Status]
+ORDER BY Failed DESC;
+"@
+    $q += Get-QueryResult "Failed runs by action, source and format, last $Days days (K16)" $SqlInstance $ReportServerDb @"
+SELECT TOP 50 [Status], ItemAction, Source, Format, RequestType, COUNT(*) AS Executions
+FROM dbo.ExecutionLog3 WITH (NOLOCK)
+WHERE TimeStart >= DATEADD(day, -$Days, GETDATE()) AND [Status] <> 'rsSuccess'
+GROUP BY [Status], ItemAction, Source, Format, RequestType
+ORDER BY Executions DESC;
+"@
+    $q += Get-QueryResult "Data sources: broken references, and the data sources of the reports that failed (K16)" $SqlInstance $ReportServerDb @"
+WITH f AS (
+    SELECT TOP 50 ItemPath FROM dbo.ExecutionLog3 WITH (NOLOCK)
+    WHERE TimeStart >= DATEADD(day, -$Days, GETDATE()) AND [Status] <> 'rsSuccess' AND ItemPath IS NOT NULL
+    GROUP BY ItemPath ORDER BY COUNT(*) DESC)
+SELECT TOP 200 c.Path AS ItemPath, ds.Name AS DataSourceName,
+       CASE WHEN ds.Link IS NOT NULL AND s.ItemID IS NULL THEN 'shared data source deleted'
+            WHEN ds.Link IS NULL AND ds.Extension IS NULL THEN 'reference not set (broken)'
+            ELSE '' END AS Problem,
+       s.Path AS SharedPath, COALESCE(sds.Extension, ds.Extension) AS Extension,
+       CASE COALESCE(sds.CredentialRetrieval, ds.CredentialRetrieval) WHEN 1 THEN 'Prompt' WHEN 2 THEN 'Store'
+            WHEN 3 THEN 'Integrated' WHEN 4 THEN 'None' END AS Credentials,
+       CASE WHEN c.Path IN (SELECT ItemPath FROM f) THEN 'yes' ELSE '' END AS ReportFailed
+FROM dbo.DataSource ds WITH (NOLOCK)
+JOIN dbo.Catalog c WITH (NOLOCK) ON c.ItemID = ds.ItemID
+LEFT JOIN dbo.Catalog s WITH (NOLOCK) ON s.ItemID = ds.Link
+LEFT JOIN dbo.DataSource sds WITH (NOLOCK) ON sds.ItemID = ds.Link
+WHERE (ds.Link IS NOT NULL AND s.ItemID IS NULL) OR (ds.Link IS NULL AND ds.Extension IS NULL)
+   OR c.Path IN (SELECT ItemPath FROM f)
+ORDER BY Problem DESC, c.Path;
+"@
+    $q += Get-QueryResult 'Subscriptions whose last run failed (K16)' $SqlInstance $ReportServerDb @'
+SELECT TOP 100 c.Path AS ItemPath, s.DeliveryExtension AS Delivery, s.EventType,
+       CONVERT(char(19), s.LastRunTime, 120) AS LastRun, s.InactiveFlags,
+       LEFT(REPLACE(REPLACE(s.LastStatus, CHAR(13), ' '), CHAR(10), ' '), 300) AS LastStatus
+FROM dbo.Subscriptions s WITH (NOLOCK)
+JOIN dbo.Catalog c WITH (NOLOCK) ON c.ItemID = s.Report_OID
+WHERE (s.LastStatus LIKE '%fail%' OR s.LastStatus LIKE '%error%' OR s.LastStatus LIKE '%cannot%' OR s.LastStatus LIKE '%not valid%')
+  AND s.LastStatus NOT LIKE '%; 0 errors.%'
+ORDER BY s.LastRunTime DESC;
+'@
+    $chDays = [math]::Max(30, $Days)
+    $q += Get-QueryResult "Reports, data sources and datasets changed in the last $chDays days, with failed runs before and after the change (K16)" $SqlInstance $ReportServerDb @"
+WITH e AS (
+    SELECT ItemPath, TimeStart, [Status] FROM dbo.ExecutionLog3 WITH (NOLOCK)
+    WHERE TimeStart >= DATEADD(day, -$chDays, GETDATE()))
+SELECT TOP 50 c.Path AS ItemPath,
+       CASE c.Type WHEN 2 THEN 'Report' WHEN 4 THEN 'Linked report' WHEN 5 THEN 'Data source' WHEN 8 THEN 'Shared dataset' END AS ItemType,
+       CONVERT(char(19), c.ModifiedDate, 120) AS Modified, u.UserName,
+       SUM(CASE WHEN e.TimeStart < c.ModifiedDate THEN 1 ELSE 0 END) AS RunsBefore,
+       SUM(CASE WHEN e.TimeStart < c.ModifiedDate AND e.[Status] <> 'rsSuccess' THEN 1 ELSE 0 END) AS FailedBefore,
+       SUM(CASE WHEN e.TimeStart >= c.ModifiedDate THEN 1 ELSE 0 END) AS RunsAfter,
+       SUM(CASE WHEN e.TimeStart >= c.ModifiedDate AND e.[Status] <> 'rsSuccess' THEN 1 ELSE 0 END) AS FailedAfter
+FROM dbo.Catalog c WITH (NOLOCK)
+LEFT JOIN dbo.Users u WITH (NOLOCK) ON u.UserID = c.ModifiedByID
+LEFT JOIN e ON e.ItemPath = c.Path
+WHERE c.Type IN (2, 4, 5, 8) AND c.ModifiedDate >= DATEADD(day, -$chDays, GETDATE())
+GROUP BY c.Path, c.Type, c.ModifiedDate, u.UserName
+ORDER BY c.ModifiedDate DESC;
+"@
+    $q += Get-QueryResult "Slowest reports by phase, last $Days days (top 25 by total time) (K16)" $SqlInstance $ReportServerDb @"
+SELECT TOP 25 ISNULL(ItemPath, '(none)') AS ItemPath, COUNT(*) AS Runs,
+       CAST(AVG(CAST(TimeDataRetrieval AS float)) / 1000 AS decimal(9, 1)) AS AvgDataSec,
+       MAX(TimeDataRetrieval) / 1000 AS MaxDataSec,
+       CAST(AVG(CAST(TimeProcessing AS float)) / 1000 AS decimal(9, 1)) AS AvgProcSec,
+       CAST(AVG(CAST(TimeRendering AS float)) / 1000 AS decimal(9, 1)) AS AvgRenderSec,
+       MAX(CAST(TimeDataRetrieval AS bigint) + TimeProcessing + TimeRendering) / 1000 AS MaxTotalSec,
+       SUM(CASE WHEN CAST(TimeDataRetrieval AS bigint) + TimeProcessing + TimeRendering > 300000 THEN 1 ELSE 0 END) AS Over300s,
+       SUM(CASE WHEN [Status] = 'rsProcessingAborted' THEN 1 ELSE 0 END) AS Aborted
+FROM dbo.ExecutionLog3 WITH (NOLOCK)
+WHERE TimeStart >= DATEADD(day, -$Days, GETDATE())
+GROUP BY ISNULL(ItemPath, '(none)')
+ORDER BY SUM(CAST(TimeDataRetrieval AS bigint) + TimeProcessing + TimeRendering) DESC;
+"@
     $q += Get-QueryResult "Live sessions in $tempDb by timeout (the timeout new sessions get)" $SqlInstance $tempDb @'
 SELECT Timeout, COUNT(*) AS Sessions,
        CONVERT(char(19), MIN(CreationTime), 120) AS OldestCreated, CONVERT(char(19), MAX(CreationTime), 120) AS NewestCreated,
@@ -1219,10 +1391,12 @@ if ($Anonymize) {
             foreach ($u in @($n.Config.UrlReservations)) { Register-Account $u.Account }
         }
         if ($n.Loopback) { foreach ($h in @($n.Loopback.BackConnectionHostNames)) { Register-Host $h 'HOST' } }
+        # Report paths in the K16 log rows: the same token as in ExecutionLog3
+        if ($n.LogScan) { foreach ($re in @($n.LogScan.ReportErrors)) { if ($re -and $re.ItemPath) { $re.ItemPath = Get-Token 'REPORT' $re.ItemPath } } }
         # Accounts named in log lines and events (e.g. 'does not belong to DOMAIN\user')
-        $logText = (@($n.LogScan.Recent | ForEach-Object { $_.Line; $_.Before }) + @($n.Events | ForEach-Object { $_.Message })) -join "`n"
+        $logText = (@($n.LogScan.Recent | ForEach-Object { $_.Line; $_.Before }) + @($n.LogScan.ReportErrors | ForEach-Object { $_.Error }) + @($n.Events | ForEach-Object { $_.Message })) -join "`n"
         #     Only where SSRS names a user, so path parts such as SSRS\LogFiles are not taken for DOMAIN\user.
-        foreach ($m in [regex]::Matches($logText, '(?i)(?:belong to|User:|userName:)\s+([A-Za-z][A-Za-z0-9-]{1,30}\\[A-Za-z0-9._$-]{2,64})')) {
+        foreach ($m in [regex]::Matches($logText, "(?i)(?:belong to|User:|userName:|for user)\s+'?([A-Za-z][A-Za-z0-9-]{1,30}\\[A-Za-z0-9._$-]{2,64})")) {
             if ((($m.Groups[1].Value -split '\\')[0]) -notmatch $builtinDomains) { Register-Account $m.Groups[1].Value }
         }
     }
@@ -1243,13 +1417,58 @@ if ($Anonymize) {
                     if ($row.PSObject.Properties[$col] -and $row.$col) { Register-Host (($row.$col -split '\\')[0]) 'NODE' }
                 }
                 # Report paths can name departments or customers: replace them outright.
-                if ($row.PSObject.Properties['ItemPath'] -and $row.ItemPath) { $row.ItemPath = Get-Token 'REPORT' $row.ItemPath }
+                if ($row.PSObject.Properties['ItemPath'] -and $row.ItemPath -and $row.ItemPath -ne '(none)') { $row.ItemPath = Get-Token 'REPORT' $row.ItemPath }
+                if ($row.PSObject.Properties['SharedPath'] -and $row.SharedPath) { $row.SharedPath = Get-Token 'DATASOURCE' $row.SharedPath }
                 if ($row.PSObject.Properties['UserName'] -and $row.UserName) { $row.UserName = Get-Token 'USER' $row.UserName }
             }
         }
     }
     if ($report.Dns -and $report.Dns.Addresses) { foreach ($a in $report.Dns.Addresses) { [void](Get-Token 'IP' $a) } }
 }
+
+# K16: report-side problems (after anonymizing, so the detail names REPORT tokens, not report paths)
+$k16name = 'Report-side errors: dataset, data source, parameter and subscription failures (fixed in the report or its source, not the infrastructure)'
+# @() around each call: a scriptblock returns a one-element array as the element (an OrderedDictionary)
+$getQ = { param($p) if ($report.Sql) { $report.Sql.Queries | Where-Object { $_.Name -like "$p*" } } }
+$k16parts = @(); $k16found = 0; $k16avail = 0
+foreach ($n in @($report.Nodes | Where-Object { $_.LogScan })) {
+    $k16avail++
+    $tot = [int]$n.LogScan.ReportErrorsTotal
+    if ($tot) {
+        $k16found += $tot
+        $top = @(@($n.LogScan.ReportErrors) | Select-Object -First 3 | ForEach-Object {
+            $e1 = [string]$_.Error; if ($e1.Length -gt 90) { $e1 = $e1.Substring(0, 90) + '...' }
+            "$(if ($_.ItemPath) { $_.ItemPath } else { 'report unknown' }) $($_.What)$(if ($_.Dataset) { " dataset '$($_.Dataset)'" }) $($_.Hits)x ($e1)"
+        })
+        $k16parts += "$($n.Computer) log: $tot report failure(s), $(@($n.LogScan.ReportErrors).Count) distinct; top: $($top -join '; ')"
+    } else { $k16parts += "$($n.Computer) log: no report failures" }
+}
+$qFail = @(& $getQ 'Failed runs per report')
+if ($qFail.Count -and -not $qFail[0].Error) {
+    $k16avail++
+    $fr = @($qFail[0].Rows)
+    $sumF = ($fr | Measure-Object -Property Failed -Sum).Sum
+    if ($fr.Count) {
+        $k16found += [int]$sumF
+        $k16parts += "ExecutionLog3: $([int]$sumF) failed run(s) in $(@($fr | Select-Object -ExpandProperty ItemPath -Unique).Count) report(s); top: " + ((@($fr | Select-Object -First 3) | ForEach-Object { "$($_.ItemPath) $($_.Status) $($_.Failed) of $($_.Runs)" }) -join '; ')
+    } else { $k16parts += 'ExecutionLog3: no failed runs' }
+}
+$qDs = @(& $getQ 'Data sources:')
+if ($qDs.Count -and -not $qDs[0].Error) {
+    $k16avail++
+    $broken = @($qDs[0].Rows | Where-Object { $_.Problem })
+    $k16found += $broken.Count
+    $k16parts += "$($broken.Count) broken data source reference(s)"
+}
+$qSub = @(& $getQ 'Subscriptions whose')
+if ($qSub.Count -and -not $qSub[0].Error) {
+    $k16avail++
+    $k16found += @($qSub[0].Rows).Count
+    $k16parts += "$(@($qSub[0].Rows).Count) subscription(s) whose last run failed"
+}
+if (-not $k16avail) { Add-Check 'K16' 'CHECK' $k16name 'no log scan and no catalog access' }
+elseif (-not $k16found) { Add-Check 'K16' 'PASS' $k16name ($k16parts -join '; ') }
+else { Add-Check 'K16' 'CHECK' $k16name "$($k16parts -join '; '). Tables: 'Report errors in the logs' in each node section, and the K16 queries in the catalog section. The MAP-PRIVATE file names the reports." }
 
 # ---------------------------------------------------------------------------
 # 5. Write the report
@@ -1360,6 +1579,14 @@ foreach ($n in $report.Nodes) {
         if ([int]$ls.FailedSessionsTotal) {
             Add-Line "-- Failed sessions in the logs: $($ls.FailedSessionsTotal) (latest 30; all of them, up to 300, are looked up in the catalog section, K15)"
             Add-Block (@($ls.FailedSessions) | Select-Object -First 30 | ForEach-Object { [pscustomobject]@{ SessionId = $_.SessionId; Kind = $_.Kind; FirstError = $_.FirstError; LastError = $_.LastError; Errors = $_.Errors } } | Format-Table -AutoSize)
+        }
+        if ([int]$ls.ReportErrorsTotal) {
+            Add-Line "-- Report errors in the logs (K16): $($ls.ReportErrorsTotal) failure(s), $(@($ls.ReportErrors).Count) distinct, most frequent first (Subscription = scheduled run)"
+            foreach ($re in @(@($ls.ReportErrors) | Select-Object -First 40)) {
+                Add-Line ('   {0,4}x  {1} .. {2}  {3}  {4}  {5}{6}{7}{8}' -f $re.Hits, $re.First, $re.Last, $(if ($re.ItemPath) { $re.ItemPath } else { '(report unknown)' }), $re.Source, $re.What,
+                    $(if ($re.Dataset) { "  dataset '$($re.Dataset)'" }), $(if ($re.DataSource) { "  data source '$($re.DataSource)'" }), $(if ($re.Codes) { "  [$($re.Codes)]" }))
+                if ($re.Error) { Add-Line "          $($re.Error)" }
+            }
         }
         $probHours = @($ls.Hours | Where-Object { @($_.PSObject.Properties | Where-Object { $_.Name -notin 'Hour', 'SessionsCleaned' }).Count })
         if ($probHours.Count) {

@@ -540,6 +540,25 @@ request. The real idle time is at most this value. Each session is then counted 
 K15 shows PASS when no session was lost while in use. A further query groups the live sessions in
 ReportServerTempDB `SessionData` by `Timeout`, which shows the timeout new sessions actually get.
 
+K16 collects report-side problems: errors that come from a report or its data source, not from SSRS, SQL or F5,
+and are fixed in the report. From the SSRS logs (also without SQL) each failure is one incident, even when SSRS
+writes several lines for it. It shows the report (taken from an earlier line of the same thread), whether it was an
+interactive or a scheduled run, what failed (query, reading rows, connection, data source, parameter, expression,
+delivery), the dataset and data source names, the innermost error (for example the SqlException text) and how
+often and when it happened. With SQL access, six more queries:
+
+- failed runs per report and status, with the failure rate, users and subscription runs (ExecutionLog3);
+- failed runs by action, source and format;
+- broken data source references (shared data source deleted or never set), and the data sources of the reports
+  that failed, with their credential mode;
+- subscriptions whose last run failed (`Subscriptions.LastStatus`);
+- reports, data sources and shared datasets changed in the last 30 days, with failed runs before and after the
+  change;
+- the slowest reports, split into data retrieval, processing and rendering time.
+
+Report paths become the same REPORT token in the log section and in the queries; the MAP-PRIVATE file names the
+reports, so each report owner can get their own list. K16 shows CHECK when any of these found a problem.
+
 K13 (also without SQL) reads `SessionTimeout` and `SessionAccessTimeout` through the SOAP API
 (`ReportService2010.asmx`, `GetSystemProperties`, read-only; needs the System User role). A property that was never
 set is not returned and counts as its default, 600 s. CHECK = `SessionAccessTimeout` is shorter than

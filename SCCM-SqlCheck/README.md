@@ -24,6 +24,17 @@ certificate named in the `ERRORLOG`. If a driver fails with
 `trust any certificate = No` and connects with `Yes`, the certificate is the
 problem: it is not trusted here, expired, or does not carry the server's name.
 
+## Test the site's account (`-AsSystem`)
+
+```powershell
+.\Get-SccmSqlCheck.ps1 -AsSystem
+```
+
+After its normal checks, the script runs them again as `SYSTEM`, the account of
+the site services, through a temporary scheduled task that it removes
+afterwards. A connection that works for you and fails here points to that
+account: its SQL login and permissions, or Kerberos.
+
 ## Mail the result (`-Debug`)
 
 ```powershell

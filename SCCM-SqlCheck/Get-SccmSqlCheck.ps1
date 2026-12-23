@@ -9,7 +9,7 @@
     SSPI, certificate, encryption and error lines of its ERRORLOG. Last, it
     connects with the drivers the site uses (ODBC 18, MSOLEDBSQL 19), with and
     without certificate validation, and shows the certificate SQL Server loaded.
-    Changes nothing.
+    Changes nothing, except with -AsSystem (see that parameter).
     The connection uses your account and the .NET SqlClient, while the site
     connects with its own account and driver: "Connected OK" does not rule out
     a permission, driver or certificate problem.
@@ -18,6 +18,9 @@
     names are not masked. Mail settings come from -MailTo / -MailFrom /
     -SmtpServer or from Get-SccmSqlCheck.settings.psd1 next to the script
     (copy the .example file).
+.PARAMETER AsSystem
+    Also run the checks as SYSTEM, the account of the site services. Creates a
+    temporary scheduled task, and removes it and its output file afterwards.
 .PARAMETER MailTo
     Who gets the -Debug mail. Default: MailTo from the settings file.
 .PARAMETER MailFrom
@@ -36,12 +39,13 @@
 #>
 [CmdletBinding()]
 param(
+    [switch]$AsSystem,
     [string[]]$MailTo,
     [string]$MailFrom,
     [string]$SmtpServer
 )
 
-$ScriptVersion = '1.3.0'
+$ScriptVersion = '1.4.0'
 $mailDebug = [bool]$PSBoundParameters['Debug']
 $DebugPreference = 'SilentlyContinue'
 $report = New-Object System.Collections.Generic.List[string]
@@ -112,6 +116,36 @@ function Test-SiteDriver {
         Out-Report "  $Title : $($_.Exception.GetBaseException().Message)"
     } finally {
         $Connection.Close()
+    }
+}
+
+# Runs this script once as SYSTEM and adds its output to the report; never throws.
+function Invoke-AsSystem {
+    $name = "Get-SccmSqlCheck-$([guid]::NewGuid().ToString('N'))"
+    $file = Join-Path $env:SystemRoot "Temp\$name.txt"
+    $done = 'END OF SYSTEM RUN'
+    $command = "& '$($PSCommandPath -replace "'", "''")' *> '$file'; '$done' | Out-File -LiteralPath '$file' -Append"
+    $encoded = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($command))
+    Out-Report ''
+    Out-Report '===== The same checks as SYSTEM ====='
+    try {
+        $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -EncodedCommand $encoded"
+        $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+        $null = Register-ScheduledTask -TaskName $name -Action $action -Principal $principal -ErrorAction Stop
+        Start-ScheduledTask -TaskName $name -ErrorAction Stop
+        $lines = @()
+        for ($second = 0; $second -lt 180; $second++) {
+            Start-Sleep -Seconds 1
+            $lines = @(Get-Content -LiteralPath $file -ErrorAction SilentlyContinue)
+            if ($lines -contains $done) { break }
+        }
+        if ($lines -notcontains $done) { Out-Report 'SYSTEM run did not finish in 180 seconds. Its output so far:' }
+        foreach ($line in $lines) { if ($line -ne $done) { Out-Report $line } }
+    } catch {
+        Out-Report "Cannot run as SYSTEM (elevated PowerShell needed): $($_.Exception.Message)"
+    } finally {
+        Unregister-ScheduledTask -TaskName $name -Confirm:$false -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $file -ErrorAction SilentlyContinue
     }
 }
 
@@ -195,7 +229,7 @@ if ($sqlHost -eq $env:COMPUTERNAME) {
 
 # The site's drivers check the SQL certificate; SqlClient above did not
 Out-Report ''
-Out-Report 'Site drivers, encrypted, with your account:'
+Out-Report "Site drivers, encrypted, as $([Security.Principal.WindowsIdentity]::GetCurrent().Name):"
 foreach ($trust in 'No', 'Yes') {
     $odbc = "Driver={ODBC Driver 18 for SQL Server};Server=$server;Database=$database;Trusted_Connection=Yes;Encrypt=Yes;TrustServerCertificate=$trust"
     Test-SiteDriver -Title "ODBC 18, trust any certificate = $trust" -Connection (New-Object System.Data.Odbc.OdbcConnection $odbc)
@@ -222,4 +256,5 @@ if ($thumbprint) {
         Out-Report '  not found in the Local Computer Personal store'
     }
 }
+if ($AsSystem) { Invoke-AsSystem }
 Complete-Run $code

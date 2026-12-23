@@ -17,7 +17,9 @@ Parameters: `-CheckOnly` (checks only, changes nothing), `-LayoutPath`,
 `-InstallPath`, `-MinFreeGB`.
 
 **Without `-CheckOnly` a run ends** Visual Studio and build processes (unsaved
-work is lost). Nothing is stopped or removed if the layout files are missing.
+work is lost). If somebody opens Visual Studio during an update, it is closed
+again and the update is tried once more. Run it when nobody works on the
+computer. Nothing is stopped or removed if the layout files are missing.
 
 Exit codes: `0`, `3010` (restart needed) or `1641` = success; anything else =
 failed. Add `3010` and `1641` to the success codes of the PDQ step.

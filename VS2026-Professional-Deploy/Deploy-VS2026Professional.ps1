@@ -44,7 +44,7 @@ param(
     [switch]$CheckOnly
 )
 
-$ScriptVersion = '1.3.1'
+$ScriptVersion = '1.4.0'
 
 $scriptStart   = Get-Date
 $installerDir  = 'C:\Program Files (x86)\Microsoft Visual Studio\Installer'
@@ -109,6 +109,42 @@ function Invoke-Installer {
     Write-Log "Exit code $($script:exitCode) ($(Get-ExitText $script:exitCode)) after $minutes minutes."
 }
 
+# Stops everything that runs from -InstallPath (any name), and the known VS and
+# installer programs from another Visual Studio folder. Another product's
+# setup.exe is left alone. Sets $script:stoppedCount.
+function Stop-VSProcess {
+    $names = @('setup', 'vs_professional', 'devenv', 'MSBuild', 'VBCSCompiler', 'ServiceHub.Host.CLR.x64')
+    $root = $InstallPath.TrimEnd('\') + '\'
+    $running = @(Get-Process -ErrorAction SilentlyContinue | Where-Object {
+        $_.Name -eq 'vs_professional' -or
+        ($_.Path -and $_.Path.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) -or
+        ($names -contains $_.Name -and $_.Path -like '*\Microsoft Visual Studio\*')
+    })
+    $script:stoppedCount = $running.Count
+    foreach ($p in $running) {
+        Write-Log "Stopping: $($p.Name) (id $($p.Id), session $($p.SessionId), $($p.Path))" 'WARN'
+    }
+    $running | Stop-Process -Force -ErrorAction SilentlyContinue
+}
+
+# Invoke-Installer, and once more when Visual Studio was opened during the run
+# (1003, 8006). No retry when there was nothing to stop: it would fail again.
+function Invoke-InstallerWithRetry {
+    param([string]$FilePath, [string[]]$Arguments)
+    Invoke-Installer $FilePath $Arguments
+    if (@(1003, 8006) -contains $script:exitCode) {
+        Write-Log 'Visual Studio processes blocked the installer. Looking for them...' 'WARN'
+        Stop-VSProcess
+        if ($script:stoppedCount -gt 0) {
+            Start-Sleep -Seconds 5
+            Write-Log 'Trying once more.'
+            Invoke-Installer $FilePath $Arguments
+        } else {
+            Write-Log 'None found in the Visual Studio folders: see the dd_*.log files for the names.' 'WARN'
+        }
+    }
+}
+
 # Zips the script log, the vswhere output and the dd_*.log files of this run
 function Save-DiagnosticBundle {
     $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
@@ -121,7 +157,7 @@ function Save-DiagnosticBundle {
         Write-Log "Found $($ddLogs.Count) Visual Studio log(s) from this run."
         foreach ($log in $ddLogs) {
             $found = Select-String -Path $log.FullName -Pattern 'Error|ReturnCode|Failed|Please ' |
-                     Where-Object { $_.Line -notmatch '^\s*(at |--- End of)' } | Select-Object -Last 10
+                     Where-Object { $_.Line -notmatch '^\s*(at |--- End of)|WebClient|HttpWebResponse|developer news' } | Select-Object -Last 10
             if ($found) {
                 Write-Log "--- Last error lines in $($log.Name) ---" 'ERROR'
                 $found | ForEach-Object { Write-Log $_.Line 'ERROR' }
@@ -237,28 +273,20 @@ if ($CheckOnly) {
 }
 
 # --- 4. STOP RUNNING VS PROCESSES ---
-# Only processes that run from a Visual Studio folder, so another product's
-# setup.exe is left alone
-$names = @('setup', 'vs_professional', 'devenv', 'MSBuild', 'VBCSCompiler', 'ServiceHub.Host.CLR.x64')
-$running = Get-Process -Name $names -ErrorAction SilentlyContinue |
-           Where-Object { $_.Name -eq 'vs_professional' -or $_.Path -like '*\Microsoft Visual Studio\*' }
-if ($running) {
-    Write-Log "Stopping: $($running.Name -join ', ')" 'WARN'
-    $running | Stop-Process -Force -ErrorAction SilentlyContinue
-}
+Stop-VSProcess
 
 # --- 5. INSTALL OR UPDATE ---
 $quiet = @('--quiet', '--norestart', '--noWeb')
 
 if ($installed) {
     $path = "`"$InstallPath`""
-    Invoke-Installer $bootstrapper (@('update', '--installPath', $path, '--wait') + $quiet)
+    Invoke-InstallerWithRetry $bootstrapper (@('update', '--installPath', $path, '--wait') + $quiet)
     if ($successCodes -contains $exitCode) {
         $updateCode = $exitCode
         $arguments = @('modify', '--installPath', $path, '--wait')
         foreach ($w in $workloads) { $arguments += @('--add', $w) }
         $arguments += @('--includeRecommended', '--includeOptional', '--addProductLang', 'en-US') + $quiet
-        Invoke-Installer $bootstrapper $arguments
+        Invoke-InstallerWithRetry $bootstrapper $arguments
         # Keep "restart needed" from the update step
         if ($exitCode -eq 0) { $exitCode = $updateCode }
     }

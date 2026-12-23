@@ -13,6 +13,21 @@ Use when Configuration Manager logs (`smsexec.log`, `sitecomp.log`,
 It prints the site's SQL server and database (from the registry), the local SQL
 and SMS services, and the result of one connection attempt.
 
+## Mail the result (`-Debug`)
+
+```powershell
+.\Get-SccmSqlCheck.ps1 -Debug
+```
+
+This adds the PowerShell version and the full connection error to the output and
+mails all of it when the script ends. Server and database names are not masked.
+
+Set the address once: copy `Get-SccmSqlCheck.settings.example.psd1` to
+`Get-SccmSqlCheck.settings.psd1` and edit it, or pass `-MailTo` (and
+`-SmtpServer`, default `email`).
+
+## Limits
+
 The connection uses your account and the .NET SqlClient, while the site uses its
 own account and driver. `Connected OK` therefore does not rule out a permission,
 driver or certificate problem; check the SQL Server `ERRORLOG` next.

@@ -8,20 +8,97 @@
     The connection uses your account and the .NET SqlClient, while the site
     connects with its own account and driver: "Connected OK" does not rule out
     a permission, driver or certificate problem.
+    -Debug (common parameter): adds details to the output (PowerShell version,
+    full connection error) and mails all of it at the end. Server and database
+    names are not masked. Mail settings come from -MailTo / -MailFrom /
+    -SmtpServer or from Get-SccmSqlCheck.settings.psd1 next to the script
+    (copy the .example file).
+.PARAMETER MailTo
+    Who gets the -Debug mail. Default: MailTo from the settings file.
+.PARAMETER MailFrom
+    Sender. Default: MailFrom from the settings file, else
+    <user>@<DNS domain of the logged-on user>.
+.PARAMETER SmtpServer
+    SMTP relay (no authentication). Default: MailSmtpServer from the settings
+    file, else "email".
+.EXAMPLE
+    .\Get-SccmSqlCheck.ps1 -Debug
 .NOTES
     Exit codes: 0 = connected, 1 = not connected or site settings not found.
+    A failed mail does not change the exit code.
 #>
 [CmdletBinding()]
-param()
+param(
+    [string[]]$MailTo,
+    [string]$MailFrom,
+    [string]$SmtpServer
+)
 
-$version = '1.0.0'
-Write-Output "Get-SccmSqlCheck $version | Computer: $env:COMPUTERNAME | Run as: $([Security.Principal.WindowsIdentity]::GetCurrent().Name)"
+$version = '1.1.0'
+$mailDebug = [bool]$PSBoundParameters['Debug']
+$DebugPreference = 'SilentlyContinue'
+$report = New-Object System.Collections.Generic.List[string]
+
+function Out-Report {
+    param([string]$Line)
+    $report.Add($Line)
+    Write-Output $Line
+}
+
+# Mails the report. Says what happened; never throws.
+function Send-DebugMail {
+    $settings = @{}
+    $file = Join-Path $PSScriptRoot 'Get-SccmSqlCheck.settings.psd1'
+    if (Test-Path -LiteralPath $file) {
+        try { $settings = Import-PowerShellDataFile -LiteralPath $file -ErrorAction Stop }
+        catch { return "Debug mail: cannot read $file : $($_.Exception.Message)" }
+    }
+    $to = if ($MailTo) { $MailTo } else { @($settings.MailTo | Where-Object { $_ }) }
+    if (-not $to) { return "Debug mail NOT sent: give -MailTo or set MailTo in $file" }
+    $from = if ($MailFrom) { $MailFrom } elseif ($settings.MailFrom) { $settings.MailFrom }
+            elseif ($env:USERDNSDOMAIN) { "$($env:USERNAME)@$($env:USERDNSDOMAIN.ToLower())" }
+            else { "$($env:USERNAME)@$($env:COMPUTERNAME)" }
+    $relay = if ($SmtpServer) { $SmtpServer } elseif ($settings.MailSmtpServer) { $settings.MailSmtpServer } else { 'email' }
+    $mail = @{
+        SmtpServer    = $relay
+        Port          = if ($settings.MailPort) { [int]$settings.MailPort } else { 25 }
+        From          = $from
+        To            = $to
+        Subject       = "Get-SccmSqlCheck $version debug - $env:COMPUTERNAME"
+        Body          = $report -join "`r`n"
+        Encoding      = [System.Text.Encoding]::UTF8
+        ErrorAction   = 'Stop'
+        WarningAction = 'SilentlyContinue'
+    }
+    if ($settings.MailUseSsl) { $mail.UseSsl = $true }
+    try {
+        Send-MailMessage @mail
+        return "Debug mail sent to $($to -join ', ') via $relay"
+    } catch {
+        return "Debug mail FAILED via $relay : $($_.Exception.Message)"
+    }
+}
+
+# Every end of the script goes through here
+function Complete-Run {
+    param([int]$Code)
+    if ($mailDebug) {
+        $report.Add("Exit code: $Code")
+        Write-Output (Send-DebugMail)
+    }
+    exit $Code
+}
+
+Out-Report "Get-SccmSqlCheck $version | Computer: $env:COMPUTERNAME | Run as: $([Security.Principal.WindowsIdentity]::GetCurrent().Name)"
+if ($mailDebug) {
+    Out-Report "PowerShell $($PSVersionTable.PSVersion) | 64-bit process: $([Environment]::Is64BitProcess) | $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
+}
 
 $key = 'HKLM:\SOFTWARE\Microsoft\SMS\SQL Server'
 $site = Get-ItemProperty -Path $key -ErrorAction SilentlyContinue
 if (-not $site -or -not $site.Server -or -not $site.'Database Name') {
-    Write-Output "ERROR: SQL settings not found in $key. Run this on the site server, in 64-bit PowerShell."
-    exit 1
+    Out-Report "ERROR: SQL settings not found in $key. Run this on the site server, in 64-bit PowerShell."
+    Complete-Run 1
 }
 
 # 'Database Name' is INSTANCE\DB for a named instance, else just DB
@@ -31,21 +108,27 @@ if ($database -match '\\') {
     $instance, $database = $database -split '\\', 2
     $server = "$server\$instance"
 }
-Write-Output "SQL: $server | Database: $database"
+Out-Report "SQL: $server | Database: $database"
 
-Write-Output 'Local services:'
-Get-Service -Name '*SQL*', 'SMS_EXECUTIVE', 'SMS_SITE_COMPONENT_MANAGER' -ErrorAction SilentlyContinue |
+Out-Report 'Local services:'
+$services = Get-Service -Name '*SQL*', 'SMS_EXECUTIVE', 'SMS_SITE_COMPONENT_MANAGER' -ErrorAction SilentlyContinue |
     Format-Table -Property Name, Status, StartType -AutoSize | Out-String
+Out-Report $services.TrimEnd()
 
 $connection = New-Object System.Data.SqlClient.SqlConnection "Server=$server;Database=$database;Integrated Security=True;Connect Timeout=15"
 try {
     $connection.Open()
-    Write-Output 'Connected OK'
+    Out-Report 'Connected OK'
     $code = 0
 } catch {
-    Write-Output "Connection failed: $($_.Exception.GetBaseException().Message)"
+    $base = $_.Exception.GetBaseException()
+    Out-Report "Connection failed: $($base.Message)"
+    if ($mailDebug) {
+        if ($base -is [System.Data.SqlClient.SqlException]) { Out-Report "SQL error number: $($base.Number)" }
+        Out-Report "$($_.Exception)"
+    }
     $code = 1
 } finally {
     $connection.Close()
 }
-exit $code
+Complete-Run $code

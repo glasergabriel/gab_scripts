@@ -31,6 +31,10 @@ Clean 'host name not known in advance' 'cannot reach dp02.fabrikam.com now' 'dp0
 Clean 'quoted names' 'Package "Fabrikam Payroll" failed; Login failed for user ''appuser''.' 'Payroll', 'appuser'
 Clean 'site code, database and company' 'Site P01 SMS_P01 database CM_P01 of Contoso Ltd' 'P01', 'Contoso'
 
+Clean 'computer named in a message' 'ERROR: Machine PC999-123 is offline; Machine LP999-7 too; machine BUILDBOX is invalid' 'PC999', 'LP999', 'BUILDBOX'
+Clean 'computer name in a file name' 'Cannot process MIF QWE123ABC.MIF, moving it' 'QWE123ABC'
+$codes = 'KB5034441 SHA256 error 80070005 (0x80070002) W3SVC TLS 1.2 UTF8 on this machine is off'
+Assert 'update numbers, error codes and algorithm names stay' ((Mask $codes) -eq $codes)
 Assert 'same value, same placeholder' ((Mask 'SRVSCCM01 then SRVSCCM01') -eq '<computer-1> then <computer-1>')
 Assert 'log file name stays readable' ((Mask 'D:\Fabrikam\Logs\smsexec.log') -like '*smsexec.log')
 $plain = '  12.0s  Group Policy | smsexec.log: 4 errors at 14:40:05 | System.Data.SqlClient | Microsoft ODBC Driver 18 for SQL Server | 18.3.2.1 | installed 20260105 | NT AUTHORITY\SYSTEM | HKLM:\SOFTWARE\Microsoft\SMS'

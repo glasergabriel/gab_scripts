@@ -68,6 +68,12 @@ function Protect-DebugText {
         $Text = & $swap $Text $pattern $Known[$name]
     }
 
+    # Computers the script knows nothing about, as site logs name them: the word
+    # after "Machine" (a name has a digit or is in capitals), and words shaped
+    # like PC110-523 or ABC123XY
+    $Text = & $swap $Text '(?<=(?i:\bmachine) )(?=[A-Za-z0-9-]*\d|[A-Z0-9-]{3,}\b)[A-Za-z0-9][A-Za-z0-9-]*[A-Za-z0-9]' 'computer'
+    $Text = & $swap $Text '(?<![A-Za-z0-9_-])(?!KB|SHA|UTF|AES|TLS|RSA)[A-Z]{2,}\d{3}[A-Z0-9]*(?:-\d+)*(?![A-Za-z0-9_-])' 'computer'
+
     # IP addresses; a version between two "|" is not one
     $Text = & $swap $Text '(?<![\d.])(?<!\| )(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?![\d.])(?! \|)' 'ip'
     $Text = [regex]::Replace($Text, '(?i)(?<![0-9a-f:])(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}(?:%\d+)?(?![0-9a-f:])', [Text.RegularExpressions.MatchEvaluator] {

@@ -1,5 +1,5 @@
 #Requires -Version 5.1
-# New-CredentialFile.ps1 - version 1.0.0
+# New-CredentialFile.ps1 - version 1.1.0
 <#
 .SYNOPSIS
     Saves a credential file (Export-Clixml, Windows DPAPI) for
@@ -57,8 +57,22 @@ param(
     [string]$UserName,
     [string]$RunAs,
     [System.Management.Automation.PSCredential]$Credential,
-    [ValidateRange(10, 600)] [int]$TimeoutSeconds = 60
+    [ValidateRange(10, 600)] [int]$TimeoutSeconds = 60,
+    [Alias('Report')]
+    [switch]$SendReport
 )
+
+# -Report: send this run to InfraPortal (through Send-PortalReport.ps1)
+if ($SendReport -and -not $env:PORTAL_REPORT_ACTIVE -and $MyInvocation.InvocationName -ne '.') {
+    $PortalReport = @("$PSScriptRoot\..\Send-PortalReport.ps1", "$PSScriptRoot\Send-PortalReport.ps1") |
+        Where-Object { $PSScriptRoot -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+    if ($PortalReport) {
+        & $PortalReport -ScriptPath $PSCommandPath -Parameters $PSBoundParameters -Rest $args
+        exit $LASTEXITCODE
+    }
+    Write-Warning '-Report: Send-PortalReport.ps1 is not next to this script or one folder up. Nothing is sent.'
+}
+
 $ErrorActionPreference = 'Stop'
 
 # The account and the password, protected for THIS computer (DPAPI
@@ -165,3 +179,4 @@ try {
     if ($Registered) { Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue }
     Remove-Item -LiteralPath $Tmp -Recurse -Force -ErrorAction SilentlyContinue
 }
+exit 0

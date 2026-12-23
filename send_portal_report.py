@@ -7,6 +7,7 @@ Send-PortalReport.ps1. Works with Python 3 and 2.7, uses curl for the upload.
 Portal address (not in this repository, it is public), one of:
     INFRAPORTAL_URL=http://portal.corp.example
     a line with the address in ~/.infraportal-url   (use this with sudo)
+    PortalUrl in gab_scripts.settings.psd1 next to this file
 
 Sign-in: Kerberos (curl --negotiate) with the current ticket. Without one, put
 the account in ~/.infraportal-curlrc (chmod 600):
@@ -20,6 +21,7 @@ PORTAL_REPORT_LIST. Never add files with passwords or name maps.
 import base64
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -36,6 +38,15 @@ def portal_url():
         try:
             with open(os.path.expanduser("~/.infraportal-url")) as handle:
                 url = handle.readline()
+        except IOError:
+            pass
+    if not url:
+        here = os.path.dirname(os.path.abspath(__file__))
+        try:
+            with open(os.path.join(here, "gab_scripts.settings.psd1"), "rb") as handle:
+                text = handle.read().decode("utf-8-sig", "replace")
+            found = re.search(r"(?m)^\s*PortalUrl\s*=\s*'([^']*)'", text)
+            url = found.group(1) if found else ""
         except IOError:
             pass
     return url.strip().rstrip("/")

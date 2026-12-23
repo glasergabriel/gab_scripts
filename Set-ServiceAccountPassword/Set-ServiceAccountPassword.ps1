@@ -165,7 +165,7 @@ if ($SendReport -and -not $env:PORTAL_REPORT_ACTIVE -and $MyInvocation.Invocatio
 }
 
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '1.6.0'
+$ScriptVersion = '1.7.0'
 $MailDebug = [bool]$PSBoundParameters['Debug']
 $DebugPreference = 'SilentlyContinue'
 
@@ -1128,6 +1128,8 @@ function Complete-Run {
             $Settings = @{}
             $SettingsPath = Join-Path $PSScriptRoot 'Set-ServiceAccountPassword.settings.psd1'
             if (Test-Path -LiteralPath $SettingsPath) { $Settings = Import-PowerShellDataFile -LiteralPath $SettingsPath }
+            $globalHelper = Join-Path $PSScriptRoot '..\Common\Get-GlobalSettings.ps1'
+            if (Test-Path -LiteralPath $globalHelper) { . $globalHelper; $Settings = Add-GlobalSettings $Settings }
             $Result = Send-DebugMail -Settings $Settings -Output $Output
             Write-Host $Result
             [IO.File]::AppendAllText((Join-Path $Output.Local 'debug_mail_result.txt'), "$Result`r`n")

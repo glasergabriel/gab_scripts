@@ -1,5 +1,5 @@
 #Requires -Version 5.1
-# Update-ExpectedBuilds.ps1 - version 1.11.1
+# Update-ExpectedBuilds.ps1 - version 1.12.0
 
 <#
 .SYNOPSIS
@@ -102,7 +102,7 @@
     Also shows which reference servers were read.
 
 .NOTES
-    Version 1.11.1. Windows PowerShell 5.1.
+    Version 1.12.0. Windows PowerShell 5.1.
     The "files" column also needs read access to the deployment package
     source share (the paths are checked with Test-Path).
     Needs: read access to the SCCM SMS Provider (WMI/DCOM to SiteServer),
@@ -134,8 +134,22 @@ param(
 
     [switch]$NoWrite,
 
-    [switch]$IncludeNotDeployed
+    [switch]$IncludeNotDeployed,
+    [Alias('Report')]
+    [switch]$SendReport
 )
+
+# -Report: send this run to InfraPortal (through Send-PortalReport.ps1)
+if ($SendReport -and -not $env:PORTAL_REPORT_ACTIVE -and $MyInvocation.InvocationName -ne '.') {
+    $PortalReport = @("$PSScriptRoot\..\Send-PortalReport.ps1", "$PSScriptRoot\Send-PortalReport.ps1") |
+        Where-Object { $PSScriptRoot -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+    if ($PortalReport) {
+        & $PortalReport -ScriptPath $PSCommandPath -Parameters $PSBoundParameters -Rest $args
+        exit $LASTEXITCODE
+    }
+    Write-Warning '-Report: Send-PortalReport.ps1 is not next to this script or one folder up. Nothing is sent.'
+}
+
 
 $ErrorActionPreference = 'Continue'
 
@@ -394,6 +408,8 @@ if (Test-Path -LiteralPath $SettingsPath -PathType Leaf) {
     try { $Settings = Import-PowerShellDataFile -LiteralPath $SettingsPath -ErrorAction Stop }
     catch { Write-Host "ERROR: settings file $SettingsPath could not be read: $($_.Exception.Message)" -ForegroundColor Red; exit 2 }
 }
+$globalHelper = Join-Path $PSScriptRoot '..\Common\Get-GlobalSettings.ps1'
+if (Test-Path -LiteralPath $globalHelper) { . $globalHelper; $Settings = Add-GlobalSettings $Settings }
 if (-not $SiteServer) {
     $SiteServer = [string]$Settings.SiteServer
     if (-not $SiteServer) {

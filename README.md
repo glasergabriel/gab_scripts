@@ -77,6 +77,23 @@ Later just run it again (`-WhatIf` shows what would change). Behind a proxy:
 
 Use at your own risk: run a script in its report or dry run mode first.
 
+## One settings file for all scripts
+
+Copy [gab_scripts.settings.example.psd1](gab_scripts.settings.example.psd1) to
+`gab_scripts.settings.psd1` in the top folder and fill it in once: the portal
+address for `-Report`, and the mail settings for `-Debug`. It is not in git and
+`Update-FromGitHub.ps1` never touches it.
+
+A parameter on the command line wins, then the script's own `*.settings.psd1`,
+then this file. A script reads it through
+[Common/Get-GlobalSettings.ps1](Common/Get-GlobalSettings.ps1), so a package that
+copies a single script needs that file and `gab_scripts.settings.psd1` too:
+
+```powershell
+$globalHelper = Join-Path $PSScriptRoot '..\Common\Get-GlobalSettings.ps1'
+if (Test-Path -LiteralPath $globalHelper) { . $globalHelper; $settings = Add-GlobalSettings $settings }
+```
+
 ## Script reports in InfraPortal
 
 ```powershell
@@ -88,7 +105,9 @@ bash Get-F5SsrsConfig.sh <virtual-server-name> --report
 ```
 
 The run then shows up on the **Script Reports** page of InfraPortal. Set the
-portal address once per computer (it is not in this public repository):
+portal address once per computer, as `PortalUrl` in the
+[settings file for all scripts](#one-settings-file-for-all-scripts), or as a
+machine variable:
 
 ```powershell
 [Environment]::SetEnvironmentVariable('INFRAPORTAL_URL', 'http://portal.corp.example', 'Machine')

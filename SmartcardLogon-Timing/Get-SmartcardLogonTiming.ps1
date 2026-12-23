@@ -69,10 +69,24 @@ param(
     [string[]]$MailTo,
     [string]$MailFrom,
     [string]$SmtpServer,
-    [switch]$FunctionsOnly
+    [switch]$FunctionsOnly,
+    [Alias('Report')]
+    [switch]$SendReport
 )
 
-$ScriptVersion = '1.3.0'
+# -Report: send this run to InfraPortal (through Send-PortalReport.ps1)
+if ($SendReport -and -not $env:PORTAL_REPORT_ACTIVE -and $MyInvocation.InvocationName -ne '.') {
+    $PortalReport = @("$PSScriptRoot\..\Send-PortalReport.ps1", "$PSScriptRoot\Send-PortalReport.ps1") |
+        Where-Object { $PSScriptRoot -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+    if ($PortalReport) {
+        & $PortalReport -ScriptPath $PSCommandPath -Parameters $PSBoundParameters -Rest $args
+        exit $LASTEXITCODE
+    }
+    Write-Warning '-Report: Send-PortalReport.ps1 is not next to this script or one folder up. Nothing is sent.'
+}
+
+
+$ScriptVersion = '1.4.0'
 $mailDebug = [bool]$PSBoundParameters['Debug']
 $DebugPreference = 'SilentlyContinue'
 $report = New-Object System.Collections.Generic.List[string]
@@ -438,6 +452,8 @@ function Send-DebugMail {
         try { $settings = Import-PowerShellDataFile -LiteralPath $file -ErrorAction Stop }
         catch { return "Debug mail: cannot read $file : $($_.Exception.Message)" }
     }
+    $globalHelper = Join-Path $PSScriptRoot '..\Common\Get-GlobalSettings.ps1'
+    if (Test-Path -LiteralPath $globalHelper) { . $globalHelper; $settings = Add-GlobalSettings $settings }
     $to = if ($MailTo) { $MailTo } else { @($settings.MailTo | Where-Object { $_ }) }
     if (-not $to) { return "Debug mail NOT sent: give -MailTo or set MailTo in $file" }
     $from = if ($MailFrom) { $MailFrom } elseif ($settings.MailFrom) { $settings.MailFrom }

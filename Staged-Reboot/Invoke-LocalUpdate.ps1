@@ -1,5 +1,5 @@
 #Requires -Version 5.1
-# Invoke-LocalUpdate.ps1 - version 1.4.0
+# Invoke-LocalUpdate.ps1 - version 1.5.0
 <#
 .SYNOPSIS
     Patches THIS server the way Staged-Reboot.ps1 does, run locally by a
@@ -111,12 +111,26 @@ param(
     [ValidateSet('Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday')][string]$TaskDay = 'Sunday',
     [ValidatePattern('^\d{1,2}:\d{2}$')][string]$TaskTime = '03:00',
     [switch]$UnregisterTask,
-    [string]$TaskName = 'Staged-Reboot local update'
+    [string]$TaskName = 'Staged-Reboot local update',
+    [Alias('Report')]
+    [switch]$SendReport
 )
+
+# -Report: send this run to InfraPortal (through Send-PortalReport.ps1)
+if ($SendReport -and -not $env:PORTAL_REPORT_ACTIVE -and $MyInvocation.InvocationName -ne '.') {
+    $PortalReport = @("$PSScriptRoot\..\Send-PortalReport.ps1", "$PSScriptRoot\Send-PortalReport.ps1") |
+        Where-Object { $PSScriptRoot -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+    if ($PortalReport) {
+        & $PortalReport -ScriptPath $PSCommandPath -Parameters $PSBoundParameters -Rest $args
+        exit $LASTEXITCODE
+    }
+    Write-Warning '-Report: Send-PortalReport.ps1 is not next to this script or one folder up. Nothing is sent.'
+}
+
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference    = 'SilentlyContinue'
-$ScriptVersion = '1.4.0'
+$ScriptVersion = '1.5.0'
 $Stamp   = Get-Date -Format 'yyyy-MM-dd_HHmmss'
 $EventSource = 'StagedReboot-Local'
 $AdminSids   = @('S-1-5-18', 'S-1-5-32-544')   # SYSTEM, Administrators
@@ -469,6 +483,15 @@ foreach ($N in 'BuildsPath', 'DistributionPoint') {
 # -MailTo a,b from a scheduled task arrives as one string
 $MailTo = @($MailTo | ForEach-Object { "$_" -split '[,;]' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 
+# -MailTo given: relay and sender may come from gab_scripts.settings.psd1
+if ($MailTo) {
+    $shared = @{}
+    $globalHelper = Join-Path $PSScriptRoot '..\Common\Get-GlobalSettings.ps1'
+    if (Test-Path -LiteralPath $globalHelper) { . $globalHelper; $shared = Add-GlobalSettings $shared }
+    if (-not $MailSmtpServer) { $MailSmtpServer = $shared.MailSmtpServer }
+    if (-not $MailFrom) { $MailFrom = $shared.MailFrom }
+}
+
 if ($RegisterTask -or $UnregisterTask) {
     $CheckName = "$TaskName - check after boot"
     if ($UnregisterTask) {
@@ -481,6 +504,7 @@ if ($RegisterTask -or $UnregisterTask) {
     if (-not $BuildsPath -or -not $DistributionPoint) { Write-Host '-RegisterTask needs -BuildsPath and -DistributionPoint.' -ForegroundColor Red; exit 1 }
     $Common = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -BuildsPath `"$BuildsPath`" -DistributionPoint `"$DistributionPoint`" -WorkDir `"$WorkDir`""
     if ($MailSmtpServer -and $MailTo -and $MailFrom) { $Common += " -MailSmtpServer `"$MailSmtpServer`" -MailTo `"$($MailTo -join ',')`" -MailFrom `"$MailFrom`"" }
+    if ($SendReport) { $Common += ' -Report' }
     $RunArgs = "$Common -Live -ShutdownGraceSeconds $ShutdownGraceSeconds$(if ($NoReboot) { ' -NoReboot' })"
     $Principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
     $Settings  = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Hours 4) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries

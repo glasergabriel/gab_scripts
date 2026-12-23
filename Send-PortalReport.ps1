@@ -1,4 +1,4 @@
-# Send-PortalReport.ps1 - version 1.0.0
+# Send-PortalReport.ps1 - version 1.1.0
 <#
 .SYNOPSIS
     Runs a script of this repository and sends what it reported to InfraPortal.
@@ -18,8 +18,8 @@
     The portal address is NOT in this repository (it is public). Set it once per
     computer, either
       [Environment]::SetEnvironmentVariable('INFRAPORTAL_URL', 'http://portal.corp.example', 'Machine')
-    or in portal-report.settings.psd1 next to this file:
-      @{ Url = 'http://portal.corp.example' }
+    or in gab_scripts.settings.psd1 next to this file:
+      @{ PortalUrl = 'http://portal.corp.example' }
 
     The account that runs the script must be in InfraPortal-Users,
     InfraPortal-Admins or InfraPortal-Reporters on the portal server
@@ -58,10 +58,10 @@ function Get-PortalReportUrl {
     $Url = $env:INFRAPORTAL_URL
     if (-not $Url) { $Url = [Environment]::GetEnvironmentVariable('INFRAPORTAL_URL', 'Machine') }
     if (-not $Url) {
-        $File = Join-Path $Folder 'portal-report.settings.psd1'
+        $File = Join-Path $Folder 'gab_scripts.settings.psd1'
         if (Test-Path -LiteralPath $File) {
-            try { $Url = (Import-PowerShellDataFile -LiteralPath $File -ErrorAction Stop).Url }
-            catch { Write-Warning "portal-report.settings.psd1 not readable: $($_.Exception.Message)" }
+            try { $Url = (Import-PowerShellDataFile -LiteralPath $File -ErrorAction Stop).PortalUrl }
+            catch { Write-Warning "gab_scripts.settings.psd1 not readable: $($_.Exception.Message)" }
         }
     }
     return "$Url".Trim().TrimEnd('/')
@@ -163,7 +163,7 @@ $PrParameters = @{}
 if ($Parameters) { foreach ($K in $Parameters.Keys) { $PrParameters[$K] = $Parameters[$K] } }
 $PrRest = @($Rest | Where-Object { $null -ne $_ })
 $PrUrl = Get-PortalReportUrl -Folder $PSScriptRoot
-if (-not $PrUrl) { Write-Warning 'No portal address (INFRAPORTAL_URL or portal-report.settings.psd1): the script runs, nothing is sent.' }
+if (-not $PrUrl) { Write-Warning 'No portal address (INFRAPORTAL_URL, or PortalUrl in gab_scripts.settings.psd1): the script runs, nothing is sent.' }
 $PrWasActive = $env:PORTAL_REPORT_ACTIVE
 $env:PORTAL_REPORT_ACTIVE = '1'
 $global:PortalReportFiles = @()

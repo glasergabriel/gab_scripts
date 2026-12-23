@@ -1,5 +1,5 @@
 #Requires -Version 5.1
-# Invoke-TestPlan.ps1 - version 1.1.6
+# Invoke-TestPlan.ps1 - version 1.2.0
 <#
 .SYNOPSIS
     Runs every test of test-plan.txt that changes NOTHING on a server, in
@@ -88,8 +88,22 @@ param(
     [System.Management.Automation.PSCredential]
     [System.Management.Automation.Credential()]
     $SqlCredential = [System.Management.Automation.PSCredential]::Empty,
-    [string]$SqlCredentialFile
+    [string]$SqlCredentialFile,
+    [Alias('Report')]
+    [switch]$SendReport
 )
+
+# -Report: send this run to InfraPortal (through Send-PortalReport.ps1)
+if ($SendReport -and -not $env:PORTAL_REPORT_ACTIVE -and $MyInvocation.InvocationName -ne '.') {
+    $PortalReport = @("$PSScriptRoot\..\Send-PortalReport.ps1", "$PSScriptRoot\Send-PortalReport.ps1") |
+        Where-Object { $PSScriptRoot -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+    if ($PortalReport) {
+        & $PortalReport -ScriptPath $PSCommandPath -Parameters $PSBoundParameters -Rest $args
+        exit $LASTEXITCODE
+    }
+    Write-Warning '-Report: Send-PortalReport.ps1 is not next to this script or one folder up. Nothing is sent.'
+}
+
 
 $ErrorActionPreference = 'Continue'
 $PlanVersion  = '1.1.6'
@@ -228,7 +242,13 @@ if ($MissingDocs.Count -gt 0) { Add-Result 'A1' 'WARN' "Not needed to run, but m
 
 $Settings = $null
 try {
-    $Settings = Import-PowerShellDataFile -LiteralPath $SettingsPath -ErrorAction Stop
+    $globalFile = Join-Path $Here '..\gab_scripts.settings.psd1'
+    $Settings = @{}
+    if ((Test-Path -LiteralPath $SettingsPath) -or -not (Test-Path -LiteralPath $globalFile)) {
+        $Settings = Import-PowerShellDataFile -LiteralPath $SettingsPath -ErrorAction Stop
+    }
+    $globalHelper = Join-Path $Here '..\Common\Get-GlobalSettings.ps1'
+    if (Test-Path -LiteralPath $globalHelper) { . $globalHelper; $Settings = Add-GlobalSettings $Settings }
     foreach ($K in 'MailSmtpServer', 'MailFrom', 'MailTo') { if ($Settings[$K]) { foreach ($V in @($Settings[$K])) { Add-MaskName $V; Add-MaskName (($V -split '@')[-1]) } } }
     if ($Settings.DomainSuffix) { Add-MaskName $Settings.DomainSuffix }
     if ($Settings.SiteServer) {

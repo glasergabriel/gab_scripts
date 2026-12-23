@@ -131,7 +131,7 @@ if ($SendReport -and -not $env:PORTAL_REPORT_ACTIVE -and $MyInvocation.Invocatio
 }
 
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '1.11.0'
+$ScriptVersion = '1.12.0'
 $script:SqlDown = [bool]$SkipSql
 
 # ---------------------------------------------------------------------------
@@ -1728,6 +1728,11 @@ if ($Anonymize) {
 # 6. Mail the report (only with -MailTo). Never the MAP file.
 # ---------------------------------------------------------------------------
 if ($MailTo) {
+    $shared = @{}
+    $globalHelper = Join-Path $PSScriptRoot '..\Common\Get-GlobalSettings.ps1'
+    if (Test-Path -LiteralPath $globalHelper) { . $globalHelper; $shared = Add-GlobalSettings $shared }
+    if (-not $PSBoundParameters.ContainsKey('SmtpServer') -and $shared.MailSmtpServer) { $SmtpServer = $shared.MailSmtpServer }
+    if (-not $MailFrom) { $MailFrom = $shared.MailFrom }
     $from = if ($MailFrom) { $MailFrom } elseif ($env:USERDNSDOMAIN) { "$($env:USERNAME)@$($env:USERDNSDOMAIN.ToLower())" } else { "$($env:USERNAME)@$($env:COMPUTERNAME)" }
     $checks = @(if ($report.Kerberos) { $report.Kerberos.Checks })
     $nFail  = @($checks | Where-Object { $_.Result -eq 'FAIL' }).Count

@@ -1,5 +1,5 @@
 #Requires -Version 5.1
-# Get-SccmClientStatus.ps1 - version 1.2.0
+# Get-SccmClientStatus.ps1 - version 1.3.0
 
 <#
 .SYNOPSIS
@@ -67,7 +67,7 @@
     .\Get-SccmClientStatus.ps1 -ComputerName pc-01, pc-02
 
 .NOTES
-    Version 1.2.0. Windows PowerShell 5.1. Needs local admin on the
+    Version 1.3.0. Windows PowerShell 5.1. Needs local admin on the
     computers (WinRM) and read access to the SCCM SMS Provider.
     Exit codes: 0 = done (computers that did not answer are warnings and
     rows of the CSV), 2 = no computers, a bad CSV or a bad -Kb.
@@ -80,8 +80,22 @@ param(
     [string]$SiteServer,
     [string]$SiteCode,
     [string]$OutputDir,
-    [switch]$NoGridView
+    [switch]$NoGridView,
+    [Alias('Report')]
+    [switch]$SendReport
 )
+
+# -Report: send this run to InfraPortal (through Send-PortalReport.ps1)
+if ($SendReport -and -not $env:PORTAL_REPORT_ACTIVE -and $MyInvocation.InvocationName -ne '.') {
+    $PortalReport = @("$PSScriptRoot\..\Send-PortalReport.ps1", "$PSScriptRoot\Send-PortalReport.ps1") |
+        Where-Object { $PSScriptRoot -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+    if ($PortalReport) {
+        & $PortalReport -ScriptPath $PSCommandPath -Parameters $PSBoundParameters -Rest $args
+        exit $LASTEXITCODE
+    }
+    Write-Warning '-Report: Send-PortalReport.ps1 is not next to this script or one folder up. Nothing is sent.'
+}
+
 
 # "<![LOG[msg]LOG]!><time="09:30:12.345-120" date="12-20-2026" ..." -> "12-20-2026 09:30:12 msg".
 # Any other line is returned as it is.
@@ -432,10 +446,14 @@ if ($Names.Count -eq 0) { Write-Host 'ERROR: no computers - give -CsvPath <waves
 
 if (-not $SiteServer) {
     $SettingsPath = Join-Path $Here 'Staged-Reboot.settings.psd1'
+    $Settings = @{}
     if (Test-Path -LiteralPath $SettingsPath -PathType Leaf) {
-        try { $SiteServer = [string](Import-PowerShellDataFile -LiteralPath $SettingsPath -ErrorAction Stop).SiteServer }
+        try { $Settings = Import-PowerShellDataFile -LiteralPath $SettingsPath -ErrorAction Stop }
         catch { Write-Warning "settings file $SettingsPath could not be read: $($_.Exception.Message)" }
     }
+    $globalHelper = Join-Path $Here '..\Common\Get-GlobalSettings.ps1'
+    if (Test-Path -LiteralPath $globalHelper) { . $globalHelper; $Settings = Add-GlobalSettings $Settings }
+    $SiteServer = [string]$Settings.SiteServer
 }
 
 # 1. On each computer

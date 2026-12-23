@@ -72,8 +72,22 @@ param(
     [string]$CsvPath,
     [string]$ScriptArguments = '',
     [switch]$CreateGmsa,
-    [string]$OutputDir = ''
+    [string]$OutputDir = '',
+    [Alias('Report')]
+    [switch]$SendReport
 )
+
+# -Report: send this run to InfraPortal (through Send-PortalReport.ps1)
+if ($SendReport -and -not $env:PORTAL_REPORT_ACTIVE -and $MyInvocation.InvocationName -ne '.') {
+    $PortalReport = @("$PSScriptRoot\..\Send-PortalReport.ps1", "$PSScriptRoot\Send-PortalReport.ps1") |
+        Where-Object { $PSScriptRoot -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+    if ($PortalReport) {
+        & $PortalReport -ScriptPath $PSCommandPath -Parameters $PSBoundParameters -Rest $args
+        exit $LASTEXITCODE
+    }
+    Write-Warning '-Report: Send-PortalReport.ps1 is not next to this script or one folder up. Nothing is sent.'
+}
+
 #Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 $ScriptPath = Join-Path $PSScriptRoot 'Staged-Reboot.ps1'
@@ -250,3 +264,4 @@ Write-Host 'Start a run and follow it:' -ForegroundColor Yellow
 Write-Host "  Start-ScheduledTask -TaskName '$TaskName'"
 Write-Host "  Get-ChildItem '$OutputDir\task_$Safe`_*.log' | Sort-Object LastWriteTime | Select-Object -Last 1 | Get-Content -Wait"
 Write-Host "  (Get-ScheduledTaskInfo -TaskName '$TaskName').LastTaskResult    # exit code: 0 ok, 3 attention, 1/2 aborted"
+exit 0

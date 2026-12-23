@@ -1,4 +1,4 @@
-# Staged-Reboot.ps1 - version 2.30.0   (keep in sync with $ScriptVersion below)
+# Staged-Reboot.ps1 - version 2.31.0   (keep in sync with $ScriptVersion below)
 
 <#
 .SYNOPSIS
@@ -332,8 +332,22 @@ param(
     # Windows account running the script signs in.
     [ValidateScript({ if (Test-Path -LiteralPath $_ -PathType Leaf) { $true } else { throw "vCenter credential file not found: $_" } })]
     [string]$VCenterCredentialFile,
-    [ValidateRange(5, 120)] [int]$PowerOffTimeoutMinutes = 30      # max wait for PoweredOff after the guest shutdown
+    [ValidateRange(5, 120)] [int]$PowerOffTimeoutMinutes = 30,
+    [Alias('Report')]
+    [switch]$SendReport      # max wait for PoweredOff after the guest shutdown
 )
+
+# -Report: send this run to InfraPortal (through Send-PortalReport.ps1)
+if ($SendReport -and -not $env:PORTAL_REPORT_ACTIVE -and $MyInvocation.InvocationName -ne '.') {
+    $PortalReport = @("$PSScriptRoot\..\Send-PortalReport.ps1", "$PSScriptRoot\Send-PortalReport.ps1") |
+        Where-Object { $PSScriptRoot -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+    if ($PortalReport) {
+        & $PortalReport -ScriptPath $PSCommandPath -Parameters $PSBoundParameters -Rest $args
+        exit $LASTEXITCODE
+    }
+    Write-Warning '-Report: Send-PortalReport.ps1 is not next to this script or one folder up. Nothing is sent.'
+}
+
 
 # ==============================================================================
 # PRODUCTION Staged Reboot & Verification Script for Target Servers
@@ -397,7 +411,7 @@ $ConfirmPreference     = "None"
 # stops at this record, so only this run's errors reach the debug log.
 $ErrorMarker = if ($Error.Count -gt 0) { $Error[0] } else { $null }
 
-$ScriptVersion = '2.30.0'
+$ScriptVersion = '2.31.0'
 
 # >>> EXECUTION SETTINGS (from parameters - see Get-Help .\Staged-Reboot.ps1 -Full) <<<
 $DryRun         = -not $Live           # no -Live = simulate only, NOTHING is changed on servers
@@ -414,6 +428,8 @@ if (Test-Path -LiteralPath $SettingsPath -PathType Leaf) {
         exit 1
     }
 }
+$globalHelper = Join-Path $PSScriptRoot '..\Common\Get-GlobalSettings.ps1'
+if (Test-Path -LiteralPath $globalHelper) { . $globalHelper; $LocalSettings = Add-GlobalSettings $LocalSettings }
 $DomainSuffixSource = 'parameter'
 if (-not $PSBoundParameters.ContainsKey('DomainSuffix')) {
     $DomainSuffixSource = 'none'

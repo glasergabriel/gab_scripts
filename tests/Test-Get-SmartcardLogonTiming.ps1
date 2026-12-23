@@ -76,6 +76,13 @@ Assert 'http urls are read from certificate extension text' (($urls -join ' ') -
 Assert 'a log that cannot be opened is reported, not treated as empty' ([bool](Get-LogProblem 'Microsoft-Windows-NoSuchLog/Operational'))
 Assert 'a readable log has no problem' (-not (Get-LogProblem 'Application'))
 
+# The card test: where the time jumps between certutil's lines
+function Line($Seconds, $Text) { [pscustomobject]@{ Seconds = $Seconds; Text = $Text } }
+$steps = @(Get-SlowStep -Lines @((Line 0.5 'Reader: A'), (Line 0.6 'Card: B'), (Line 90.6 'Verifying certificate'), (Line 91 ''), (Line 158 'done')) -MinSeconds 2)
+Assert 'each jump is listed with the lines around it' ($steps.Count -eq 2 -and $steps[0] -like '*90*Card: B*Verifying certificate*' -and $steps[1] -like '*67*done*')
+Assert 'a wait before the first line is a jump' (@(Get-SlowStep -Lines @(Line 30 'x') -MinSeconds 2)[0] -like '*30*start*x*')
+Assert 'no jumps, nothing listed' (@(Get-SlowStep -Lines @((Line 0.1 'a'), (Line 0.2 'b')) -MinSeconds 2).Count -eq 0)
+
 if ($script:Failed) { Write-Host "$script:Failed check(s) failed"; exit 1 }
 Write-Host 'All checks passed'
 exit 0

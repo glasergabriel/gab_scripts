@@ -17,6 +17,15 @@ default 30), `-SkipNetworkTests`, `-Debug` (mails the output; copy
 names, addresses, paths and URLs replaced by placeholders such as
 `<computer-1>`; the console shows the real ones.
 
+To see why reading the card is slow (for example over RDP), add `-CardTest`:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\Get-SmartcardLogonTiming.ps1 -CardTest
+```
+
+It times `certutil -scinfo -silent` and lists each wait of 2 seconds or more,
+with certificate checks from the CAPI2 log if that is on.
+
 Exit code 1 means at least one slow logon, so a deploy tool can flag the PC.
 2 means no logons were found.
 

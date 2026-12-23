@@ -59,6 +59,7 @@ function Protect-DebugText {
     $Text = & $swap $Text '\bS-1-5-21(?:-\d+)+' 'sid'
     $Text = & $swap $Text '(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b' 'guid'
     $Text = & $swap $Text '(?i)\b[0-9a-f]{40}\b' 'thumbprint'
+    $Text = & $swap $Text '(?i)(?<=Serial Number: *)[0-9a-f]{8,}' 'serial'
 
     # Known names, longest first, with any DNS suffix after them
     $plain = 'SYSTEM', 'Administrator', 'WORKGROUP', 'User', 'MSSQLSERVER'

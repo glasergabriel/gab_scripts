@@ -27,6 +27,9 @@
     A logon longer than this is marked SLOW. Default 30.
 .PARAMETER SkipNetworkTests
     Only read the event logs.
+.PARAMETER CardTest
+    Also read the smartcard with certutil -scinfo -silent, time it and show
+    where it waited. Can take some minutes. Run with the card inserted.
 .PARAMETER MailTo
     Who gets the -Debug mail. Default: MailTo from the settings file.
 .PARAMETER MailFrom
@@ -50,13 +53,14 @@ param(
     [int]$Last = 5,
     [int]$SlowSeconds = 30,
     [switch]$SkipNetworkTests,
+    [switch]$CardTest,
     [string[]]$MailTo,
     [string]$MailFrom,
     [string]$SmtpServer,
     [switch]$FunctionsOnly
 )
 
-$ScriptVersion = '1.1.0'
+$ScriptVersion = '1.2.0'
 $mailDebug = [bool]$PSBoundParameters['Debug']
 $DebugPreference = 'SilentlyContinue'
 $report = New-Object System.Collections.Generic.List[string]
@@ -107,6 +111,35 @@ function New-Stage {
     param([string]$Name, [datetime]$From, [datetime]$To, $Seconds = $null)
     if ($null -eq $Seconds) { $Seconds = [math]::Round(($To - $From).TotalSeconds, 1) }
     [pscustomobject]@{ Name = $Name; Seconds = $Seconds; From = $From; To = $To }
+}
+
+# One line for each certificate check (CAPI2 task) of 1 second or more
+function Get-SlowCertificateCheck {
+    param($Events)
+    $tasks = $Events | Where-Object { $_ -and $_.Data.TaskId } | Group-Object { $_.Data.TaskId }
+    foreach ($task in $tasks) {
+        $times = @($task.Group | Sort-Object Time)
+        $seconds = [math]::Round(($times[-1].Time - $times[0].Time).TotalSeconds, 1)
+        if ($seconds -lt 1) { continue }
+        $urls = @($times | ForEach-Object { $_.Data.Url } | Where-Object { $_ } | Select-Object -Unique) -join ' '
+        $errors = @($times | ForEach-Object { $_.Data.Result } | Where-Object { $_ -and $_ -ne '0' } | Select-Object -Unique) -join ', '
+        $note = "$($times[0].Time.ToString('HH:mm:ss')) certificate check took ${seconds}s $urls"
+        if ($errors) { $note += " (error $errors)" }
+        $note
+    }
+}
+
+# Where a command waited: the gaps between its output lines
+function Get-SlowStep {
+    param($Lines, [double]$MinSeconds = 2)
+    $before = [pscustomobject]@{ Seconds = 0; Text = '(start)' }
+    foreach ($line in $Lines) {
+        $gap = $line.Seconds - $before.Seconds
+        if ($gap -ge $MinSeconds) {
+            "waited $([math]::Round($gap, 1))s after '$($before.Text.Trim())', before '$($line.Text.Trim())'"
+        }
+        $before = $line
+    }
 }
 
 # Splits the events into logons (one per User Profile Service logon notification)
@@ -183,18 +216,7 @@ function Get-LogonTiming {
         }
 
         # Certificate work (chain building, CRL and OCSP downloads) during the logon
-        $tasks = $window | Where-Object { $_.Source -eq 'CAPI2' -and $_.Time -le $last -and $_.Data.TaskId } |
-            Group-Object { $_.Data.TaskId }
-        foreach ($task in $tasks) {
-            $times = @($task.Group | Sort-Object Time)
-            $seconds = [math]::Round(($times[-1].Time - $times[0].Time).TotalSeconds, 1)
-            if ($seconds -lt 1) { continue }
-            $urls = @($times | ForEach-Object { $_.Data.Url } | Where-Object { $_ } | Select-Object -Unique) -join ' '
-            $errors = @($times | ForEach-Object { $_.Data.Result } | Where-Object { $_ -and $_ -ne '0' } | Select-Object -Unique) -join ', '
-            $note = "$($times[0].Time.ToString('HH:mm:ss')) certificate check took ${seconds}s $urls"
-            if ($errors) { $note += " (error $errors)" }
-            $notes += $note
-        }
+        $notes += @(Get-SlowCertificateCheck -Events @($window | Where-Object { $_.Source -eq 'CAPI2' -and $_.Time -le $last }))
 
         $logons += [pscustomobject]@{
             Start = $start; User = $user; TotalSeconds = $total; Slow = ($total -gt $SlowSeconds)
@@ -279,6 +301,25 @@ function Test-SmartcardNetwork {
         }
         Out-Report ('  {0:n1}s {1} : {2}' -f $timer.Elapsed.TotalSeconds, $url, $result)
     }
+}
+
+# Reads the card the way certutil does (card, certificates, revocation checks)
+# and shows where it waited. -silent: no PIN is asked.
+function Test-SmartcardCard {
+    Out-Report ''
+    Out-Report 'Card test (certutil -scinfo -silent), can take some minutes...'
+    $began = Get-Date
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    $lines = @(& certutil.exe -scinfo -silent 2>&1 | ForEach-Object {
+            [pscustomobject]@{ Seconds = $timer.Elapsed.TotalSeconds; Text = "$_" }
+        })
+    Out-Report ('  took {0:n1}s, {1} lines of output' -f $timer.Elapsed.TotalSeconds, $lines.Count)
+    if (-not ($lines | Where-Object { $_.Text -match 'CN=' })) { Out-Report '  no certificate was read from a card' }
+    foreach ($step in Get-SlowStep -Lines $lines -MinSeconds 2) { Out-Report "  $step" }
+
+    # What Windows itself recorded meanwhile; works even if certutil printed all at once
+    $checks = @(Read-LogEvents CAPI2 @{ LogName = $Capi2Log; StartTime = $began } 20000)
+    foreach ($note in Get-SlowCertificateCheck -Events $checks) { Out-Report "  ! $note" }
 }
 
 # Mails the report. Says what happened; never throws.
@@ -366,6 +407,12 @@ if ($capi2 -and -not $capi2.IsEnabled) {
 if (-not $SkipNetworkTests) {
     try { Test-SmartcardNetwork }
     catch { Out-Report "  Network checks failed: $($_.Exception.Message)" }
+}
+if ($CardTest) {
+    $script:unread = @()
+    try { Test-SmartcardCard }
+    catch { Out-Report "  Card test failed: $($_.Exception.Message)" }
+    foreach ($line in $script:unread) { Out-Report "  could not read $line" }
 }
 
 if ($mailDebug) { Write-Output (Send-DebugMail) }

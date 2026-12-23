@@ -45,7 +45,8 @@ account: its SQL login and permissions, or Kerberos.
 ```
 
 This adds the PowerShell version and the full connection error to the output and
-mails all of it when the script ends. Server and database names are not masked.
+mails all of it when the script ends. The mail has names, addresses, paths and URLs replaced by placeholders such as
+`<computer-1>`; the console shows the real ones.
 
 Set the address once: copy `Get-SccmSqlCheck.settings.example.psd1` to
 `Get-SccmSqlCheck.settings.psd1` and edit it, or pass `-MailTo` (and

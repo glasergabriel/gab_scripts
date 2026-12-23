@@ -15,8 +15,9 @@
     connects with its own account and driver: "Connected OK" does not rule out
     a permission, driver or certificate problem.
     -Debug (common parameter): adds details to the output (PowerShell version,
-    full connection error) and mails all of it at the end. Server and database
-    names are not masked. Mail settings come from -MailTo / -MailFrom /
+    full connection error) and mails all of it at the end, with names,
+    addresses and paths replaced by placeholders
+    (..\Common\Protect-DebugText.ps1). Mail settings come from -MailTo / -MailFrom /
     -SmtpServer or from Get-SccmSqlCheck.settings.psd1 next to the script
     (copy the .example file).
 .PARAMETER AsSystem
@@ -46,7 +47,7 @@ param(
     [string]$SmtpServer
 )
 
-$ScriptVersion = '1.5.0'
+$ScriptVersion = '1.6.0'
 $mailDebug = [bool]$PSBoundParameters['Debug']
 $DebugPreference = 'SilentlyContinue'
 $report = New-Object System.Collections.Generic.List[string]
@@ -71,13 +72,27 @@ function Send-DebugMail {
             elseif ($env:USERDNSDOMAIN) { "$($env:USERNAME)@$($env:USERDNSDOMAIN.ToLower())" }
             else { "$($env:USERNAME)@$($env:COMPUTERNAME)" }
     $relay = if ($SmtpServer) { $SmtpServer } elseif ($settings.MailSmtpServer) { $settings.MailSmtpServer } else { 'email' }
+    # The mail carries no company data; if that cannot be ensured, nothing is sent
+    try {
+        $ErrorActionPreference = 'Stop'
+        . (Join-Path $PSScriptRoot '..\Common\Protect-DebugText.ps1')
+        $known = @{}
+        $code = (Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\SMS\Identification' -ErrorAction SilentlyContinue).'Site Code'
+        if ($code) { $known[$code] = 'site' }
+        if ($sqlHost) { $known[$sqlHost] = 'server' }
+        if ($instance) { $known[$instance] = 'instance' }
+        if ($database) { $known[$database] = 'database' }
+        $body = Protect-DebugText -Text ($report -join "`r`n") -Known (Get-DebugKnownNames $known)
+    } catch {
+        return "Debug mail NOT sent: cannot mask the report: $($_.Exception.Message)"
+    }
     $mail = @{
         SmtpServer    = $relay
         Port          = if ($settings.MailPort) { [int]$settings.MailPort } else { 25 }
         From          = $from
         To            = $to
-        Subject       = "Get-SccmSqlCheck $ScriptVersion debug - $env:COMPUTERNAME"
-        Body          = $report -join "`r`n"
+        Subject       = "Get-SccmSqlCheck $ScriptVersion debug"
+        Body          = $body
         Encoding      = [System.Text.Encoding]::UTF8
         ErrorAction   = 'Stop'
         WarningAction = 'SilentlyContinue'

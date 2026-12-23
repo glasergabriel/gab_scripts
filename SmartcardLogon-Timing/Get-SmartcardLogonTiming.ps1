@@ -16,8 +16,9 @@
     Time before you press Enter on the PIN, and time after the desktop appears,
     are not measured.
 
-    -Debug (common parameter): mails the output. User names, computer names and
-    URLs are not masked. Mail settings come from -MailTo / -MailFrom /
+    -Debug (common parameter): mails the output with names, addresses, paths
+    and URLs replaced by placeholders (..\Common\Protect-DebugText.ps1); the
+    console shows the real ones. Mail settings come from -MailTo / -MailFrom /
     -SmtpServer or from Get-SmartcardLogonTiming.settings.psd1 next to the
     script (copy the .example file).
 .PARAMETER Last
@@ -55,7 +56,7 @@ param(
     [switch]$FunctionsOnly
 )
 
-$ScriptVersion = '1.0.0'
+$ScriptVersion = '1.1.0'
 $mailDebug = [bool]$PSBoundParameters['Debug']
 $DebugPreference = 'SilentlyContinue'
 $report = New-Object System.Collections.Generic.List[string]
@@ -294,13 +295,22 @@ function Send-DebugMail {
             elseif ($env:USERDNSDOMAIN) { "$($env:USERNAME)@$($env:USERDNSDOMAIN.ToLower())" }
             else { "$($env:USERNAME)@$($env:COMPUTERNAME)" }
     $relay = if ($SmtpServer) { $SmtpServer } elseif ($settings.MailSmtpServer) { $settings.MailSmtpServer } else { 'email' }
+    # The mail carries no company data; if that cannot be ensured, nothing is sent
+    try {
+        $ErrorActionPreference = 'Stop'
+        . (Join-Path $PSScriptRoot '..\Common\Protect-DebugText.ps1')
+        $known = @{}
+        $body = Protect-DebugText -Text ($report -join "`r`n") -Known (Get-DebugKnownNames $known)
+    } catch {
+        return "Debug mail NOT sent: cannot mask the report: $($_.Exception.Message)"
+    }
     $mail = @{
         SmtpServer    = $relay
         Port          = if ($settings.MailPort) { [int]$settings.MailPort } else { 25 }
         From          = $from
         To            = $to
-        Subject       = "Get-SmartcardLogonTiming $ScriptVersion debug - $env:COMPUTERNAME"
-        Body          = $report -join "`r`n"
+        Subject       = "Get-SmartcardLogonTiming $ScriptVersion debug"
+        Body          = $body
         Encoding      = [System.Text.Encoding]::UTF8
         ErrorAction   = 'Stop'
         WarningAction = 'SilentlyContinue'

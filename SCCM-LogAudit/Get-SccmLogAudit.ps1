@@ -17,8 +17,9 @@
     Logs in the CMTrace format say what is an error. The other site logs do not,
     so there an "error" is a line with a word such as error or failed: read the
     message before acting on it.
-    -Debug (common parameter): mails the report at the end. Names are not
-    masked. Mail settings come from -MailTo / -MailFrom / -SmtpServer or from
+    -Debug (common parameter): mails the report at the end, with names,
+    addresses and paths replaced by placeholders
+    (..\Common\Protect-DebugText.ps1). Mail settings come from -MailTo / -MailFrom / -SmtpServer or from
     Get-SccmLogAudit.settings.psd1 next to the script (copy the .example file).
 .PARAMETER Since
     Start of the period, for example '2026-12-23 14:40'. Default: -Hours ago.
@@ -47,7 +48,7 @@ param(
     [string]$SmtpServer
 )
 
-$ScriptVersion = '1.1.1'
+$ScriptVersion = '1.2.0'
 $mailDebug = [bool]$PSBoundParameters['Debug']
 $DebugPreference = 'SilentlyContinue'
 if (-not $PSBoundParameters.ContainsKey('Since')) { $Since = (Get-Date).AddHours(-$Hours) }
@@ -73,13 +74,26 @@ function Send-DebugMail {
             elseif ($env:USERDNSDOMAIN) { "$($env:USERNAME)@$($env:USERDNSDOMAIN.ToLower())" }
             else { "$($env:USERNAME)@$($env:COMPUTERNAME)" }
     $relay = if ($SmtpServer) { $SmtpServer } elseif ($settings.MailSmtpServer) { $settings.MailSmtpServer } else { 'email' }
+    # The mail carries no company data; if that cannot be ensured, nothing is sent
+    try {
+        $ErrorActionPreference = 'Stop'
+        . (Join-Path $PSScriptRoot '..\Common\Protect-DebugText.ps1')
+        $known = @{}
+        $id = Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\SMS\Identification' -ErrorAction SilentlyContinue
+        if ($id.'Site Code') { $known[$id.'Site Code'] = 'site' }
+        if ($id.'Site Name') { $known[$id.'Site Name'] = 'sitename' }
+        if ($id.'Site Server') { $known[$id.'Site Server'] = 'server' }
+        $body = Protect-DebugText -Text ($report -join "`r`n") -Known (Get-DebugKnownNames $known)
+    } catch {
+        return "Debug mail NOT sent: cannot mask the report: $($_.Exception.Message)"
+    }
     $mail = @{
         SmtpServer    = $relay
         Port          = if ($settings.MailPort) { [int]$settings.MailPort } else { 25 }
         From          = $from
         To            = $to
-        Subject       = "Get-SccmLogAudit $ScriptVersion debug - $env:COMPUTERNAME"
-        Body          = $report -join "`r`n"
+        Subject       = "Get-SccmLogAudit $ScriptVersion debug"
+        Body          = $body
         Encoding      = [System.Text.Encoding]::UTF8
         ErrorAction   = 'Stop'
         WarningAction = 'SilentlyContinue'

@@ -13,7 +13,9 @@ powershell -ExecutionPolicy Bypass -File .\Get-SmartcardLogonTiming.ps1
 Options: `-Last 10` (logons to show, default 5), `-SlowSeconds 45` (limit,
 default 30), `-SkipNetworkTests`, `-Debug` (mails the output; copy
 `Get-SmartcardLogonTiming.settings.example.psd1` to
-`Get-SmartcardLogonTiming.settings.psd1` first).
+`Get-SmartcardLogonTiming.settings.psd1` first). The mail has
+names, addresses, paths and URLs replaced by placeholders such as
+`<computer-1>`; the console shows the real ones.
 
 Exit code 1 means at least one slow logon, so a deploy tool can flag the PC.
 2 means no logons were found.

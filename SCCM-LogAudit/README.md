@@ -2,7 +2,9 @@
 
 A read-only health check of a Configuration Manager site server from its logs:
 services, the main site logs, the logs with the most errors (with their most
-frequent messages) and inboxes holding many files.
+frequent messages) and inboxes holding many files, with the age of their files
+and the change since the previous run (saved in
+`Get-SccmLogAudit.previous.json` next to the script).
 
 Run it on the site server in an elevated 64-bit Windows PowerShell:
 

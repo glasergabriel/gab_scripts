@@ -4,11 +4,16 @@
 .DESCRIPTION
     Run on the site server, elevated. Reports, for the period since -Since:
       1. the site's services,
-      2. the main site logs: last write time and number of errors,
-      3. every log with errors, worst first, with its most frequent messages,
-      4. inboxes holding many files (a sign that a component is not keeping up).
+      2. the main site logs: last write time and number of errors; for a
+         missing one, the older files of that name,
+      3. the logs with errors, worst first, then any other main log with errors,
+         each with its most frequent messages and when each was last written,
+      4. inboxes holding many files (a sign that a component is not keeping up),
+         with the age of their files and the change since the previous run.
     Reads the site's Logs folder and, when a management point or client is on
-    this computer, its CCM logs. Changes nothing.
+    this computer, its CCM logs. Changes nothing on the site; it only saves the
+    inbox counts next to itself (Get-SccmLogAudit.previous.json) for the next
+    run to compare with.
     Logs in the CMTrace format say what is an error. The other site logs do not,
     so there an "error" is a line with a word such as error or failed: read the
     message before acting on it.
@@ -42,7 +47,7 @@ param(
     [string]$SmtpServer
 )
 
-$ScriptVersion = '1.0.0'
+$ScriptVersion = '1.1.0'
 $mailDebug = [bool]$PSBoundParameters['Debug']
 $DebugPreference = 'SilentlyContinue'
 if (-not $PSBoundParameters.ContainsKey('Since')) { $Since = (Get-Date).AddHours(-$Hours) }
@@ -137,6 +142,23 @@ function Read-LogProblems {
     return $found.ToArray()
 }
 
+# A log's counts and its three most frequent error messages
+function Out-LogErrors {
+    param($Log)
+    $last = ($Log.Errors | Measure-Object -Property Time -Maximum).Maximum
+    Out-Report ''
+    Out-Report "$(Split-Path -Leaf $Log.Path): $($Log.Count) errors, $($Log.Warnings) warnings, last error $($last.ToString('MM-dd HH:mm:ss'))"
+    # Messages that differ only in numbers and ids count as one
+    $groups = $Log.Errors | Group-Object -Property { $_.Message -replace '\{?[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\}?', '#' -replace '\d+', '#' } |
+        Sort-Object -Property Count -Descending | Select-Object -First 3
+    foreach ($group in $groups) {
+        $text = $group.Group[-1].Message
+        if ($text.Length -gt 220) { $text = $text.Substring(0, 220) + '...' }
+        $seen = ($group.Group | Measure-Object -Property Time -Maximum).Maximum
+        Out-Report "  $($group.Count) x (last $($seen.ToString('HH:mm'))) $text"
+    }
+}
+
 # Every end of the script goes through here
 function Complete-Run {
     param([int]$Code)
@@ -183,9 +205,17 @@ foreach ($file in $files) {
 
 Out-Report ''
 Out-Report '=== Main logs (last write | errors in the period) ==='
-foreach ($name in 'smsexec', 'sitecomp', 'hman', 'sitectrl', 'smsdbmon', 'statmgr', 'SMSProv', 'CMUpdate', 'mpcontrol', 'ddm', 'colleval', 'distmgr', 'PkgXferMgr', 'wsyncmgr', 'SmsAdminUI') {
+$mainLogs = 'smsexec', 'sitecomp', 'hman', 'sitectrl', 'smsdbmon', 'statmgr', 'SMSProv', 'CMUpdate', 'mpcontrol', 'ddm', 'colleval', 'distmgr', 'PkgXferMgr', 'wsyncmgr', 'SmsAdminUI'
+foreach ($name in $mainLogs) {
     $file = $files | Where-Object { $_.Name -eq "$name.log" } | Select-Object -First 1
-    if (-not $file) { Out-Report ('  {0,-16} not found' -f $name); continue }
+    if (-not $file) {
+        $older = $folders | ForEach-Object { Get-ChildItem -LiteralPath $_ -File -ErrorAction SilentlyContinue } |
+            Where-Object { $_.Name -like "$name.*" -or $_.Name -like "$name-*" } |
+            Sort-Object -Property LastWriteTime -Descending | Select-Object -First 1
+        $hint = if ($older) { "; newest of that name: $($older.Name), $($older.LastWriteTime.ToString('MM-dd HH:mm'))" }
+        Out-Report ('  {0,-16} not found{1}' -f $name, $hint)
+        continue
+    }
     $errors = @($results[$file.FullName] | Where-Object { $_.Level -eq 'error' }).Count
     Out-Report ('  {0,-16} {1} | {2}' -f $name, $file.LastWriteTime.ToString('MM-dd HH:mm'), $errors)
 }
@@ -197,29 +227,46 @@ $ranked = @(foreach ($path in $results.Keys) {
         if ($errors) { [pscustomobject]@{ Path = $path; Errors = $errors; Count = $errors.Count; Warnings = $results[$path].Count - $errors.Count } }
     }) | Sort-Object -Property Count -Descending
 if (-not $ranked) { Out-Report '  none' }
-foreach ($log in ($ranked | Select-Object -First $Top)) {
-    $last = ($log.Errors | Measure-Object -Property Time -Maximum).Maximum
-    Out-Report ''
-    Out-Report "$(Split-Path -Leaf $log.Path): $($log.Count) errors, $($log.Warnings) warnings, last error $($last.ToString('MM-dd HH:mm:ss'))"
-    # Messages that differ only in numbers and ids count as one
-    $groups = $log.Errors | Group-Object -Property { $_.Message -replace '\{?[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\}?', '#' -replace '\d+', '#' } |
-        Sort-Object -Property Count -Descending | Select-Object -First 3
-    foreach ($group in $groups) {
-        $text = $group.Group[-1].Message
-        if ($text.Length -gt 220) { $text = $text.Substring(0, 220) + '...' }
-        Out-Report "  $($group.Count) x $text"
-    }
-}
-if (@($ranked).Count -gt $Top) { Out-Report ''; Out-Report "  and $(@($ranked).Count - $Top) more logs with errors (-Top to see them)" }
+$shown = @($ranked | Select-Object -First $Top)
+$shown += @($ranked | Select-Object -Skip $Top |
+    Where-Object { $mainLogs -contains [System.IO.Path]::GetFileNameWithoutExtension($_.Path) })
+foreach ($log in $shown) { Out-LogErrors -Log $log }
+if (@($ranked).Count -gt $shown.Count) { Out-Report ''; Out-Report "  and $(@($ranked).Count - $shown.Count) more logs with errors (-Top to see them)" }
 
 Out-Report ''
 Out-Report "=== Inboxes with $InboxFiles files or more ==="
 $inboxes = if ($siteDir) { Join-Path $siteDir 'inboxes' }
 if ($inboxes -and (Test-Path -LiteralPath $inboxes)) {
-    $busy = @(Get-ChildItem -LiteralPath $inboxes -Recurse -File -ErrorAction SilentlyContinue |
-        Group-Object -Property DirectoryName | Where-Object { $_.Count -ge $InboxFiles } | Sort-Object -Property Count -Descending)
-    if (-not $busy) { Out-Report '  none' }
-    foreach ($folder in $busy) { Out-Report "  $($folder.Count) files | $($folder.Name)" }
+    $stateFile = Join-Path $PSScriptRoot 'Get-SccmLogAudit.previous.json'
+    $previous = $null
+    if (Test-Path -LiteralPath $stateFile) {
+        try { $previous = Get-Content -LiteralPath $stateFile -Raw -ErrorAction Stop | ConvertFrom-Json } catch { $previous = $null }
+    }
+    if ($previous) { Out-Report "  change is since the run of $($previous.Time)" }
+
+    $all = @(Get-ChildItem -LiteralPath $inboxes -Recurse -File -ErrorAction SilentlyContinue | Group-Object -Property DirectoryName)
+    $counts = @{}
+    foreach ($folder in $all) { $counts[$folder.Name] = $folder.Count }
+    # A folder that was busy last time is shown even when it has emptied since
+    $before = @{}
+    if ($previous) { foreach ($item in $previous.Folders) { $before[$item.Name] = [int]$item.Count } }
+
+    $busy = @($all | Where-Object { $_.Count -ge $InboxFiles -or $before[$_.Name] -ge $InboxFiles } | Sort-Object -Property Count -Descending)
+    $emptied = @($before.Keys | Where-Object { $before[$_] -ge $InboxFiles -and -not $counts.ContainsKey($_) })
+    if (-not $busy -and -not $emptied) { Out-Report '  none' }
+    foreach ($folder in $busy) {
+        $times = $folder.Group | Measure-Object -Property LastWriteTime -Minimum -Maximum
+        $change = if ($before.ContainsKey($folder.Name)) { ' | change {0:+#;-#;0}' -f ($folder.Count - $before[$folder.Name]) }
+        Out-Report "  $($folder.Count) files$change | oldest $($times.Minimum.ToString('MM-dd HH:mm')), newest $($times.Maximum.ToString('MM-dd HH:mm')) | $($folder.Name)"
+    }
+    foreach ($name in $emptied) { Out-Report "  0 files | change -$($before[$name]) | $name" }
+
+    $state = @{
+        Time    = (Get-Date -Format 'MM-dd-yyyy HH:mm')
+        Folders = @($all | Where-Object { $_.Count -ge $InboxFiles } | ForEach-Object { @{ Name = $_.Name; Count = $_.Count } })
+    }
+    try { $state | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $stateFile -Encoding UTF8 -ErrorAction Stop }
+    catch { Out-Report "  counts not saved for the next run: $($_.Exception.Message)" }
 } else {
     Out-Report '  inboxes folder not found'
 }

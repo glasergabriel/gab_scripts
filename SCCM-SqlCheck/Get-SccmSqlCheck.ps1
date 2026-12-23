@@ -4,7 +4,10 @@
 .DESCRIPTION
     Run on the site server, elevated. Reads the site's SQL server and database
     from the registry, lists local SQL and SMS services, and opens one
-    connection to the database. Changes nothing.
+    connection to the database. Then shows the latest SQL lines of the site's
+    smsexec.log and, when SQL Server is on this computer, the latest login,
+    SSPI, certificate, encryption and error lines of its ERRORLOG.
+    Changes nothing.
     The connection uses your account and the .NET SqlClient, while the site
     connects with its own account and driver: "Connected OK" does not rule out
     a permission, driver or certificate problem.
@@ -25,6 +28,8 @@
     .\Get-SccmSqlCheck.ps1 -Debug
 .NOTES
     Exit codes: 0 = connected, 1 = not connected or site settings not found.
+    The log sections do not change the exit code: 0 with errors in smsexec.log
+    means your account connects and the site still may not.
     A failed mail does not change the exit code.
 #>
 [CmdletBinding()]
@@ -34,7 +39,7 @@ param(
     [string]$SmtpServer
 )
 
-$version = '1.1.0'
+$version = '1.2.0'
 $mailDebug = [bool]$PSBoundParameters['Debug']
 $DebugPreference = 'SilentlyContinue'
 $report = New-Object System.Collections.Generic.List[string]
@@ -79,6 +84,22 @@ function Send-DebugMail {
     }
 }
 
+# Adds the last matching lines of a log file to the report; never throws.
+function Out-LogLines {
+    param([string]$Title, [string]$Path, [string]$Pattern, [int]$Last, [int]$Tail = 0)
+    Out-Report ''
+    Out-Report "$Title ($Path):"
+    try {
+        $read = @{ LiteralPath = $Path; ErrorAction = 'Stop' }
+        if ($Tail) { $read.Tail = $Tail }
+        $found = @(Get-Content @read | Select-String -Pattern $Pattern | Select-Object -Last $Last)
+        if (-not $found) { Out-Report '  no matching lines' }
+        foreach ($match in $found) { Out-Report "  $($match.Line)" }
+    } catch {
+        Out-Report "  cannot read: $($_.Exception.Message)"
+    }
+}
+
 # Every end of the script goes through here
 function Complete-Run {
     param([int]$Code)
@@ -90,8 +111,9 @@ function Complete-Run {
 }
 
 Out-Report "Get-SccmSqlCheck $version | Computer: $env:COMPUTERNAME | Run as: $([Security.Principal.WindowsIdentity]::GetCurrent().Name)"
+Out-Report "Run time: $(Get-Date -Format 'MM-dd-yyyy HH:mm:ss') (compare with the times in the logs)"
 if ($mailDebug) {
-    Out-Report "PowerShell $($PSVersionTable.PSVersion) | 64-bit process: $([Environment]::Is64BitProcess) | $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
+    Out-Report "PowerShell $($PSVersionTable.PSVersion) | 64-bit process: $([Environment]::Is64BitProcess)"
 }
 
 $key = 'HKLM:\SOFTWARE\Microsoft\SMS\SQL Server'
@@ -130,5 +152,29 @@ try {
     $code = 1
 } finally {
     $connection.Close()
+}
+
+# What the site itself reports
+$siteDir = (Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\SMS\Identification' -ErrorAction SilentlyContinue).'Installation Directory'
+if ($siteDir) {
+    Out-LogLines -Title 'Site log, latest SQL lines' -Path (Join-Path $siteDir 'Logs\smsexec.log') -Pattern 'SQL' -Last 8 -Tail 300
+} else {
+    Out-Report 'Site log: installation directory not found in the registry.'
+}
+
+# What SQL Server recorded. Its ERRORLOG is only readable on the SQL computer.
+$sqlHost = ($site.Server -split '[.,\\]')[0]
+if ($sqlHost -eq $env:COMPUTERNAME) {
+    $instanceName = if ($instance) { $instance } else { 'MSSQLSERVER' }
+    $root = 'HKLM:\SOFTWARE\Microsoft\Microsoft SQL Server'
+    $id = (Get-ItemProperty -Path "$root\Instance Names\SQL" -ErrorAction SilentlyContinue).$instanceName
+    $startup = if ($id) { (Get-ItemProperty -Path "$root\$id\MSSQLServer\Parameters" -ErrorAction SilentlyContinue).SQLArg1 }
+    if ($startup -like '-e*') {
+        Out-LogLines -Title 'SQL ERRORLOG, latest matching lines' -Path $startup.Substring(2) -Pattern 'Login failed|SSPI|certificate|encrypt|Error:' -Last 30
+    } else {
+        Out-Report "SQL ERRORLOG: path of instance $instanceName not found in the registry."
+    }
+} else {
+    Out-Report "SQL ERRORLOG: not read, SQL Server is on $sqlHost. Check it there."
 }
 Complete-Run $code

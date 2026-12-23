@@ -11,7 +11,13 @@ Use when Configuration Manager logs (`smsexec.log`, `sitecomp.log`,
 ```
 
 It prints the site's SQL server and database (from the registry), the local SQL
-and SMS services, and the result of one connection attempt.
+and SMS services, the result of one connection attempt, the latest SQL lines of
+`smsexec.log` and, when SQL Server is on the same computer, the latest login,
+SSPI, certificate, encryption and error lines of its `ERRORLOG`.
+
+In the `ERRORLOG`, `Login failed` or `SSPI` points to the site server's computer
+account, its SQL permissions or Kerberos (SPNs); `certificate` or `encrypt`
+points to the SQL certificate and the newer drivers the site uses.
 
 ## Mail the result (`-Debug`)
 
@@ -30,4 +36,4 @@ Set the address once: copy `Get-SccmSqlCheck.settings.example.psd1` to
 
 The connection uses your account and the .NET SqlClient, while the site uses its
 own account and driver. `Connected OK` therefore does not rule out a permission,
-driver or certificate problem; check the SQL Server `ERRORLOG` next.
+driver or certificate problem; read the two log sections.

@@ -9,6 +9,10 @@ own README.
 2. **`-Debug` mails me.** Run with `-Debug`, a script mails me its debug output
    when it ends. The mail address and SMTP relay come from a parameter or a
    local settings file, never from this public repository.
+   **The debug output shows no company data:** no computer, server or domain
+   names, no IP addresses, no user names, no paths or URLs with those in them,
+   and nothing else that identifies the company. This covers the mail subject and
+   text; each one is replaced by a placeholder such as `<server-1>`.
 3. **Updated with `Update-FromGitHub.ps1`.** Every script reaches a computer and
    is updated by [Update-FromGitHub.ps1](Update-FromGitHub.ps1), not by copying
    single files. So a script lives in its own folder here, and keeps local
@@ -24,7 +28,9 @@ $DebugPreference = 'SilentlyContinue'
 ```
 
 The scripts for Linux (Python and shell) are not PowerShell, so rule 1 does not
-apply to them. Not every older script follows rule 2 yet.
+apply to them. Not every script follows rule 2 yet: the debug mail of
+`SCCM-SqlCheck`, `SCCM-LogAudit` and `SmartcardLogon-Timing` still shows real
+names.
 
 ## Scripts
 

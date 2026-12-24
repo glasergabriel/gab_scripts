@@ -57,7 +57,6 @@ read a mail before forwarding it outside the company.
 | [SCCM-LogAudit](SCCM-LogAudit/) | Read-only health check of a Configuration Manager site server from its logs: services, errors per log with the most frequent messages, inbox backlog. |
 | [Staged-Reboot](Staged-Reboot/) | Monthly Windows Update automation: staged, verified reboot of servers in waves, with F5 drain, SQL Server Always On maintenance and a check that the latest build is installed. Dry run unless `-Live`. |
 | [SmartcardLogon-Timing](SmartcardLogon-Timing/) | Read-only timing of recent logons on a PC with a slow smartcard logon: authentication, profile, Group Policy, scripts, Winlogon subscribers, certificate checks, and the certificate's revocation URLs. |
-| [Proxy-F5-Forcepoint](Proxy-F5-Forcepoint/) | Temporary diagnostics for proxy CONNECT resets: F5 BIG-IP capture, Windows client test and Forcepoint Content Gateway checks. Changes no configuration. |
 
 ## Get or update the scripts on a computer
 

@@ -41,8 +41,9 @@ not listening on port 8080.
 ## Take a dead proxy out of the pool (changes production)
 
 Use this when `resets.txt` shows `TCP retransmit timeout` towards one pool
-member. Forcing the member offline sends new connections to the other members,
-which then carry the whole load. Active connections are left open.
+member. **First make sure another member is enabled and works**: if every other
+member shows `session user-disabled`, forcing this one offline stops the whole
+proxy. Find out why the others were disabled before enabling them.
 
 Get the member's exact name and priority group:
 
@@ -50,7 +51,14 @@ Get the member's exact name and priority group:
 tmsh list ltm pool Proxys-Taxes members
 ```
 
-Force it offline (replace `<member>`, for example `proxy1:8080`):
+Enable a working member first (for example `IP-56.82:webcache`), and test it:
+
+```bash
+tmsh modify ltm pool Proxys-Taxes members modify { <good_member> { session user-enabled } }
+```
+
+Then force the dead one offline (for example `IP-56.81:webcache`). New
+connections go to the enabled members; active connections are left open.
 
 ```bash
 tmsh modify ltm pool Proxys-Taxes members modify { <member> { state user-down session user-disabled } }

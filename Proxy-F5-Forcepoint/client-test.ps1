@@ -1,4 +1,5 @@
 # Windows client test (read-only). Start the F5 capture first, then run this.
+# Run it as a file; do not paste it into the console.
 # Usage: powershell -File .\client-test.ps1
 [CmdletBinding()]
 param(
@@ -20,9 +21,11 @@ if ($SendReport -and -not $env:PORTAL_REPORT_ACTIVE -and $MyInvocation.Invocatio
     Write-Warning '-Report: Send-PortalReport.ps1 is not next to this script or one folder up. Nothing is sent.'
 }
 
-$ScriptVersion = '1.0.0'
+$ScriptVersion = '1.1.0'
 # -Debug: mail the masked log when done, without the 5.1 confirmation prompts
 $MailDebug = [bool]$PSBoundParameters['Debug']
+$ProgressPreference = 'SilentlyContinue'
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 $DebugPreference = 'SilentlyContinue'
 
 $log = Join-Path (Get-Location).ProviderPath ("client-test_{0}_{1}.log" -f $env:COMPUTERNAME, (Get-Date -Format "yyyyMMdd-HHmmss"))
@@ -40,15 +43,31 @@ foreach ($proxy in @($Vip) + $Members) {
     if (-not $tcp.TcpTestSucceeded) { continue }
 
     foreach ($url in "http://example.com", "https://google.com") {
-        foreach ($auth in "none", "ntlm") {
-            $curlArgs = @("-v", "-sS", "-I", "--max-time", "30", "-x", "http://$($proxy):$Port")
-            if ($auth -eq "ntlm") { $curlArgs += @("--proxy-ntlm", "-U", ":") }
-            Out-Log "`n--- $url  auth=$auth ---"
-            & curl.exe @curlArgs $url 2>&1 | ForEach-Object {
-                # keep the NTLM tokens out of the log
-                Out-Log ("$_" -replace '(Proxy-Auth\w+: (NTLM|Negotiate)) \S+', '$1 <removed>')
+        # 1. Without authentication: curl shows the exchange. 407 is the normal answer.
+        Out-Log "`n--- $url  auth=none ---"
+        $curlArgs = @("-v", "-sS", "-I", "--max-time", "30", "-x", "http://$($proxy):$Port")
+        & curl.exe @curlArgs $url 2>&1 | ForEach-Object {
+            # empty stderr lines arrive as the exception type name in 5.1
+            $line = "$_"
+            if ($line -ne 'System.Management.Automation.RemoteException') {
+                # keep authentication tokens out of the log
+                Out-Log ($line -replace '(Proxy-Auth\w+: (NTLM|Negotiate)) \S+', '$1 <removed>')
             }
-            Out-Log "curl exit code: $LASTEXITCODE"
+        }
+        Out-Log "curl exit code: $LASTEXITCODE"
+
+        # 2. With the Windows logon (Negotiate/NTLM). Newer curl.exe has no NTLM.
+        Out-Log "`n--- $url  auth=windows ---"
+        try {
+            $answer = Invoke-WebRequest -Uri $url -Method Head -Proxy "http://$($proxy):$Port" `
+                -ProxyUseDefaultCredentials -UseBasicParsing -DisableKeepAlive -TimeoutSec 30 -ErrorAction Stop
+            Out-Log "HTTP status: $([int]$answer.StatusCode)"
+        } catch {
+            $status = $null
+            if ($_.Exception.Response) { $status = [int]$_.Exception.Response.StatusCode }
+            $message = $_.Exception.Message
+            if ($_.Exception.InnerException) { $message += " | $($_.Exception.InnerException.Message)" }
+            Out-Log "FAILED  HTTP status: $status  $message"
         }
     }
 }
@@ -72,4 +91,5 @@ if ($MailDebug) {
         Write-Host 'Debug mail sent.'
     } catch { Write-Warning "Debug mail not sent: $($_.Exception.Message)" }
 }
-exit 0
+# pasted into a console, exit would close the window
+if ($PSCommandPath) { exit 0 }

@@ -76,8 +76,8 @@ bash Get-F5SsrsConfig.sh vs_ssrs
 bash Get-F5SsrsConfig.sh vs_ssrs --show-names    # internal use only, not anonymized
 ```
 
-It uses only `tmsh list` and `tmsh show`, so it changes nothing. It starts with checks for the GEN finding
-(`rsExecutionNotFound` right after `Session ... does not belong to <user>`, 77% of the errors on GEN):
+It uses only `tmsh list` and `tmsh show`, so it changes nothing. It starts with checks for the finding on SQL01
+(`rsExecutionNotFound` right after `Session ... does not belong to <user>`, most of the errors):
 - F1: OneConnect on the VS. With Windows authentication SSRS authenticates a TCP connection once
   (`EnableAuthPersistence=True`); OneConnect shares server-side connections between users, so a request can
   arrive on a connection SSRS knows as another user. FAIL without an NTLM profile. Fix: remove OneConnect (or add an
@@ -475,13 +475,13 @@ backups and NTFS permissions instead.
 | 10 | TempDB space query after one business day | Within the pre-grown size, no autogrow events | SSRS/DBA |
 | 11 | Run a 10-15 minute report | Completes, no reset (failure B) | F5/DBA |
 
-## Phase 6: verification tests for the 21 Dec action plan (Amnon)
+## Phase 6: verification tests for the action plan
 
-One test per action in Amnon's mail of 21 Dec 2026. `Get-SsrsNlbConfig.ps1` runs K1-K4 and K6-K10 and prints
-PASS / FAIL / CHECK / MANUAL per test (read-only; run it on GEN, with both nodes in `-ComputerName`):
+One test per action in the plan. `Get-SsrsNlbConfig.ps1` runs K1-K4 and K6-K10 and prints
+PASS / FAIL / CHECK / MANUAL per test (read-only; run it on SQL01, with both nodes in `-ComputerName`):
 
 ```powershell
-.\Get-SsrsNlbConfig.ps1 -ComputerName GEN-PRD-MDB3,TA-PRD-MDB3 -ListenerName AN_AG_PRD_HADR `
+.\Get-SsrsNlbConfig.ps1 -ComputerName SQL01,SQL02 -ListenerName AG-LISTENER `
     -VipFqdn <vip-fqdn> -SqlServiceAccount <DOMAIN>\<sql-svc>
 ```
 
@@ -495,9 +495,9 @@ resolves to this machine and there are no connections (Shared Memory or Named Pi
 connections on a node that does not host the catalog name usually just means the F5 sends it no traffic. To fix a FAIL: set `tcp:<listener>` in Configuration Manager, restart, open reports, run again.
 
 Expected result on the node that hosts the Primary Replica: SQL Server reports a connection from a client on the
-same machine as NTLM even with correct SPNs, because Windows does not use Kerberos for a local logon. So on GEN,
-while GEN is primary, `auth_scheme = NTLM` for SSRS is by design and cannot be fixed with SPNs; only the other node
-(TA) shows `KERBEROS`. Measured 21 Dec 13:45: GEN all NTLM over TCP, TA Kerberos over TCP.
+same machine as NTLM even with correct SPNs, because Windows does not use Kerberos for a local logon. So on SQL01,
+while SQL01 is primary, `auth_scheme = NTLM` for SSRS is by design and cannot be fixed with SPNs; only the other node
+(SQL02) shows `KERBEROS`.
 
 To get the report by mail when the run ends, add `-MailTo <address>` (SMTP relay `email` by default, change with
 `-SmtpServer`; sender with `-MailFrom`). The body is the anonymized text report and the .json is attached; the
@@ -507,7 +507,7 @@ K5 (F5 sticky sessions) is tested from the machine running the script, without F
 `-PersistenceRequests` (default 10) requests to `https://<VipFqdn>/ReportServer` in one web session and 5 in fresh
 sessions, reads the `BIGipServer<pool>` cookie and decodes the pool member (IP:port) it points to. PASS = the cookie
 stays the same; FAIL = it changes within one session; CHECK = no cookie (source-address persistence or none: ask
-the F5 owner for `tmsh list ltm virtual <vs> persist`). With a priority-group pool (GEN first, TA as fallback)
+the F5 owner for `tmsh list ltm virtual <vs> persist`). With a priority-group pool (SQL01 first, SQL02 as fallback)
 every user lands on one node anyway, so persistence matters only with round robin or after a failover.
 
 Logs (also without SQL): on each node the script reads every SSRS log file written in the last `-Days` days
@@ -566,21 +566,21 @@ set is not returned and counts as its default, 600 s. CHECK = `SessionAccessTime
 gives `rsExecutionNotFound`. Fix: SSMS > Reporting Services > Server Properties > Advanced, set
 `SessionAccessTimeout` to the `SessionTimeout` value.
 
-The queries and commands below show what each check does. Run on GEN-PRD-MDB3 (SSRS and Primary Replica of
-`AN_AG_PRD_HADR`); where noted, compare with TA-PRD-MDB3. Symptom being fixed: `MSITE\Reports-Svc` falls back to
-NTLM (error 5023) and `rsExecutionNotFound` appears only on GEN.
+The queries and commands below show what each check does. Run on SQL01 (SSRS and Primary Replica of
+`AG-LISTENER`); where noted, compare with SQL02. Symptom being fixed: `<DOMAIN>\<ssrs-svc>` falls back to
+NTLM (error 5023) and `rsExecutionNotFound` appears only on SQL01.
 
 | # | Action from the mail | Test | Expected |
 |---|---|---|---|
-| 1 | SPNs for listener and GEN | K1 | One owner (the SQL service account) for each name |
+| 1 | SPNs for listener and SQL01 | K1 | One owner (the SQL service account) for each name |
 | 2 | No duplicate SPNs | K2 | `setspn -X` lists none of these names |
 | 3 | Loopback / BackConnectionHostNames | K3 | Local connection to the listener is `KERBEROS` |
 | 4 | Purge Kerberos tickets or restart ReportServer | K4 | After purge/restart, new connections are `KERBEROS` |
 | 5 | F5 sticky sessions | K5 | Persistence profile is on the VIP |
-| 6 | Clean orphaned SessionLock rows | K6 | Rows close to the active session count (about 164, not about 10,832) |
+| 6 | Clean orphaned SessionLock rows | K6 | Rows close to the active session count |
 | 7 | Auto-growth: data 256 MB, log 1024 MB | K7 | Values match, log backed up (and shrunk if needed) |
 | 8 | CleanExpiredSessions runs without timeouts | K8 | Job succeeds, no timeouts in the SSRS log |
-| 9 | Explicit TCP to `tcp:AN_AG_PRD_HADR` | K9 | `net_transport` is `TCP`, not `Shared memory` |
+| 9 | Explicit TCP to `tcp:AG-LISTENER` | K9 | `net_transport` is `TCP`, not `Shared memory` |
 | 10 | `DatabaseQueryTimeout` 120 and identical MachineKey | K10 | 120 on both nodes, same hash |
 
 ### K1-K2 SPNs and duplicates (AD/Windows)
@@ -588,11 +588,11 @@ NTLM (error 5023) and `rsExecutionNotFound` appears only on GEN.
 `<sql-svc>` is the account the SQL Server engine runs as. Use the real port if it is not 1433.
 
 ```
-setspn -Q MSSQLSvc/AN_AG_PRD_HADR
+setspn -Q MSSQLSvc/AG-LISTENER
 setspn -Q MSSQLSvc/<listener-fqdn>
 setspn -Q MSSQLSvc/<listener-fqdn>:1433
-setspn -Q MSSQLSvc/GEN-PRD-MDB3
-setspn -Q MSSQLSvc/<gen-fqdn>:1433
+setspn -Q MSSQLSvc/SQL01
+setspn -Q MSSQLSvc/<sql01-fqdn>:1433
 setspn -L <DOMAIN>\<sql-svc>
 setspn -X -F
 ```
@@ -602,14 +602,14 @@ Each `-Q` must return exactly one account. Add a missing one with `setspn -S MSS
 
 ### K3 Loopback
 
-SSRS on GEN calls a listener that lives on the same server. Test first, change the registry only if it fails.
+SSRS on SQL01 calls a listener that lives on the same server. Test first, change the registry only if it fails.
 
 ```powershell
 klist purge
-sqlcmd -S tcp:AN_AG_PRD_HADR -E -Q "SELECT auth_scheme, net_transport FROM sys.dm_exec_connections WHERE session_id = @@SPID"
+sqlcmd -S tcp:AG-LISTENER -E -Q "SELECT auth_scheme, net_transport FROM sys.dm_exec_connections WHERE session_id = @@SPID"
 ```
 
-`KERBEROS` and `TCP` = pass. `NTLM` on GEN but `KERBEROS` from TA = set `BackConnectionHostNames` (script in 3.2,
+`KERBEROS` and `TCP` = pass. `NTLM` on SQL01 but `KERBEROS` from SQL02 = set `BackConnectionHostNames` (script in 3.2,
 listener short name and FQDN), reboot in a maintenance window, re-run. Or set `DisableLoopbackCheck` if that is the
 organisation's policy.
 
@@ -626,7 +626,7 @@ Run a few reports, then:
 SELECT s.login_name, c.auth_scheme, c.net_transport, c.client_net_address, COUNT(*) AS connections
 FROM sys.dm_exec_connections AS c
 JOIN sys.dm_exec_sessions    AS s ON s.session_id = c.session_id
-WHERE s.login_name LIKE N'%Reports-Svc%'
+WHERE s.login_name LIKE N'%<ssrs-svc>%'
 GROUP BY s.login_name, c.auth_scheme, c.net_transport, c.client_net_address;
 ```
 
@@ -659,15 +659,15 @@ history for the SSRS cleanup job and search the SSRS log for `Timeout`; both mus
 
 ### K9 Explicit TCP
 
-In Reporting Services Configuration Manager > Database the server must read `tcp:AN_AG_PRD_HADR`. Confirm with the
+In Reporting Services Configuration Manager > Database the server must read `tcp:AG-LISTENER`. Confirm with the
 `net_transport` column of the K4 query: `TCP`.
 
 ### K10 Query timeout and MachineKey
 
 `DatabaseQueryTimeout` must be 120 in `RSReportServer.config` on both nodes. Run the MachineKey drift check from
-Guardrails; the hash must be identical on GEN-PRD-MDB3 and TA-PRD-MDB3.
+Guardrails; the hash must be identical on SQL01 and SQL02.
 
-Phase pass: K4 shows no NTLM rows and no `rsExecutionNotFound` on GEN for one full business day.
+Phase pass: K4 shows no NTLM rows and no `rsExecutionNotFound` on SQL01 for one full business day.
 
 ## Rollback
 

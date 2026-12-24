@@ -15,6 +15,13 @@ NFS server) and `Get-PRTGStatus.ps1` (status only).
 
 A failure on one server does not stop the copy to the other.
 
+## Settings (needed once per computer)
+
+Copy `CustomsBookCLD_robocopy_NFS.settings.example.psd1` to `CustomsBookCLD_robocopy_NFS.settings.psd1`
+next to the script and fill in the source path, the NFS server addresses and the export path.
+The file is not in git, and `Update-FromGitHub.ps1` leaves it alone. Without it the script
+reports an error to PRTG and copies nothing.
+
 ## Usage
 
 ```powershell
@@ -25,16 +32,16 @@ A failure on one server does not stop the copy to the other.
 .\CustomsBookCLD_robocopy_NFS.ps1 -ReportOnly
 
 # One target only
-.\CustomsBookCLD_robocopy_NFS.ps1 -NfsServerIP 10.25.248.150
+.\CustomsBookCLD_robocopy_NFS.ps1 -NfsServerIP 192.0.2.11
 ```
 
 ## Parameters
 
 | Parameter | Default |
 |---|---|
-| `-SourcePath` | `F:\dumps\GEN-PRD-MDB3\CustomsBookCLD\FULL_COPY_ONLY` |
-| `-NfsServerIP` | `10.25.218.150`, `10.25.248.150` |
-| `-NfsExportPath` | `/mnt/Data/CustomsBookCLD` |
+| `-SourcePath` | from the settings file |
+| `-NfsServerIP` | from the settings file |
+| `-NfsExportPath` | from the settings file |
 | `-NfsDriveLetter` | `N:` |
 | `-LogDir` | `C:\Logs` (per-target log: `NfsCopyLog_<ip>.txt`) |
 | `-PrtgXmlPath` | `C:\Logs\PRTGResult.xml` |

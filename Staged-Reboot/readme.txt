@@ -843,7 +843,7 @@ Lists (plain text, one item per line; blank lines and lines starting with
                      http://localhost:81/CRM/Service.svc
   -F5HealthPorts   9001,9002,... -> http://localhost:<port>/health-check
   -F5WakeUpExe / -F5WakeUpArgs  e.g.
-                     C:\Customs\Utils\WakeUpLocalhost\ConsoleApp1.exe
+                     C:\Apps\Utils\WakeUpLocalhost\ConsoleApp1.exe
                    run once on the server after the reboot.
 
 Before the drain (pre-check, every run):

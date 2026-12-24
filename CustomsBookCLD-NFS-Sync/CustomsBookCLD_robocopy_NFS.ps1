@@ -16,13 +16,18 @@
 
 .PARAMETER NfsServerIP
     One or more NFS servers. Each is copied to in turn (same export path, same
-    drive letter, own log file: NfsCopyLog_<ip>.txt). Default: both original targets.
+    drive letter, own log file: NfsCopyLog_<ip>.txt).
+
+.NOTES
+    SourcePath, NfsServerIP and NfsExportPath come from the parameters or from
+    CustomsBookCLD_robocopy_NFS.settings.psd1 next to the script (not in git; copy
+    CustomsBookCLD_robocopy_NFS.settings.example.psd1). A parameter wins.
 #>
 [CmdletBinding()]
 param(
-    [string]$SourcePath     = "F:\dumps\GEN-PRD-MDB3\CustomsBookCLD\FULL_COPY_ONLY",
-    [string[]]$NfsServerIP  = @("10.25.218.150","10.25.248.150"),
-    [string]$NfsExportPath  = "/mnt/Data/CustomsBookCLD",
+    [string]$SourcePath,
+    [string[]]$NfsServerIP,
+    [string]$NfsExportPath,
     [string]$NfsDriveLetter = "N:",
     [string]$LogDir         = "C:\Logs",
     [string]$PrtgXmlPath    = "C:\Logs\PRTGResult.xml",
@@ -41,6 +46,30 @@ if ($SendReport -and -not $env:PORTAL_REPORT_ACTIVE -and $MyInvocation.Invocatio
         exit $LASTEXITCODE
     }
     Write-Warning '-Report: Send-PortalReport.ps1 is not next to this script or one folder up. Nothing is sent.'
+}
+
+# Server names and addresses stay out of the (public) script
+$SettingsFile = Join-Path $PSScriptRoot 'CustomsBookCLD_robocopy_NFS.settings.psd1'
+$SettingsError = $null
+if (Test-Path -LiteralPath $SettingsFile) {
+    try {
+        $Settings = Import-PowerShellDataFile -LiteralPath $SettingsFile
+        if (-not $SourcePath)    { $SourcePath    = $Settings.SourcePath }
+        if (-not $NfsServerIP)   { $NfsServerIP   = $Settings.NfsServerIP }
+        if (-not $NfsExportPath) { $NfsExportPath = $Settings.NfsExportPath }
+    } catch { $SettingsError = "Cannot read ${SettingsFile}: $($_.Exception.Message)" }
+}
+if (-not $SettingsError -and -not ($SourcePath -and $NfsServerIP -and $NfsExportPath)) {
+    $SettingsError = "SourcePath, NfsServerIP or NfsExportPath is not set. Create $SettingsFile (see the .example file)."
+}
+if ($SettingsError) {
+    # Tell PRTG too, so the sensor does not keep showing the last good result
+    $XmlDir = Split-Path $PrtgXmlPath -Parent
+    if ($XmlDir -and !(Test-Path $XmlDir)) { New-Item -ItemType Directory -Path $XmlDir -Force | Out-Null }
+    "<prtg><error>1</error><text>$([System.Security.SecurityElement]::Escape($SettingsError))</text></prtg>" |
+        Set-Content -Path $PrtgXmlPath -Force
+    Write-Error $SettingsError
+    exit 1
 }
 
 if (!(Test-Path $LogDir)) { New-Item -ItemType Directory -Path $LogDir -Force | Out-Null }

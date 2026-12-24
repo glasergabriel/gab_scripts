@@ -27,13 +27,13 @@ $Var  = [regex]::Match($Src, "(?m)^\`$ScriptVersion = '([^']+)'").Groups[1].Valu
 Assert-That ($Head -and $Head -eq $Var) 'header comment version = $ScriptVersion' "header '$Head', variable '$Var'"
 
 Write-Host '=== Sanitizer'
-$null = Register-HostAlias -Name 'gen-dev-azuredevops01.corp.example'
-$null = Register-HostAlias -Name 'gen-mdev-replica01.corp.example'
-$null = Register-HostAlias -Name 'gen-mdev-replica02.corp.example'
+$null = Register-HostAlias -Name 'srv-dev-azuredevops01.corp.example'
+$null = Register-HostAlias -Name 'srv-mdev-replica01.corp.example'
+$null = Register-HostAlias -Name 'srv-mdev-replica02.corp.example'
 $null = Register-HostAlias -Name 'sql-01.corp.example'
-$Out = Protect-Text 'restart of GEN-DEV-AZUREDE | (GEN-MDEV-REPLIC) | sql-01 ok | gen-dev-azuredevops01 | 10.1.2.3 | other.corp.example'
+$Out = Protect-Text 'restart of SRV-DEV-AZUREDE | (SRV-MDEV-REPLIC) | sql-01 ok | srv-dev-azuredevops01 | 10.1.2.3 | other.corp.example'
 Assert-That ($Out -notmatch 'AZUREDE|REPLIC|sql-01|azuredevops|10\.1\.2\.3|corp\.example') 'no real name, IP or domain left' $Out
-Assert-That ($AliasByName['gen-mdev-replica02'] -ne $AliasByName['gen-mdev-replica01']) 'two hosts with the same 15-char prefix keep their own alias'
+Assert-That ($AliasByName['srv-mdev-replica02'] -ne $AliasByName['srv-mdev-replica01']) 'two hosts with the same 15-char prefix keep their own alias'
 
 Write-Host '=== SQL error text'
 $Np = New-Object Exception('... (provider: Named Pipes Provider, error: 40 - Could not open a connection to SQL Server)', (New-Object ComponentModel.Win32Exception 1326))

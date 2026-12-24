@@ -58,7 +58,7 @@
     not in the default folder.
 
 .PARAMETER ListenerName
-    AG listener the catalog is reached through (for example AN_AG_PRD_HADR). Default: the catalog
+    AG listener the catalog is reached through (for example AG-LISTENER). Default: the catalog
     server name read from WMI, without a tcp: prefix. Used by the Kerberos checks (K1-K10).
 
 .PARAMETER SqlServiceAccount
@@ -131,7 +131,7 @@ if ($SendReport -and -not $env:PORTAL_REPORT_ACTIVE -and $MyInvocation.Invocatio
 }
 
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '1.12.1'
+$ScriptVersion = '1.12.2'
 $script:SqlDown = [bool]$SkipSql
 
 # ---------------------------------------------------------------------------
@@ -992,8 +992,8 @@ if ($propUrl) {
 $report.SystemProperties = $sysProps
 
 # ---------------------------------------------------------------------------
-# 3b. Kerberos checks K1-K10 (Amnon's action plan of 21 Dec 2026). Read-only.
-#     Run this on the SSRS node that hosts the Primary Replica (GEN) so the
+# 3b. Kerberos checks K1-K10 (from the action plan). Read-only.
+#     Run this on the SSRS node that hosts the Primary Replica so the
 #     "own connection" check (K3) tests the same loopback path SSRS uses.
 # ---------------------------------------------------------------------------
 if (-not $ListenerName -and $SqlInstance) { $ListenerName = (($SqlInstance -split '[\\,]')[0]) -replace '^(?i)tcp:', '' }
@@ -1081,7 +1081,7 @@ FROM sys.database_files;
     if ($r3.Error) { Add-Check 'K3' 'CHECK' 'Own connection to the listener uses Kerberos (loopback test)' $r3.Error }
     else {
         $row = $r3.Rows | Select-Object -First 1
-        Add-Check 'K3' $(if ($row.auth_scheme -eq 'KERBEROS' -and $row.net_transport -eq 'TCP') { 'PASS' } else { 'FAIL' }) 'Own connection to the listener uses Kerberos over TCP (run on the SSRS node; FAIL on GEN only = loopback)' "scheme $($row.auth_scheme), transport $($row.net_transport), server $($row.ServerName)"
+        Add-Check 'K3' $(if ($row.auth_scheme -eq 'KERBEROS' -and $row.net_transport -eq 'TCP') { 'PASS' } else { 'FAIL' }) 'Own connection to the listener uses Kerberos over TCP (run on the SSRS node; FAIL on the primary only = loopback)' "scheme $($row.auth_scheme), transport $($row.net_transport), server $($row.ServerName)"
     }
 
     # K4 / K9
@@ -1107,7 +1107,7 @@ FROM sys.database_files;
     else {
         $row = $r6.Rows | Select-Object -First 1
         $lock = [int64]$row.SessionLockRows; $data = [int64]$row.SessionDataRows
-        Add-Check 'K6' $(if ($lock -gt (2 * $data + 100)) { 'FAIL' } else { 'PASS' }) 'Orphaned SessionLock rows cleaned (reported before the fix: 10,832 against about 164 sessions)' "SessionLock $lock, SessionData $data"
+        Add-Check 'K6' $(if ($lock -gt (2 * $data + 100)) { 'FAIL' } else { 'PASS' }) 'Orphaned SessionLock rows cleaned' "SessionLock $lock, SessionData $data"
     }
 
     # K7
@@ -1689,7 +1689,7 @@ if ($report.SystemProperties) {
 }
 
 if ($report.Kerberos -and $report.Kerberos.Checks.Count) {
-    Add-Header 'KERBEROS CHECKS (action plan of 21 Dec 2026)'
+    Add-Header 'KERBEROS CHECKS (action plan)'
     foreach ($ck in $report.Kerberos.Checks) {
         Add-Line ('[{0,-6}] {1,-4} {2}' -f $ck.Result, $ck.Id, $ck.Check)
         if ($ck.Detail) { Add-Line ('                 {0}' -f $ck.Detail) }

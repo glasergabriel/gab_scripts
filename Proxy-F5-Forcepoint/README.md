@@ -38,41 +38,52 @@ df -h
 No output from the first two commands means the proxy service is not running or
 not listening on port 8080.
 
-## Take a dead proxy out of the pool (changes production)
+## What to do now
 
-Use this when `resets.txt` shows `TCP retransmit timeout` towards one pool
-member. **First make sure another member is enabled and works**: if every other
-member shows `session user-disabled`, forcing this one offline stops the whole
-proxy. Find out why the others were disabled before enabling them.
+Finding: the other pool members were disabled on purpose, to troubleshoot
+proxy1 (`.81`). So every new connection goes to proxy1, which does not answer on
+port 8080, and the F5 resets the client (`TCP retransmit timeout`). The monitor
+`Health.basic` does not test port 8080, so proxy1 still shows as up.
 
-Get the member's exact name and priority group:
+All `tmsh modify` commands change production. Before a config sync, check what
+else is pending on the F5.
 
-```bash
-tmsh list ltm pool Proxys-Taxes members
-```
-
-Enable a working member first (for example `IP-56.82:webcache`), and test it:
+### 1. Give the users a working proxy
 
 ```bash
-tmsh modify ltm pool Proxys-Taxes members modify { <good_member> { session user-enabled } }
+tmsh modify ltm pool Proxys-Taxes members modify { IP-56.82:webcache { session user-enabled } IP-56.91:webcache { session user-enabled } }
+tmsh modify ltm pool Proxys-Taxes members modify { IP-56.81:webcache { state user-down session user-disabled } }
 ```
 
-Then force the dead one offline (for example `IP-56.81:webcache`). New
-connections go to the enabled members; active connections are left open.
+Run `client-test.ps1`: the VIP should answer `200` with the Windows logon.
+
+### 2. Troubleshoot proxy1 directly
+
+No VIP is needed for this. To test through the F5 as well, use a separate test
+virtual server whose pool holds only `.81`.
 
 ```bash
-tmsh modify ltm pool Proxys-Taxes members modify { <member> { state user-down session user-disabled } }
+# listening inside the container?
+lxc-attach -n wcg -- ss -ltnp | grep 8080
+# do the test PC's packets arrive? (run, then connect to .81:8080 from the PC)
+tcpdump -nni any 'tcp port 8080 and host <client_ip>'
+# what does Content Gateway say?
+tail -n 50 /var/lib/lxc/wcg/rootfs/opt/WCG/logs/content_gateway.out
 ```
 
-Undo:
+| Result | Where to look |
+|--------|---------------|
+| Nothing listening | Content Gateway itself; its log should say why |
+| Listening, no packets arrive | Network path or a firewall on the way |
+| Packets arrive, no reply | `iptables` on the host and in the container, then routing back |
+
+`forcepoint-diag.sh` tests from the host, not from inside the container, so do
+not rely on its domain controller and parent proxy results.
+
+### 3. Put proxy1 back, when it works
 
 ```bash
-tmsh modify ltm pool Proxys-Taxes members modify { <member> { state user-up session user-enabled } }
+tmsh modify ltm pool Proxys-Taxes members modify { IP-56.81:webcache { state user-up session user-enabled } }
 ```
 
-Then run `client-test.ps1` again. Before a config sync, check what else is
-pending on the F5. To see what the pool monitor tests:
-
-```bash
-tmsh list ltm monitor recursive | grep -A10 Health.basic
-```
+Then make the monitor test port 8080, so a dead proxy is taken out by itself.

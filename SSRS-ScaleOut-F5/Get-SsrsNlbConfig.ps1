@@ -131,7 +131,7 @@ if ($SendReport -and -not $env:PORTAL_REPORT_ACTIVE -and $MyInvocation.Invocatio
 }
 
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '1.12.0'
+$ScriptVersion = '1.12.1'
 $script:SqlDown = [bool]$SkipSql
 
 # ---------------------------------------------------------------------------
@@ -1220,7 +1220,7 @@ elseif (-not $fsCount.Sum) { Add-Check 'K15' 'PASS' $k15name 'no failed sessions
 elseif (-not $k15q.Count -or $k15q[0].Error) { Add-Check 'K15' 'CHECK' $k15name "$($fsCount.Sum) failed session(s) in the logs; ExecutionLog3 lookup not available$(if ($k15q.Count) { ": $($k15q[0].Error)" })" }
 else {
     $stK = if ($sp -and -not $sp.Error -and $sp.Values -and $sp.Values['SessionTimeout']) { [int]$sp.Values['SessionTimeout'] } else { 7200 }
-    $parts = @(); $lostSum = 0
+    $parts = @(); $lost = 0
     foreach ($grp in @($k15q[0].Rows | Group-Object Node, Kind)) {
         $first = $grp.Group[0]
         # SessionAccessTimeout this node had loaded when the error happened
@@ -1236,9 +1236,8 @@ else {
             else { $b['idle < SessionAccessTimeout (lost while in use)']++ }
         }
         $parts += "$($first.Node) $($first.Kind): $($grp.Count) session(s): " + ((@($b.Keys | Where-Object { $b[$_] }) | ForEach-Object { "$($b[$_]) $_" }) -join ', ')
-        $lostSum += $b['idle < SessionAccessTimeout (lost while in use)']
+        $lost += $b['idle < SessionAccessTimeout (lost while in use)']
     }
-    $lost = $lostSum
     $shown = @($k15q[0].Rows).Count
     $note = if ($fsCount.Sum -gt $shown) { " (latest $shown of $($fsCount.Sum) looked up)" } else { '' }
     Add-Check 'K15' $(if ($lost) { 'CHECK' } else { 'PASS' }) $k15name "$($parts -join '; ')$note. Idle = error time minus the end of the last request ExecutionLog3 has for that session; NotOwner sessions belonged to another user (F5 OneConnect).$(if ($lost) { ' Sessions lost while in use: see the K15 table in the catalog section.' })"
@@ -1745,7 +1744,8 @@ if ($MailTo) {
     }
     try {
         Send-MailMessage -SmtpServer $SmtpServer -From $from -To $MailTo -Subject $subject -Body $text `
-            -Attachments $jsonPath -Encoding ([System.Text.Encoding]::UTF8) -ErrorAction Stop -WarningAction SilentlyContinue
+            -Attachments $jsonPath -Encoding ([System.Text.Encoding]::UTF8) -ErrorAction Stop `
+            -Port $(if ($shared.MailPort) { [int]$shared.MailPort } else { 25 }) -UseSsl:([bool]$shared.MailUseSsl) -WarningAction SilentlyContinue
         Write-Host "Mailed: $($MailTo -join ', ') via $SmtpServer"
     } catch {
         Write-Warning "Mail via $SmtpServer failed: $($_.Exception.Message). The report is still in $txtPath"

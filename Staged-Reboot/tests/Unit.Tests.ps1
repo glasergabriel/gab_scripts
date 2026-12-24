@@ -868,7 +868,7 @@ Assert-That ($St.Verified -and @($Logged | Where-Object { $_ -eq 'DEBUG [Poll #1
 Assert-That (@($Logged | Where-Object { $_ -like 'DEBUG `[Wait`]`[web-01`] still waiting *Last: poll #1: no answer within 30 s (during net use)*' }).Count -ge 1) 'still-waiting line at DEBUG names the last check' (($Logged | Where-Object { $_ -like '*Wait*' }) -join ' | ')
 
 Write-Host '=== F5 drain: lists (2.24.0)'
-. ([scriptblock]::Create((Get-FunctionText 'Read-ListFile', 'ConvertTo-F5Folder', 'Split-PortList', 'Get-F5WarmTargets')))
+. ([scriptblock]::Create((Get-FunctionText 'Read-ListFile', 'ConvertTo-F5Folder', 'Split-NameList', 'Split-PortList', 'Get-F5WarmTargets')))
 $ListDir = New-TestDir 'f5lists'
 $ListFile = Join-Path $ListDir 'list.txt'
 [System.IO.File]::WriteAllText($ListFile, "a`r`n`r`n  B  `r`n# x`r`nb`r`nc")
@@ -928,7 +928,7 @@ Write-Host '=== F5 drain: ignored folders (backup copies, 2.28.0)'
 $Missing = @('Split-F5IgnoreList', 'Test-F5IgnoredFolder' | Where-Object { -not ([System.IO.File]::ReadAllText($ScriptUnderTest) -match "(?m)^function $_ ") })
 Assert-That ($Missing.Count -eq 0) 'ignore-list helpers exist' ($Missing -join ', ')
 if ($Missing.Count -eq 0) {
-    . ([scriptblock]::Create((Get-FunctionText 'Split-F5IgnoreList', 'Test-F5IgnoredFolder')))
+    . ([scriptblock]::Create((Get-FunctionText 'Split-NameList', 'Split-F5IgnoreList', 'Test-F5IgnoredFolder')))
     $L = @(Split-F5IgnoreList @('*Copy*, *Backup*', '', '*copy*'))
     Assert-That (($L -join '|') -eq '*Copy*|*Backup*') 'Split-F5IgnoreList: comma list, blanks and duplicates (any case) dropped' ($L -join '|')
     Assert-That (@(Split-F5IgnoreList @('')).Count -eq 0) 'Split-F5IgnoreList: an empty value = no ignore list'

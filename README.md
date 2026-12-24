@@ -35,6 +35,10 @@ $DebugPreference = 'SilentlyContinue'
 The scripts for Linux (Python and shell) are not PowerShell, so rule 1 does not
 apply to them. Not every older script follows rule 2 yet.
 
+A script that mails its whole report calls
+[Common/Send-DebugMail.ps1](Common/Send-DebugMail.ps1), which reads the
+settings, masks and sends.
+
 For the company data part, a script passes its mail text through
 [Common/Protect-DebugText.ps1](Common/Protect-DebugText.ps1) and sends nothing
 if that fails. It masks the names the computer and the script know, and what

@@ -169,7 +169,7 @@ if ($SendReport -and -not $env:PORTAL_REPORT_ACTIVE -and $MyInvocation.Invocatio
 }
 
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '1.4.0'
+$ScriptVersion = '1.4.1'
 # -Cleanup: files not created or changed for this many days are removed
 $CleanupDays = 7
 
@@ -293,6 +293,19 @@ function Test-RebootPending {
     return $false
 }
 
+# One result line of a cleanup target
+function Write-CleanupLine {
+    param([string]$Name, $Result, [string]$Unit, [string]$Kept)
+    if (-not $Result.Files) { $Text = 'nothing to clean' }
+    elseif (-not $Delete) { $Text = '{0} in {1:N0} {2}' -f (Format-Size $Result.Bytes), $Result.Files, $Unit }
+    else {
+        $Text = '{0} freed' -f (Format-Size $Result.Freed)
+        if ($Result.Locked) { $Text += ", $($Result.Locked) $Kept" }
+    }
+    $Word = if ($Delete) { 'CLEANED' } else { 'CLEAN' }
+    Write-Log ('{0,-8}{1,-30}{2}' -f $Word, $Name, $Text)
+}
+
 # Finds the files in the given folders (and their subfolders) that were
 # neither created nor changed since $Before; a path can also be one file.
 # With -Remove they are deleted, then empty subfolders created before
@@ -405,10 +418,11 @@ if ($Computers.Count) {
     # only when given, so the default is resolved on the remote computer.
     $Params = @{}
     foreach ($Key in $PSBoundParameters.Keys) {
-        if ($Key -notin 'ComputerName', 'Credential', 'SendReport') { $Params[$Key] = $PSBoundParameters[$Key] }
+        if ($Key -in 'ComputerName', 'Credential', 'SendReport') { continue }
+        $Value = $PSBoundParameters[$Key]
+        if ($Value -is [switch]) { $Value = [bool]$Value }
+        $Params[$Key] = $Value
     }
-    if ($Params.ContainsKey('Delete')) { $Params['Delete'] = [bool]$Delete }
-    if ($Params.ContainsKey('Cleanup')) { $Params['Cleanup'] = [bool]$Cleanup }
     if ($Params.ContainsKey('ExcludeUser')) { $Params['ExcludeUser'] = $Exclude -join ',' }
 
     # On the remote computer: save the script to a temp file and run it as a
@@ -624,14 +638,7 @@ if ($Cleanup) {
         catch { Write-Log ('{0,-8}{1,-30}{2}' -f 'FAILED', $T.Name, $_.Exception.Message) 'WARN'; continue }
         $CleanupFound += $C.Bytes
         $CleanupFreed += $C.Freed
-        if (-not $C.Files) { $Text = 'nothing to clean' }
-        elseif (-not $Delete) { $Text = '{0} in {1:N0} files' -f (Format-Size $C.Bytes), $C.Files }
-        else {
-            $Text = '{0} freed' -f (Format-Size $C.Freed)
-            if ($C.Locked) { $Text += ", $($C.Locked) files in use (kept)" }
-        }
-        $Word = if ($Delete) { 'CLEANED' } else { 'CLEAN' }
-        Write-Log ('{0,-8}{1,-30}{2}' -f $Word, $T.Name, $Text)
+        Write-CleanupLine $T.Name $C 'files' 'files in use (kept)'
     }
 
     # SCCM client cache, only where the client is installed
@@ -644,14 +651,7 @@ if ($Cleanup) {
                 $C = Clear-CcmCache -Cache $Cache -Before $CleanBefore -Remove:$Delete
                 $CleanupFound += $C.Bytes
                 $CleanupFreed += $C.Freed
-                if (-not $C.Files) { $Text = 'nothing to clean' }
-                elseif (-not $Delete) { $Text = '{0} in {1:N0} packages' -f (Format-Size $C.Bytes), $C.Files }
-                else {
-                    $Text = '{0} freed' -f (Format-Size $C.Freed)
-                    if ($C.Locked) { $Text += ", $($C.Locked) packages kept by the SCCM client" }
-                }
-                $Word = if ($Delete) { 'CLEANED' } else { 'CLEAN' }
-                Write-Log ('{0,-8}{1,-30}{2}' -f $Word, $Name, $Text)
+                Write-CleanupLine $Name $C 'packages' 'packages kept by the SCCM client'
             }
         }
         catch { Write-Log ('{0,-8}{1,-30}{2}' -f 'SKIP', $Name, "the SCCM client did not answer: $($_.Exception.Message)") 'WARN' }

@@ -45,8 +45,8 @@ def portal_url():
         try:
             with open(os.path.join(here, "gab_scripts.settings.psd1"), "rb") as handle:
                 text = handle.read().decode("utf-8-sig", "replace")
-            found = re.search(r"(?m)^\s*PortalUrl\s*=\s*'([^']*)'", text)
-            url = found.group(1) if found else ""
+            found = re.search(r"""(?m)^\s*PortalUrl\s*=\s*(['"])(.*?)\1""", text)
+            url = found.group(2) if found else ""
         except IOError:
             pass
     return url.strip().rstrip("/")

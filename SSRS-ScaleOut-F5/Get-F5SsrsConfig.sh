@@ -19,7 +19,6 @@
 #
 # --show-names skips anonymization (passwords are still redacted). Internal use only.
 #
-# Version 2.2.0
 
 # --report: run again through send_portal_report.py, which sends the output to InfraPortal
 report=
@@ -39,6 +38,7 @@ fi
 
 set -u
 umask 077
+VERSION=2.2.1
 
 VS="${1:-}"
 SHOW_NAMES=0
@@ -216,7 +216,7 @@ for p in $PROFILES; do
 done
 
 {
-    echo "Get-F5SsrsConfig 2.1.2 - $(date '+%Y-%m-%d %H:%M:%S')"
+    echo "Get-F5SsrsConfig $VERSION - $(date '+%Y-%m-%d %H:%M:%S')"
     if [ "$SHOW_NAMES" = 1 ]; then
         echo "Read-only. Secrets redacted. NAMES NOT ANONYMIZED - internal use only."
     else

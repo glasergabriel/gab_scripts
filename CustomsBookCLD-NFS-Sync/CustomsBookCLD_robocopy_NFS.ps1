@@ -46,9 +46,11 @@ if ($SendReport -and -not $env:PORTAL_REPORT_ACTIVE -and $MyInvocation.Invocatio
 if (!(Test-Path $LogDir)) { New-Item -ItemType Directory -Path $LogDir -Force | Out-Null }
 Write-Host "Starting $(if ($ReportOnly) {'report-only'} else {'backup'}) process at $(Get-Date)..." -ForegroundColor Cyan
 
+function Get-TargetLog([string]$IP) { Join-Path $LogDir ("NfsCopyLog_{0}.txt" -f $IP) }
+
 function Invoke-Target {
     param([string]$IP)
-    $LogFile = Join-Path $LogDir ("NfsCopyLog_{0}.txt" -f $IP)
+    $LogFile = Get-TargetLog $IP
     $r = [pscustomobject]@{ IP = $IP; Status = 2; Message = ""; Copied = 0; Skipped = 0; Failed = 0; Speed = 0.0 }
     $r.Message = if ($ReportOnly) { "Robocopy log not found." } else { "Robocopy did not complete." }
 
@@ -209,5 +211,5 @@ $TargetChannels
 
 $XmlOutput | Set-Content -Path $PrtgXmlPath -Force
 Write-Host "PRTG XML metrics updated at $PrtgXmlPath." -ForegroundColor Green
-$global:PortalReportFiles += @($NfsServerIP | ForEach-Object { Join-Path $LogDir ("NfsCopyLog_{0}.txt" -f $_) })
+$global:PortalReportFiles += @($NfsServerIP | ForEach-Object { Get-TargetLog $_ })
 exit 0

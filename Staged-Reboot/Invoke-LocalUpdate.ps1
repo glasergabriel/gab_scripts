@@ -1,5 +1,5 @@
 #Requires -Version 5.1
-# Invoke-LocalUpdate.ps1 - version 1.5.0
+# Invoke-LocalUpdate.ps1 - version 1.5.1
 <#
 .SYNOPSIS
     Patches THIS server the way Staged-Reboot.ps1 does, run locally by a
@@ -130,7 +130,7 @@ if ($SendReport -and -not $env:PORTAL_REPORT_ACTIVE -and $MyInvocation.Invocatio
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference    = 'SilentlyContinue'
-$ScriptVersion = '1.5.0'
+$ScriptVersion = '1.5.1'
 $Stamp   = Get-Date -Format 'yyyy-MM-dd_HHmmss'
 $EventSource = 'StagedReboot-Local'
 $AdminSids   = @('S-1-5-18', 'S-1-5-32-544')   # SYSTEM, Administrators
@@ -454,7 +454,7 @@ function Complete-Run {
         try {
             $Subject = "Staged-Reboot LOCAL $Mode $Alias - $Result"
             $Body = "$Result - $Safe`r`n`r`nLog:`r`n$($LogLines -join "`r`n")"
-            Send-MailMessage -SmtpServer $MailSmtpServer -To $MailTo -From $MailFrom -Subject $Subject -Body $Body -ErrorAction Stop
+            Send-MailMessage -SmtpServer $MailSmtpServer -To $MailTo -From $MailFrom -Subject $Subject -Body $Body -Port $MailPort -UseSsl:$MailUseSsl -ErrorAction Stop
             Write-Host "Mail sent." -ForegroundColor Gray
         } catch { Write-Host "Mail FAILED: $(Get-InnermostMessage $_.Exception)" -ForegroundColor Yellow }
     }
@@ -484,12 +484,16 @@ foreach ($N in 'BuildsPath', 'DistributionPoint') {
 $MailTo = @($MailTo | ForEach-Object { "$_" -split '[,;]' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 
 # -MailTo given: relay and sender may come from gab_scripts.settings.psd1
+$MailPort = 25
+$MailUseSsl = $false
 if ($MailTo) {
     $shared = @{}
     $globalHelper = Join-Path $PSScriptRoot '..\Common\Get-GlobalSettings.ps1'
     if (Test-Path -LiteralPath $globalHelper) { . $globalHelper; $shared = Add-GlobalSettings $shared }
     if (-not $MailSmtpServer) { $MailSmtpServer = $shared.MailSmtpServer }
     if (-not $MailFrom) { $MailFrom = $shared.MailFrom }
+    if ($shared.MailPort) { $MailPort = [int]$shared.MailPort }
+    $MailUseSsl = [bool]$shared.MailUseSsl
 }
 
 if ($RegisterTask -or $UnregisterTask) {

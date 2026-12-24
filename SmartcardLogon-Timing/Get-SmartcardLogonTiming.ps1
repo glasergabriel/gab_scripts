@@ -86,7 +86,7 @@ if ($SendReport -and -not $env:PORTAL_REPORT_ACTIVE -and $MyInvocation.Invocatio
 }
 
 
-$ScriptVersion = '1.4.0'
+$ScriptVersion = '1.4.1'
 $mailDebug = [bool]$PSBoundParameters['Debug']
 $DebugPreference = 'SilentlyContinue'
 $report = New-Object System.Collections.Generic.List[string]
@@ -321,9 +321,10 @@ function Read-LogEvents {
 function Test-SmartcardNetwork {
     Out-Report ''
     Out-Report "Network checks as $env:USERDOMAIN\$env:USERNAME :"
-    if ((Get-CimInstance Win32_ComputerSystem).PartOfDomain) {
+    $system = Get-CimInstance Win32_ComputerSystem
+    if ($system.PartOfDomain) {
         $timer = [Diagnostics.Stopwatch]::StartNew()
-        $answer = @(& nltest.exe "/dsgetdc:$((Get-CimInstance Win32_ComputerSystem).Domain)" /force 2>&1)
+        $answer = @(& nltest.exe "/dsgetdc:$($system.Domain)" /force 2>&1)
         Out-Report ('  Domain controller lookup: {0:n1}s {1}' -f $timer.Elapsed.TotalSeconds,
                     (($answer | Where-Object { $_ -match 'DC:|failed|ERROR' } | ForEach-Object { "$_".Trim() }) -join ' '))
     } else {
@@ -351,6 +352,8 @@ function Test-SmartcardNetwork {
     }
     $urls = @($urls | Select-Object -Unique)
     if (-not $urls) { Out-Report '  No http revocation URLs in the certificate chain (LDAP only is not tested)' }
+    # The 5.1 progress bar slows the download being timed
+    $ProgressPreference = 'SilentlyContinue'
     foreach ($url in $urls) {
         $timer = [Diagnostics.Stopwatch]::StartNew()
         try {
@@ -427,16 +430,21 @@ function Out-FarmInfo {
     } catch { Out-Report "  Network to the client: $($_.Exception.Message)" }
 }
 
+# The names given on the command line, for both the masked file and the mail
+function Get-MaskNames {
+    $known = @{}
+    if ($User) { $known[($User -split '\\')[-1]] = 'user' }
+    if ($PC) { $known[$PC] = 'computer' }
+    $known
+}
+
 # The masked report as a file that can be sent on
 function Save-MaskedReport {
     $file = Join-Path $PSScriptRoot 'Get-SmartcardLogonTiming.farm.txt'
     try {
         $ErrorActionPreference = 'Stop'
         . (Join-Path $PSScriptRoot '..\Common\Protect-DebugText.ps1')
-        $known = @{}
-        if ($User) { $known[($User -split '\\')[-1]] = 'user' }
-        if ($PC) { $known[$PC] = 'computer' }
-        Protect-DebugText -Text ($report -join "`r`n") -Known (Get-DebugKnownNames $known) |
+        Protect-DebugText -Text ($report -join "`r`n") -Known (Get-DebugKnownNames (Get-MaskNames)) |
             Set-Content -LiteralPath $file -Encoding UTF8
         "Send this file (names masked, please read it first): $file"
     } catch {
@@ -446,47 +454,13 @@ function Save-MaskedReport {
 
 # Mails the report. Says what happened; never throws.
 function Send-DebugMail {
-    $settings = @{}
-    $file = Join-Path $PSScriptRoot 'Get-SmartcardLogonTiming.settings.psd1'
-    if (Test-Path -LiteralPath $file) {
-        try { $settings = Import-PowerShellDataFile -LiteralPath $file -ErrorAction Stop }
-        catch { return "Debug mail: cannot read $file : $($_.Exception.Message)" }
-    }
-    $globalHelper = Join-Path $PSScriptRoot '..\Common\Get-GlobalSettings.ps1'
-    if (Test-Path -LiteralPath $globalHelper) { . $globalHelper; $settings = Add-GlobalSettings $settings }
-    $to = if ($MailTo) { $MailTo } else { @($settings.MailTo | Where-Object { $_ }) }
-    if (-not $to) { return "Debug mail NOT sent: give -MailTo or set MailTo in $file" }
-    $from = if ($MailFrom) { $MailFrom } elseif ($settings.MailFrom) { $settings.MailFrom }
-            elseif ($env:USERDNSDOMAIN) { "$($env:USERNAME)@$($env:USERDNSDOMAIN.ToLower())" }
-            else { "$($env:USERNAME)@$($env:COMPUTERNAME)" }
-    $relay = if ($SmtpServer) { $SmtpServer } elseif ($settings.MailSmtpServer) { $settings.MailSmtpServer } else { 'email' }
-    # The mail carries no company data; if that cannot be ensured, nothing is sent
-    try {
-        $ErrorActionPreference = 'Stop'
-        . (Join-Path $PSScriptRoot '..\Common\Protect-DebugText.ps1')
-        $known = @{}
-        $body = Protect-DebugText -Text ($report -join "`r`n") -Known (Get-DebugKnownNames $known)
-    } catch {
-        return "Debug mail NOT sent: cannot mask the report: $($_.Exception.Message)"
-    }
-    $mail = @{
-        SmtpServer    = $relay
-        Port          = if ($settings.MailPort) { [int]$settings.MailPort } else { 25 }
-        From          = $from
-        To            = $to
-        Subject       = "Get-SmartcardLogonTiming $ScriptVersion debug"
-        Body          = $body
-        Encoding      = [System.Text.Encoding]::UTF8
-        ErrorAction   = 'Stop'
-        WarningAction = 'SilentlyContinue'
-    }
-    if ($settings.MailUseSsl) { $mail.UseSsl = $true }
-    try {
-        Send-MailMessage @mail
-        return "Debug mail sent to $($to -join ', ') via $relay"
-    } catch {
-        return "Debug mail FAILED via $relay : $($_.Exception.Message)"
-    }
+    $helper = Join-Path $PSScriptRoot '..\Common\Send-DebugMail.ps1'
+    if (-not (Test-Path -LiteralPath $helper)) { return "Debug mail NOT sent: $helper is missing" }
+    . $helper
+    $known = Get-MaskNames
+    Send-MaskedReportMail -SettingsFile (Join-Path $PSScriptRoot 'Get-SmartcardLogonTiming.settings.psd1') `
+        -Subject "Get-SmartcardLogonTiming $ScriptVersion debug" -Lines $report -Known $known `
+        -MailTo $MailTo -MailFrom $MailFrom -SmtpServer $SmtpServer
 }
 
 if ($FunctionsOnly) { return }

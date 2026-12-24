@@ -61,7 +61,7 @@ if ($SendReport -and -not $env:PORTAL_REPORT_ACTIVE -and $MyInvocation.Invocatio
     Write-Warning '-Report: Send-PortalReport.ps1 is not next to this script or one folder up. Nothing is sent.'
 }
 
-$ScriptVersion = '1.4.0'
+$ScriptVersion = '1.4.1'
 $mailDebug = [bool]$PSBoundParameters['Debug']
 $DebugPreference = 'SilentlyContinue'
 if (-not $PSBoundParameters.ContainsKey('Since')) { $Since = (Get-Date).AddHours(-$Hours) }
@@ -75,51 +75,17 @@ function Out-Report {
 
 # Mails the report. Says what happened; never throws.
 function Send-DebugMail {
-    $settings = @{}
-    $file = Join-Path $PSScriptRoot 'Get-SccmLogAudit.settings.psd1'
-    if (Test-Path -LiteralPath $file) {
-        try { $settings = Import-PowerShellDataFile -LiteralPath $file -ErrorAction Stop }
-        catch { return "Debug mail: cannot read $file : $($_.Exception.Message)" }
-    }
-    $globalHelper = Join-Path $PSScriptRoot '..\Common\Get-GlobalSettings.ps1'
-    if (Test-Path -LiteralPath $globalHelper) { . $globalHelper; $settings = Add-GlobalSettings $settings }
-    $to = if ($MailTo) { $MailTo } else { @($settings.MailTo | Where-Object { $_ }) }
-    if (-not $to) { return "Debug mail NOT sent: give -MailTo or set MailTo in $file" }
-    $from = if ($MailFrom) { $MailFrom } elseif ($settings.MailFrom) { $settings.MailFrom }
-            elseif ($env:USERDNSDOMAIN) { "$($env:USERNAME)@$($env:USERDNSDOMAIN.ToLower())" }
-            else { "$($env:USERNAME)@$($env:COMPUTERNAME)" }
-    $relay = if ($SmtpServer) { $SmtpServer } elseif ($settings.MailSmtpServer) { $settings.MailSmtpServer } else { 'email' }
-    # The mail carries no company data; if that cannot be ensured, nothing is sent
-    try {
-        $ErrorActionPreference = 'Stop'
-        . (Join-Path $PSScriptRoot '..\Common\Protect-DebugText.ps1')
-        $known = @{}
-        $id = Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\SMS\Identification' -ErrorAction SilentlyContinue
-        if ($id.'Site Code') { $known[$id.'Site Code'] = 'site' }
-        if ($id.'Site Name') { $known[$id.'Site Name'] = 'sitename' }
-        if ($id.'Site Server') { $known[$id.'Site Server'] = 'server' }
-        $body = Protect-DebugText -Text ($report -join "`r`n") -Known (Get-DebugKnownNames $known)
-    } catch {
-        return "Debug mail NOT sent: cannot mask the report: $($_.Exception.Message)"
-    }
-    $mail = @{
-        SmtpServer    = $relay
-        Port          = if ($settings.MailPort) { [int]$settings.MailPort } else { 25 }
-        From          = $from
-        To            = $to
-        Subject       = "Get-SccmLogAudit $ScriptVersion debug"
-        Body          = $body
-        Encoding      = [System.Text.Encoding]::UTF8
-        ErrorAction   = 'Stop'
-        WarningAction = 'SilentlyContinue'
-    }
-    if ($settings.MailUseSsl) { $mail.UseSsl = $true }
-    try {
-        Send-MailMessage @mail
-        return "Debug mail sent to $($to -join ', ') via $relay"
-    } catch {
-        return "Debug mail FAILED via $relay : $($_.Exception.Message)"
-    }
+    $helper = Join-Path $PSScriptRoot '..\Common\Send-DebugMail.ps1'
+    if (-not (Test-Path -LiteralPath $helper)) { return "Debug mail NOT sent: $helper is missing" }
+    . $helper
+    $known = @{}
+    $id = Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\SMS\Identification' -ErrorAction SilentlyContinue
+    if ($id.'Site Code') { $known[$id.'Site Code'] = 'site' }
+    if ($id.'Site Name') { $known[$id.'Site Name'] = 'sitename' }
+    if ($id.'Site Server') { $known[$id.'Site Server'] = 'server' }
+    Send-MaskedReportMail -SettingsFile (Join-Path $PSScriptRoot 'Get-SccmLogAudit.settings.psd1') `
+        -Subject "Get-SccmLogAudit $ScriptVersion debug" -Lines $report -Known $known `
+        -MailTo $MailTo -MailFrom $MailFrom -SmtpServer $SmtpServer
 }
 
 # Errors and warnings of one log since $Since. Handles both log formats; an

@@ -1,4 +1,4 @@
-# Staged-Reboot.ps1 - version 2.31.1   (keep in sync with $ScriptVersion below)
+# Staged-Reboot.ps1 - version 2.31.2   (keep in sync with $ScriptVersion below)
 
 <#
 .SYNOPSIS
@@ -411,7 +411,7 @@ $ConfirmPreference     = "None"
 # stops at this record, so only this run's errors reach the debug log.
 $ErrorMarker = if ($Error.Count -gt 0) { $Error[0] } else { $null }
 
-$ScriptVersion = '2.31.1'
+$ScriptVersion = '2.31.2'
 
 # >>> EXECUTION SETTINGS (from parameters - see Get-Help .\Staged-Reboot.ps1 -Full) <<<
 $DryRun         = -not $Live           # no -Live = simulate only, NOTHING is changed on servers
@@ -2129,14 +2129,10 @@ function ConvertTo-F5Folder {
 function Split-F5IgnoreList {
     param([string[]]$Values)
     $Out = New-Object System.Collections.Generic.List[string]
-    foreach ($V in @($Values)) {
-        foreach ($Part in ("$V" -split ',')) {
-            $P = $Part.Trim()
-            if (-not $P) { continue }
-            if ($P -notmatch '^[A-Za-z0-9 _.()*?-]{1,100}$') { throw "'$P' is not a folder name pattern (letters, digits, space, _ . ( ) -, and * ?; no path)" }
-            if ($P -notmatch '[^*?]') { throw "'$P' is only wildcards: it would ignore every folder" }
-            if (@($Out | Where-Object { $_ -eq $P }).Count -eq 0) { $Out.Add($P) }
-        }
+    foreach ($P in @(Split-NameList $Values)) {
+        if ($P -notmatch '^[A-Za-z0-9 _.()*?-]{1,100}$') { throw "'$P' is not a folder name pattern (letters, digits, space, _ . ( ) -, and * ?; no path)" }
+        if ($P -notmatch '[^*?]') { throw "'$P' is only wildcards: it would ignore every folder" }
+        $Out.Add($P)
     }
     if ($Out.Count -gt 20) { throw 'more than 20 patterns' }
     return $Out.ToArray()
@@ -2154,14 +2150,10 @@ function Test-F5IgnoredFolder {
 function Split-PortList {
     param([string[]]$Values)
     $Out = New-Object System.Collections.Generic.List[int]
-    foreach ($V in @($Values)) {
-        foreach ($Part in ("$V" -split ',')) {
-            $P = $Part.Trim()
-            if (-not $P) { continue }
-            $N = 0
-            if (-not [int]::TryParse($P, [ref]$N) -or $N -lt 1 -or $N -gt 65535) { throw "bad port '$P' (1-65535)" }
-            if (-not $Out.Contains($N)) { $Out.Add($N) }
-        }
+    foreach ($P in @(Split-NameList $Values)) {
+        $N = 0
+        if (-not [int]::TryParse($P, [ref]$N) -or $N -lt 1 -or $N -gt 65535) { throw "bad port '$P' (1-65535)" }
+        if (-not $Out.Contains($N)) { $Out.Add($N) }
     }
     return $Out.ToArray()
 }
@@ -2224,8 +2216,9 @@ function Find-F5UnlistedAlive {
 # Whole server: BOTH (a folder has both files) / NotFound (no listed folder
 # found) / DRAINED (a folder is out of the pool) / InPool.
 function Get-F5FileState {
-    param([string]$Server)
-    $States = @(Get-F5FolderStates -Server $Server | ForEach-Object { $_.State })
+    param([string]$Server, [object[]]$Folders)   # -Folders: already read by the caller
+    if ($null -eq $Folders) { $Folders = @(Get-F5FolderStates -Server $Server) }
+    $States = @($Folders | ForEach-Object { $_.State })
     if ($States -contains 'Both') { return 'BOTH' }
     if (@($States | Where-Object { $_ -ne 'Missing' }).Count -eq 0) { return 'NotFound' }
     if ($States -contains 'Drained') { return 'DRAINED' }
@@ -5456,7 +5449,7 @@ try {
             }
             if ($St.Wave -like $F5WaveTag -and -not $InstallOnly) {
                 $F5States     = @(Get-F5FolderStates -Server $Server)
-                $St.F5Before  = Get-F5FileState -Server $Server
+                $St.F5Before  = Get-F5FileState -Server $Server -Folders $F5States
                 $St.F5Detail  = "$(@($F5States | Where-Object { $_.State -eq 'InPool' }).Count)/$($F5States.Count) in pool"
                 $F5Unlisted   = @(Find-F5UnlistedAlive -Server $Server)
                 $F5IgnoredHere = @($F5Unlisted | Where-Object { Test-F5IgnoredFolder $_ $F5Ignore })
@@ -5651,7 +5644,7 @@ try {
             $Round++
             foreach ($S in @($Waiting)) {
                 $Ctx.Server = $S
-                try { $null = Get-ServerStatus -ComputerName $S -DiagLevel 'TRACE' -BootOnly; $null = $Waiting.Remove($S) }
+                try { $null = Get-ServerStatus -ComputerName $S -DiagLevel 'TRACE' -BootOnly -NoBoot; $null = $Waiting.Remove($S) }
                 catch { Write-Log "[Post-Check][$S] not answering yet (round $Round): $($_.Exception.Message)" 'TRACE' -Code 'postcheck.wait' }
             }
             $Ctx.Server = ''

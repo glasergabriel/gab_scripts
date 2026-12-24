@@ -57,7 +57,7 @@ if ($SendReport -and -not $env:PORTAL_REPORT_ACTIVE -and $MyInvocation.Invocatio
     Write-Warning '-Report: Send-PortalReport.ps1 is not next to this script or one folder up. Nothing is sent.'
 }
 
-$ScriptVersion = '1.5.0'
+$ScriptVersion = '1.5.1'
 
 $scriptStart   = Get-Date
 $installerDir  = 'C:\Program Files (x86)\Microsoft Visual Studio\Installer'
@@ -292,14 +292,14 @@ Stop-VSProcess
 # --- 5. INSTALL OR UPDATE ---
 $quiet = @('--quiet', '--norestart', '--noWeb')
 
+$components = @(foreach ($w in $workloads) { '--add', $w }) + @('--includeRecommended', '--includeOptional', '--addProductLang', 'en-US')
+
 if ($installed) {
     $path = "`"$InstallPath`""
     Invoke-InstallerWithRetry $bootstrapper (@('update', '--installPath', $path, '--wait') + $quiet)
     if ($successCodes -contains $exitCode) {
         $updateCode = $exitCode
-        $arguments = @('modify', '--installPath', $path, '--wait')
-        foreach ($w in $workloads) { $arguments += @('--add', $w) }
-        $arguments += @('--includeRecommended', '--includeOptional', '--addProductLang', 'en-US') + $quiet
+        $arguments = @('modify', '--installPath', $path, '--wait') + $components + $quiet
         Invoke-InstallerWithRetry $bootstrapper $arguments
         # Keep "restart needed" from the update step
         if ($exitCode -eq 0) { $exitCode = $updateCode }
@@ -310,9 +310,7 @@ if ($installed) {
         '--in', "`"$LayoutPath\Response.json`"",
         '--channelUri', "`"$LayoutPath\ChannelManifest.json`"",
         '--installPath', "`"$InstallPath`""
-    )
-    foreach ($w in $workloads) { $arguments += @('--add', $w) }
-    $arguments += @('--includeRecommended', '--includeOptional', '--addProductLang', 'en-US') + $quiet
+    ) + $components + $quiet
     Invoke-Installer $bootstrapper $arguments
 }
 

@@ -165,7 +165,7 @@ if ($SendReport -and -not $env:PORTAL_REPORT_ACTIVE -and $MyInvocation.Invocatio
 }
 
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '1.7.0'
+$ScriptVersion = '1.7.1'
 $MailDebug = [bool]$PSBoundParameters['Debug']
 $DebugPreference = 'SilentlyContinue'
 
@@ -1028,6 +1028,9 @@ function Write-RunOutput {
     return [pscustomobject]@{ Report = $Report; Local = $Local; Bundle = $Bundle; Zip = $(if ($Clean) { $Zip }); Clean = $Clean }
 }
 
+# KeePass note: where the account is used
+function Format-UsedOn($Items) { 'Used on: ' + (($Items | ForEach-Object { "$($_.Server) $($_.Kind) $($_.Path)$($_.Name)" }) -join '; ') }
+
 # Mails the bundle files. Returns what happened; never throws.
 function Send-DebugMail {
     param([hashtable]$Settings, $Output)
@@ -1286,7 +1289,7 @@ if (-not $Apply) {
         else {
             $State.Password = 'would be reset in AD'
             Write-Log "$($A.DomainUser): WOULD reset the password in AD (new, 20 characters) and save it, then:"
-            $Run.Preview += @{ Name = $A.DomainUser; Notes = 'Used on: ' + (($Change | ForEach-Object { "$($_.Server) $($_.Kind) $($_.Path)$($_.Name)" }) -join '; ') }
+            $Run.Preview += @{ Name = $A.DomainUser; Notes = Format-UsedOn $Change }
             if ($A.Sid -eq $RunAs) { Write-Log "$($A.DomainUser) is the account this script runs with: -Apply would stop." 'WARN' }
         }
         foreach ($U in $Change) { Write-Log (Format-UsageLine -Server $U.Server -Width $Width -Kind $U.Kind -Text "$($U.Path)$($U.Name) - $($U.Result)") }
@@ -1369,7 +1372,7 @@ foreach ($A in $Todo) {
     else {
         $Password = New-AccountPassword -UserName $A.DomainUser
         Add-MaskSecret (ConvertTo-PlainText $Password)
-        $Notes = 'Used on: ' + (($Mine | ForEach-Object { "$($_.Server) $($_.Kind) $($_.Path)$($_.Name)" }) -join '; ')
+        $Notes = Format-UsedOn $Mine
         $Undo = $null
         # Stored BEFORE the reset, so a password that reached AD is never lost
         try {

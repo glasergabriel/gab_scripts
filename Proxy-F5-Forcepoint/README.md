@@ -10,6 +10,10 @@ folder when the problem is solved.
 | 2 | `client-test.ps1` | Test PC, during the F5 capture | `.\client-test.ps1` |
 | 3 | `forcepoint-diag.sh` | Each proxy, root | `bash forcepoint-diag.sh [ad_domain]` |
 
+`client-test.ps1` also checks the PAC file: the one set in Internet Options, or
+`-PacUrl <address>`. It shows the proxy Windows picks and tests every proxy the
+PAC names.
+
 `--report` (PowerShell: `-Report`) sends the text output to InfraPortal; the
 packet capture is never sent. `client-test.ps1 -Debug` mails the masked log.
 

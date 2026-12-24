@@ -6,6 +6,7 @@ param(
     [string]$Vip = "192.168.18.80",
     [string[]]$Members = @("192.168.56.81", "192.168.56.82", "192.168.56.91"),
     [int]$Port = 8080,
+    [string]$PacUrl,   # default: the PAC set in Internet Options
     [Alias('Report')]
     [switch]$SendReport
 )
@@ -21,7 +22,7 @@ if ($SendReport -and -not $env:PORTAL_REPORT_ACTIVE -and $MyInvocation.Invocatio
     Write-Warning '-Report: Send-PortalReport.ps1 is not next to this script or one folder up. Nothing is sent.'
 }
 
-$ScriptVersion = '1.1.0'
+$ScriptVersion = '1.2.0'
 # -Debug: mail the masked log when done, without the 5.1 confirmation prompts
 $MailDebug = [bool]$PSBoundParameters['Debug']
 $ProgressPreference = 'SilentlyContinue'
@@ -71,6 +72,55 @@ foreach ($proxy in @($Vip) + $Members) {
         }
     }
 }
+Out-Log "`n===== PAC ====="
+$settingsKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
+$inet = $null
+try { $inet = Get-ItemProperty -Path $settingsKey -ErrorAction Stop } catch { }
+Out-Log "Internet Options  AutoConfigURL: $($inet.AutoConfigURL)"
+Out-Log "Internet Options  ProxyEnable: $($inet.ProxyEnable)  ProxyServer: $($inet.ProxyServer)"
+$configured = -not $PacUrl
+if ($configured) { $PacUrl = $inet.AutoConfigURL }
+
+if (-not $PacUrl) {
+    Out-Log 'No PAC is configured for this user. To test one: -PacUrl http://server/proxy.pac'
+} else {
+    Out-Log "PAC: $PacUrl"
+    $pac = $null
+    try {
+        $web = New-Object Net.WebClient
+        $web.Proxy = $null   # fetch the PAC directly
+        $pac = $web.DownloadString($PacUrl)
+        Out-Log "Downloaded, $($pac.Length) characters:`n$pac"
+    } catch { Out-Log "FAILED to download the PAC: $($_.Exception.Message)" }
+
+    # What Windows itself picks (only for the PAC in Internet Options)
+    if ($configured) {
+        foreach ($url in "http://example.com", "https://google.com") {
+            $system = [Net.WebRequest]::GetSystemWebProxy()
+            $chosen = $system.GetProxy([Uri]$url)
+            if (-not $chosen -or $chosen.Authority -eq ([Uri]$url).Authority) { Out-Log "`n$url -> DIRECT"; continue }
+            Out-Log "`n$url -> $($chosen.Authority)"
+            try {
+                $answer = Invoke-WebRequest -Uri $url -Method Head -Proxy $chosen -ProxyUseDefaultCredentials `
+                    -UseBasicParsing -DisableKeepAlive -TimeoutSec 30 -ErrorAction Stop
+                Out-Log "HTTP status: $([int]$answer.StatusCode)"
+            } catch { Out-Log "FAILED  $($_.Exception.Message)" }
+        }
+    }
+
+    # Every proxy the PAC names, whether or not it is picked for this PC
+    if ($pac) {
+        $named = [regex]::Matches($pac, '(?i)\bPROXY\s+([A-Za-z0-9_.-]+):(\d+)') |
+            ForEach-Object { '{0}:{1}' -f $_.Groups[1].Value, $_.Groups[2].Value } | Sort-Object -Unique
+        if (-not $named) { Out-Log "`nNo literal 'PROXY host:port' entry found in the PAC; read it above." }
+        foreach ($entry in $named) {
+            $hostName, $hostPort = $entry -split ':'
+            $tcp = Test-NetConnection -ComputerName $hostName -Port ([int]$hostPort) -WarningAction SilentlyContinue
+            Out-Log "PAC proxy $entry  TCP connect: $($tcp.TcpTestSucceeded)"
+        }
+    }
+}
+
 Write-Host "`nSaved to $log"
 $global:PortalReportFiles += @($log)
 

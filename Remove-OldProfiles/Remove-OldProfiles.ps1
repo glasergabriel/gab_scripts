@@ -169,7 +169,7 @@ if ($SendReport -and -not $env:PORTAL_REPORT_ACTIVE -and $MyInvocation.Invocatio
 }
 
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '1.4.1'
+$ScriptVersion = '1.4.2'
 # -Cleanup: files not created or changed for this many days are removed
 $CleanupDays = 7
 
@@ -306,11 +306,27 @@ function Write-CleanupLine {
     Write-Log ('{0,-8}{1,-30}{2}' -f $Word, $Name, $Text)
 }
 
+# True when the path, or any folder above it, is a junction or symbolic link.
+function Test-LinkedPath {
+    param([string]$Path)
+    $D = New-Object IO.DirectoryInfo $Path
+    while ($D) {
+        $A = $null
+        try { $A = [IO.File]::GetAttributes($D.FullName) }
+        catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] { }
+        catch { return $true }   # cannot tell, so leave it alone
+        if ($null -ne $A -and ($A -band [IO.FileAttributes]::ReparsePoint)) { return $true }
+        $D = $D.Parent
+    }
+    return $false
+}
+
 # Finds the files in the given folders (and their subfolders) that were
 # neither created nor changed since $Before; a path can also be one file.
 # With -Remove they are deleted, then empty subfolders created before
 # $Before. Junctions and symbolic links are never followed, so nothing
-# outside these folders is touched. The given folders themselves are kept.
+# outside these folders is touched: a given path that is a link, or sits
+# under one, is skipped too. The given folders themselves are kept.
 # Files in use are skipped and counted in Locked. Returns counts only.
 function Invoke-FolderCleanup {
     param([string[]]$Path, [DateTime]$Before, [switch]$Remove)
@@ -321,10 +337,13 @@ function Invoke-FolderCleanup {
     $Files = New-Object 'System.Collections.Generic.List[IO.FileInfo]'
     foreach ($P in $Path) {
         if (-not $P) { continue }
-        if ([IO.File]::Exists($P)) {
-            $F = New-Object IO.FileInfo $P
-            if (-not ($F.Attributes -band $Link)) { $Files.Add($F) }
+        # A user can turn their own Temp or CrashDumps folder (or a parent of
+        # it) into a junction to someone else's files.
+        if (Test-LinkedPath $P) {
+            Write-Log ('{0,-8}{1} is a link or under one - left alone' -f 'SKIP', $P) 'WARN'
+            continue
         }
+        if ([IO.File]::Exists($P)) { $Files.Add((New-Object IO.FileInfo $P)) }
         elseif ([IO.Directory]::Exists($P)) { $Stack.Push((New-Object IO.DirectoryInfo $P)) }
     }
     while ($Stack.Count) {

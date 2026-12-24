@@ -33,7 +33,7 @@ if ($SendReport -and -not $env:PORTAL_REPORT_ACTIVE -and $MyInvocation.Invocatio
 $ErrorActionPreference = 'SilentlyContinue'
 $script:failed = @()
 $script:hiveLog = ''
-$version = '1.2.0'
+$version = '1.2.1'
 
 Write-Output "Remove-OneDrive $version | PowerShell $($PSVersionTable.PSVersion) | 64-bit process: $([Environment]::Is64BitProcess)"
 Write-Output "Computer: $env:COMPUTERNAME | Run as: $([Security.Principal.WindowsIdentity]::GetCurrent().Name) | CheckOnly: $CheckOnly | Force: $Force"
@@ -209,8 +209,8 @@ foreach ($u in $profiles) {
     Write-Output "Cleaning profile: $($u.Path)"
     $appDir = "$($u.Path)\AppData\Local\Microsoft\OneDrive"
     if (Test-Path $appDir) {
-        $setup = Get-ChildItem $appDir -Recurse -Filter OneDriveSetup.exe | Select-Object -First 1
-        if ($setup) { Invoke-Setup $setup.FullName '/uninstall' }
+        # Never run anything from here: the user can write to this folder, and
+        # this script runs as SYSTEM. Deleting it removes the per-user install.
         cmd.exe /c "rd /s /q `"$appDir`"" 2>&1 | Out-Null
     }
     Remove-Item "$($u.Path)\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\OneDrive.lnk" -Force

@@ -1,6 +1,7 @@
 #!/bin/bash
 # Forcepoint Content Gateway diagnostics. Run as root on each proxy. Read-only.
 # Usage: ./forcepoint-diag.sh [ad_domain]
+# Version 1.1.0
 # --report: run again through send_portal_report.py, which sends the output to InfraPortal
 report=
 for a do
@@ -21,7 +22,7 @@ DOMAIN=$1
 PARENT=192.168.174.80
 PARENT_PORT=8080
 DCS="10.25.121.12 10.25.250.1 10.25.250.2 10.25.250.3 10.25.250.5"
-WCG=/opt/WCG
+PROXY_PORT=8080
 OUT=/var/tmp/wcg-diag_$(hostname)_$(date +%Y%m%d-%H%M%S).log
 
 port_test() {  # host port
@@ -35,6 +36,14 @@ port_test() {  # host port
 {
     echo "Host: $(hostname)  Time: $(date -Is)"
 
+    echo; echo "### Content Gateway service"
+    echo "-- listening on port $PROXY_PORT"
+    ss -ltnp 2>/dev/null | grep -E ":$PROXY_PORT([^0-9]|$)" || echo "NOTHING is listening on port $PROXY_PORT"
+    echo "-- processes"
+    ps -ef | grep -E 'content_(cop|manager|gateway)' | grep -v grep || echo "No content_cop / content_manager / content_gateway process"
+    echo "-- disk space"
+    df -h 2>/dev/null
+
     echo; echo "### Parent proxy"
     port_test $PARENT $PARENT_PORT
     for url in http://www.example.com https://www.google.com; do
@@ -44,12 +53,18 @@ port_test() {  # host port
 
     echo; echo "### Domain controllers"
     for dc in $DCS; do port_test "$dc" 445; done
+    echo "-- route to each DC"
+    for dc in $DCS; do ip route get "$dc" 2>&1 | head -n 1; done
     if [ -n "$DOMAIN" ] && command -v dig >/dev/null; then
         echo "-- DNS SRV records for $DOMAIN"
         dig +short SRV "_ldap._tcp.dc._msdcs.$DOMAIN"
     fi
 
     echo; echo "### Configured DC list"
+    RECORDS=$(timeout 120 find / -type f -path '*/config/records.config' 2>/dev/null | head -n 1)
+    WCG=${RECORDS%/config/records.config}
+    WCG=${WCG:-/opt/WCG}
+    echo "Content Gateway folder: $WCG"
     grep -H 'proxy.config.winauth' $WCG/config/records.config 2>&1 | grep -viE 'password|passwd|secret'
     grep -Hi 'password server' $WCG/contrib/samba/etc/smb.conf 2>&1
 

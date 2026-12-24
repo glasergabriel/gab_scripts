@@ -4,6 +4,10 @@ Newest first. The version is the date and time of the InfraPortal commit it
 was built from. Each version has a tag (infraportal-v<version>) and a
 release with the script attached.
 
+## 2026.12.24.1441 (commit 21c0a6f)
+
+- Security: validate PDQu SSH fields, admin-only settings writes
+
 ## 2026.12.23.2247 (commit 7e37ff1)
 
 - Deploy: keep the server's alerts.json and mailalerts-rules.json

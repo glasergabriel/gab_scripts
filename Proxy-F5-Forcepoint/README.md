@@ -15,3 +15,25 @@ packet capture is never sent. `client-test.ps1 -Debug` mails the masked log.
 
 The output holds internal addresses and user names, and the capture can hold
 authentication data: keep it internal and delete it afterwards.
+
+## Show the results as text
+
+Paste the output of these into a mail or chat.
+
+On the F5, after `f5-diag.sh` ran:
+
+```bash
+D=$(ls -td /var/tmp/f5-diag_*/ | head -1); head -50 ${D}resets.txt; grep -A20 -E 'pool .* members|persist-records' ${D}config.txt
+```
+
+On the proxy:
+
+```bash
+ss -ltnp | grep 8080
+ps -ef | grep -E 'content_(cop|manager|gateway)' | grep -v grep
+find / -name records.config 2>/dev/null
+df -h
+```
+
+No output from the first two commands means the proxy service is not running or
+not listening on port 8080.

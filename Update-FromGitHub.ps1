@@ -1,5 +1,5 @@
 #Requires -Version 5.1
-# Update-FromGitHub.ps1 - version 1.1.0
+# Update-FromGitHub.ps1 - version 1.1.1
 <#
 .SYNOPSIS
     Downloads every script of the gab_scripts repository from GitHub into this
@@ -103,7 +103,7 @@ function Get-Versions {
     $Root = (Resolve-Path -LiteralPath $Dir).ProviderPath.TrimEnd('\')
     foreach ($F in Get-ChildItem -LiteralPath $Root -Filter '*.ps1' -File -Recurse -ErrorAction SilentlyContinue) {
         $Rel = $F.FullName.Substring($Root.Length).TrimStart('\')
-        if ($Rel -like '_backup\*') { continue }
+        if ($Rel -match '(^|\\)_backup\\') { continue }   # at any depth
         $M = [regex]::Match((Get-Content -Raw -LiteralPath $F.FullName), '(?m)^\$ScriptVersion\s*=\s*''([^'']+)''')
         if ($M.Success) { $V[$Rel] = $M.Groups[1].Value }
     }
